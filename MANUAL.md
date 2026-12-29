@@ -2,6 +2,8 @@
 
 [README.md](README.md) shows how to install Kaiju. This manual has the shaders, the keys, the settings and the development commands.
 
+Kaiju is for Linux only, and it needs a Wayland desktop.
+
 ## Install options
 
 `make install` puts Kaiju in `~/.local`. To install it for all users, build it first, and then set `PREFIX`:
@@ -153,3 +155,17 @@ python3 tools/site.py
 ```
 
 To see the page on your computer, run `python3 -m http.server -d docs` and open `http://localhost:8000`.
+
+### Release
+
+The workflow `.github/workflows/release.yml` builds Kaiju for Linux on x86_64 and arm64. It runs the tests, draws a window with each shader, and publishes the archives with their SHA-256 sums.
+
+1. Set `VERSION` in `src/osc.blood`, and commit the change.
+2. Push a tag with the same version:
+
+   ```sh
+   git tag v0.2.0
+   git push origin main v0.2.0
+   ```
+
+To test all steps without a release, run `gh workflow run release.yml`.

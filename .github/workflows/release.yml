@@ -1,0 +1,136 @@
+# Build Kaiju and publish a release. Kaiju is for Linux only, so there are no builds for other systems.
+#
+# To release version 0.2.0:
+#   1. Set VERSION in src/osc.blood to 0.2.0, and commit the change.
+#   2. Run: git tag v0.2.0 && git push origin main v0.2.0
+#
+# To test all steps without a release, run: gh workflow run release.yml
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: release-${{ github.ref }}
+
+jobs:
+  build:
+    name: Linux ${{ matrix.arch }}
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            blood: linux-x86_64
+            sha256: f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            blood: linux-arm64
+            sha256: 2a40114ff137097ea3910351f8859762712af567d5d4387ccf92ed15071da468
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    env:
+      # Use the version that package.blood pins. A new version also needs the two new SHA-256 sums above.
+      BLOOD: 0.0.22
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read the version
+        id: version
+        run: |
+          version=$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' src/osc.blood)
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::The tag is $GITHUB_REF_NAME, but VERSION in src/osc.blood is $version."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "NAME=kaiju-$version-linux-${{ matrix.arch }}" >> "$GITHUB_ENV"
+
+      - name: Install the packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends make clang libwayland-dev libxkbcommon-dev libegl-dev libgl-dev \
+            libfreetype-dev libharfbuzz-dev libfontconfig-dev libpng-dev libturbojpeg0-dev libwebp-dev \
+            libegl-mesa0 libgl1-mesa-dri fonts-jetbrains-mono
+
+      - name: Install Blood
+        run: |
+          curl -fsSL --retry 3 -o blood.tar.gz "https://github.com/anomalyco/blood/releases/download/v$BLOOD/blood-$BLOOD-${{ matrix.blood }}.tar.gz"
+          echo "${{ matrix.sha256 }}  blood.tar.gz" | sha256sum --check
+          mkdir .toolchain
+          tar -xzf blood.tar.gz -C .toolchain
+
+      - name: Run the tests
+        run: make test BLOOD=.toolchain/blood
+
+      - name: Build Kaiju
+        run: make BLOOD=.toolchain/blood
+
+      - name: Draw a window with each shader
+        run: |
+          for shader in $(build/kaiju --config=/dev/null shader list | sed 's/^[* ]*//; s/ .*//'); do
+            build/kaiju --config=/dev/null --shader="$shader" --shot="$shader.png" --shot-size=720x450 --shot-wait=0.5 -e echo "$shader"
+            test -s "$shader.png"
+          done
+
+      - name: Make the archive
+        run: |
+          make install BLOOD=.toolchain/blood PREFIX= DESTDIR="$NAME"
+          install -Dm644 -t "$NAME/share/doc/kaiju" MANUAL.md
+          install -Dm644 -t "$NAME/share/doc/kaiju/blood" .toolchain/LICENSE .toolchain/THIRD-PARTY-NOTICES.md .toolchain/UNICODE-LICENSE.txt
+          tar -czf "$NAME.tar.gz" --owner=0 --group=0 "$NAME"
+          tar -tzf "$NAME.tar.gz"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.NAME }}
+          path: ${{ env.NAME }}.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          merge-multiple: true
+
+      - name: Write the checksums and the notes
+        run: |
+          sha256sum kaiju-*.tar.gz | tee SHA256SUMS
+          cat > notes.md <<END
+          **Linux only.** Kaiju needs a Wayland desktop and glibc 2.34 or newer.
+
+          To install Kaiju in \`~/.local\`, run:
+
+          \`\`\`sh
+          file=kaiju-$VERSION-linux-\$(uname -m).tar.gz
+          curl -fLO https://github.com/$GH_REPO/releases/download/v$VERSION/\$file
+          tar -xzf \$file -C ~/.local --strip-components=1
+          ~/.local/bin/kaiju
+          \`\`\`
+
+          Kaiju uses these packages of your system. The names are for Arch: \`wayland libxkbcommon mesa freetype2 harfbuzz fontconfig libpng libjpeg-turbo libwebp\`.
+          END
+          cat notes.md
+
+      - name: Publish the release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "v$VERSION" kaiju-*.tar.gz SHA256SUMS --verify-tag --title "Kaiju $VERSION" --notes-file notes.md --generate-notes

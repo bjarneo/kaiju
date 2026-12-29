@@ -7,7 +7,9 @@
   </a>
 </h1>
 
-Kaiju is a terminal for Linux with Wayland. It has 11 shaders, transparent glass, and tabs with kanji numbers. On Omarchy, it follows the colors of your theme.
+Kaiju is a terminal with 11 shaders, transparent glass, and tabs with kanji numbers. On Omarchy, it follows the colors of your theme.
+
+**Linux only.** Kaiju needs a Wayland desktop. It does not run on macOS, Windows or X11.
 
 **[Try it in your browser](https://bjarneo.github.io/kaiju/).** The page runs the same shader code as the terminal.
 
