@@ -5,12 +5,14 @@ priv const HELP: str = "kaiju: a terminal for Wayland
 
 Usage:
   kaiju [options] [-e program arguments...]
+  kaiju ctl [--socket=PATH] [--json] <command> [options]
   kaiju shader [list | next | previous | NAME]
   kaiju background [list | next | none | omarchy | FILE]
   kaiju opacity NUMBER
   kaiju set KEY VALUE
 
-The commands change the settings file. All open windows follow at once.
+`kaiju ctl` controls a running window over its socket (`$$KAIJU_SOCKET`).
+The other commands change the settings file. All open windows follow at once.
 
 Options:
   -e PROGRAM ...             Run a program instead of the shell
@@ -19,6 +21,7 @@ Options:
   --working-directory=DIR    Start in this folder
   --hold                     Keep the window after the program ends
   --layout=NAME              Start with panes in a layout, such as --layout=main
+  --socket=PATH              Listen on this control socket
   --config=FILE              Read this settings file
   --KEY=VALUE                Set one setting for this window, such as --shader=matrix
   --version                  Show the version
@@ -51,6 +54,7 @@ priv fn read_line(args: [str]) -> Result<Line, str> {
             "class" | "app-id" => { line.start.app_id = value }
             "working-directory" => { line.start.folder = value }
             "config" => { line.start.config = value }
+            "socket" => { line.start.socket = value }
             // These options make a picture without a window. The tests use them.
             "shot" => { shot.path = value }
             "shot-size" => {
@@ -133,8 +137,29 @@ priv fn command(line: Line) -> Option<Result<str, str>> needs { std.sys.Fs, std.
     .Some(.Ok("$key = $what\n"))
 }
 
+/// Detect `kaiju ctl ...` (or `kaiju --socket=PATH ctl ...`) before normal window flag parsing.
+priv fn find_ctl(args: [str]) -> Option<(str, u64)> {
+    let sock = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "ctl" { return .Some((sock, i + 1)) }
+        if a == "--socket" && i + 1 < args.len() { sock = args[i + 1].clone(); i += 2; continue }
+        if a.starts_with("--socket=") { sock = a[9..].clone(); i += 1; continue }
+        return .None
+    }
+    .None
+}
+
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let args = std.os.args()
+    if find_ctl(args) is .Some((sock, from)) {
+        let answer = provide { Sys } { ctl_command(args[from..], sock) }
+        return match answer {
+            .Ok(text) => { if !text.is_empty() { say(text) }; 0 }
+            .Err(text) => { std.sys.Stdio.eprintln(if text.starts_with("{") { text } else { "kaiju ctl: $text" }); 2 }
+        }
+    }
     let line = match read_line(args) { .Ok(line) => line, .Err(text) => { std.sys.Stdio.eprintln("kaiju: $text"); return 2 } }
     if line.show == "help" { say(HELP); return 0 }
     if line.show == "version" { say("kaiju $VERSION"); return 0 }

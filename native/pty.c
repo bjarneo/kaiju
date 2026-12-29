@@ -172,7 +172,7 @@ static void set_size(int fd, uint32_t cols, uint32_t rows, uint32_t w, uint32_t 
 
 // Start a program on a new PTY. `args` holds strings that end with NUL. Without args, the shell of the user starts.
 int32_t kj_spawn(const uint8_t *args, size_t args_len, const uint8_t *cwd, size_t cwd_len, const uint8_t *version, size_t version_len,
-                 uint32_t cols, uint32_t rows, uint32_t w, uint32_t h, int32_t *child) {
+                 uint32_t cols, uint32_t rows, uint32_t w, uint32_t h, uint64_t pane_id, int32_t *child) {
     int master = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
     if (master < 0 || grantpt(master) || unlockpt(master)) return -1;
     char name[128];
@@ -216,6 +216,13 @@ int32_t kj_spawn(const uint8_t *args, size_t args_len, const uint8_t *cwd, size_
         setenv("COLORTERM", "truecolor", 1);
         setenv("TERM_PROGRAM", "kaiju", 1);
         setenv("TERM_PROGRAM_VERSION", ver, 1);
+        const char *sock = kj_ctl_path();
+        if (sock && *sock) setenv("KAIJU_SOCKET", sock, 1); else unsetenv("KAIJU_SOCKET");
+        if (pane_id > 0) {
+            char pbuf[32];
+            snprintf(pbuf, sizeof pbuf, "%llu", (unsigned long long)pane_id);
+            setenv("KAIJU_PANE", pbuf, 1);
+        } else unsetenv("KAIJU_PANE");
         // These names tell a program that it runs in a different terminal.
         const char *drop[] = {"VTE_VERSION", "WT_SESSION", "WINDOWID", "KITTY_WINDOW_ID", "KITTY_PID", "KITTY_LISTEN_ON", "KITTY_INSTALLATION_DIR",
                               "KITTY_PUBLIC_KEY", "GHOSTTY_RESOURCES_DIR", "GHOSTTY_BIN_DIR", "GHOSTTY_SHELL_FEATURES", "GHOSTTY_SURFACE_ID", "ALACRITTY_LOG",

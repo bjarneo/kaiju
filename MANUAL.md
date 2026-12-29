@@ -165,6 +165,110 @@ Kaiju reads the 16 ANSI colors, the background, the cursor and the selection fro
 
 The animation runs at 30 frames per second, and it stops while the window has no focus. To stop it at all times, use `animation = never`.
 
+## Remote control and scripting
+
+Every running Kaiju window listens on an owner-only (`0600`) Unix domain socket at `$XDG_RUNTIME_DIR/kaiju/kaiju-<pid>.sock` and exports `KAIJU_SOCKET` and `KAIJU_PANE` to every program it starts.
+
+Use `kaiju ctl` to inspect and drive a running window from the shell, from a Blood script, or from an external tool. Pass `--json` to any subcommand for machine-readable JSON output.
+
+- Commands such as `kaiju shader matrix` edit `~/.config/kaiju/config` so all open windows follow.
+- Commands under `kaiju ctl` (`kaiju ctl shader matrix`) affect only the target window without changing your saved settings.
+
+### Socket discovery
+
+`kaiju ctl` finds a window in this order:
+
+1. `--socket=PATH`
+2. `$KAIJU_SOCKET` (set automatically inside Kaiju)
+3. The most recent live window in `$XDG_RUNTIME_DIR/kaiju/`
+
+To pass a custom socket path when launching Kaiju, run `kaiju --socket=/path/to.sock`.
+
+### Commands
+
+| Command | Effect |
+|---|---|
+| `kaiju ctl ls` | List all tabs and panes (`id`, `cwd`, `title`, foreground process, size) |
+| `kaiju ctl windows` | List all running Kaiju windows and their sockets |
+| `kaiju ctl status` | Show active shader, background, opacity, layout, tab, pane, and socket |
+| `kaiju ctl get-text [--pane=ID] [--all\|--lines=N]` | Read visible screen text, last `N` lines, or full scrollback |
+| `kaiju ctl new-tab [--cwd=DIR] [--layout=NAME] [--title=TEXT] [-- CMD...]` | Open a new tab and print its pane ID |
+| `kaiju ctl split [--pane=ID] [--direction=right\|down\|auto] [--cwd=DIR] [-- CMD...]` | Split a pane and print the new pane ID |
+| `kaiju ctl close [--pane=ID \| --tab=N]` | Close a pane or tab |
+| `kaiju ctl focus [--pane=ID \| --tab=N \| left\|right\|up\|down]` | Focus a pane, a 1-based tab, or a neighbor |
+| `kaiju ctl layout <NAME\|next\|previous> [--fill]` | Apply a layout (with `--fill`, start shells in empty slots) |
+| `kaiju ctl resize <left\|right\|up\|down>` | Resize the active pane |
+| `kaiju ctl swap <left\|right\|up\|down>` | Swap the active pane with its neighbor |
+| `kaiju ctl zoom` | Toggle pane zoom |
+| `kaiju ctl even` | Give all panes in the tab equal size |
+| `kaiju ctl send [--pane=ID] [--enter] [--raw] [TEXT...]` | Send text (or stdin) to a pane; unescapes `\n`, `\r`, `\t`, `\xNN` unless `--raw` |
+| `kaiju ctl action <NAME>` | Run any keybinding action (`clear`, `fullscreen`, `transparent`, ...) |
+| `kaiju ctl shader <NAME\|next\|previous>` | Set the shader for this window only |
+| `kaiju ctl background <none\|omarchy\|FILE\|next\|previous>` | Set the background for this window only |
+| `kaiju ctl opacity <NUMBER\|toggle>` | Set opacity or toggle transparency for this window only |
+| `kaiju ctl title [--pane=ID] <TEXT>` | Set the window or pane title |
+| `kaiju ctl toast <TEXT>` | Show a short toast message in the window |
+| `kaiju ctl reload` | Reload settings and theme |
+
+### Shell scripting
+
+```sh
+# Open a dev workspace in a new tab and send a command to the side pane
+PANE=$(kaiju ctl new-tab --layout=main --cwd="$PWD" --title="dev" -- nvim)
+SIDE=$(kaiju ctl split --pane="$PANE" --direction=right --cwd="$PWD")
+kaiju ctl send --pane="$SIDE" --enter "make test"
+kaiju ctl toast "Tests started"
+```
+
+### Scripting in Blood
+
+You can write typed Kaiju automation scripts in Blood and run them directly with `blood run workspace.blood`:
+
+```blood
+namespace workspace
+
+fn ctl(args: [str]) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("kaiju")
+    std.sys.arg(mut cmd, "ctl")
+    std.sys.arg(mut cmd, "--json")
+    for a in args { std.sys.arg(mut cmd, a) }
+    let out = std.sys.Process.run_status(cmd)?
+    std.text.from_utf8_lossy(out.stdout)
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    try {
+        let tab = ctl(["new-tab", "--layout=main", "--title=dev", "--", "nvim"])?
+        let pane = std.json.Cursor.new(tab).u64_or("pane", 0)?
+        let side = ctl(["split", "--pane=$pane", "--direction=right"])?
+        let side_id = std.json.Cursor.new(side).u64_or("pane", 0)?
+        let _ = ctl(["send", "--pane=$side_id", "--enter", "make test"])?
+        let _ = ctl(["shader", "phosphor"])?
+        std.sys.Stdio.write_out("Opened pane $side_id\n")?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1,
+        std.json.Bad { .. } => 2,
+    }
+}
+```
+
+### Socket protocol
+
+Tools that connect directly to `$KAIJU_SOCKET` send one newline-terminated JSON object per connection and receive one newline-terminated JSON reply with `"ok": true` or `"ok": false`:
+
+```sh
+printf '{"op":"status"}\n' | socat - UNIX-CONNECT:"$KAIJU_SOCKET"
+```
+
+### Agent skill
+
+The repository includes an Agent Skill at [skills/kaiju/SKILL.md](skills/kaiju/SKILL.md). Install it into your coding agent with:
+
+```sh
+npx skills add bjarneo/kaiju
+```
+
 ## Compatibility
 
 Kaiju sets `TERM=xterm-256color`, so programs also work over SSH without a terminfo file. It supports:
@@ -197,8 +301,10 @@ build/kaiju --config=/dev/null --shader=neon --shot=neon.png --shot-size=720x450
 | `src/term.blood`, `src/grid.blood`, `src/cell.blood` | The screen and the scrollback |
 | `src/render.blood`, `src/shaders.blood`, `src/glyphs.blood`, `src/sprite.blood` | The picture |
 | `src/app.blood`, `src/split.blood` | The window, and the panes with their layouts |
+| `src/ctl.blood` | The local control socket protocol and `kaiju ctl` client |
 | `src/config.blood`, `src/keys.blood`, `src/main.blood` | The settings, the keys and the command line |
-| `native/` | The C code for Wayland, EGL, the PTY, the fonts and the image files |
+| `native/` | The C code for Wayland, EGL, the PTY, the control socket, the fonts and the image files |
+| `skills/kaiju/` | The agent skill for controlling and scripting Kaiju |
 | `tools/` | Generators for the width table, the Wayland protocols and the shaders of the page |
 | `docs/` | The page at https://bjarneo.github.io/kaiju/ |
 

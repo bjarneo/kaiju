@@ -52,6 +52,19 @@ kaiju opacity 0.8
 
 All open windows follow at once.
 
+To control a single running window — or script workspaces from shell, Blood, or an AI agent — use `kaiju ctl`:
+
+```sh
+kaiju ctl ls
+kaiju ctl new-tab --layout=main -- nvim
+kaiju ctl split --direction=right -- make test
+kaiju ctl send --pane=2 --enter "git status"
+kaiju ctl get-text --pane=2
+kaiju ctl shader phosphor
+```
+
+Every Kaiju window listens on a private Unix socket and exports `KAIJU_SOCKET` and `KAIJU_PANE` to its shells. Pass `--json` to any `kaiju ctl` command for structured output.
+
 | Key | Action |
 |---|---|
 | `ctrl+shift+s` | Choose a shader |
@@ -62,7 +75,15 @@ All open windows follow at once.
 | `ctrl+shift+l` | Choose a layout for the panes |
 | `ctrl+shift+f1` | Show all keys |
 
-[MANUAL.md](MANUAL.md) has all keys and settings. It also shows how to add your own shader.
+[MANUAL.md](MANUAL.md) has all keys, settings, `kaiju ctl` commands, and Blood scripting examples. It also shows how to add your own shader.
+
+## Agent skill
+
+Kaiju ships an agent skill in [skills/kaiju/SKILL.md](skills/kaiju/SKILL.md) so AI coding agents can inspect panes, split layouts, run commands, and control shaders over `kaiju ctl`:
+
+```sh
+npx skills add bjarneo/kaiju
+```
 
 ## License
 

@@ -80,9 +80,11 @@ static void watch(int fd, short events, void (*ready)(int, void *), void *data) 
     if (watch_count < 64) watches[watch_count++] = (Watch){fd, events, ready, data};
 }
 void kj_watch_fd(int fd, void (*ready)(int, void *), void *data) { watch(fd, POLLIN, ready, data); }
+void kj_watch_fd_events(int fd, short events, void (*ready)(int, void *), void *data) { watch(fd, events, ready, data); }
 static void unwatch(int fd) {
     for (size_t i = 0; i < watch_count; i++) if (watches[i].fd == fd) { watches[i] = watches[--watch_count]; return; }
 }
+void kj_unwatch_fd(int fd) { unwatch(fd); }
 
 // ---- State ----
 
@@ -873,6 +875,7 @@ void kj_urgent(void) {
 }
 
 void kj_close(void) {
+    kj_ctl_stop();
     if (egl_pending) { pthread_join(egl_thread, NULL); egl_pending = false; }
     if (egl_done_fd >= 0) { close(egl_done_fd); egl_done_fd = -1; }
     free(pending_keymap); pending_keymap = NULL; pending_keymap_len = 0; pending_keymap_dirty = false;

@@ -1,0 +1,301 @@
+// Local Unix domain socket IPC for `kaiju ctl` remote control and scripting.
+#include "shim.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#define CTL_MAX_CLIENTS 32
+#define CTL_MAX_REQ (1u << 20)
+#define CTL_MAX_RESP (16u << 20)
+
+typedef struct {
+    int fd;
+    uint32_t req_id;
+    char *in;
+    size_t in_len, in_cap;
+    char *out;
+    size_t out_len, out_at;
+    bool dispatched;
+} CtlClient;
+
+static int listen_fd = -1;
+static char ctl_path[108];
+static CtlClient *clients[CTL_MAX_CLIENTS];
+static uint32_t next_req_id = 1;
+
+static uint8_t *call_resp;
+static size_t call_resp_len;
+
+const char *kj_ctl_path(void) { return ctl_path[0] ? ctl_path : NULL; }
+
+// Build the default directory for Kaiju sockets: `$XDG_RUNTIME_DIR/kaiju` or `/tmp/kaiju-<uid>`.
+size_t kj_ctl_dir(uint8_t *to, size_t room) {
+    const char *rt = getenv("XDG_RUNTIME_DIR");
+    int n;
+    if (rt && *rt) n = snprintf((char *)to, room, "%s/kaiju", rt);
+    else n = snprintf((char *)to, room, "/tmp/kaiju-%u", (unsigned)getuid());
+    if (n < 0) return 0;
+    return (size_t)n < room ? (size_t)n : (room ? room - 1 : 0);
+}
+
+static void drop_client(CtlClient *c) {
+    if (!c) return;
+    if (c->fd >= 0) {
+        kj_unwatch_fd(c->fd);
+        close(c->fd);
+    }
+    for (int i = 0; i < CTL_MAX_CLIENTS; i++) if (clients[i] == c) { clients[i] = NULL; break; }
+    free(c->in);
+    free(c->out);
+    free(c);
+}
+
+static void on_client_write(int fd, void *data) {
+    CtlClient *c = data;
+    while (c->out_at < c->out_len) {
+        ssize_t n = send(fd, c->out + c->out_at, c->out_len - c->out_at, MSG_NOSIGNAL);
+        if (n > 0) { c->out_at += (size_t)n; continue; }
+        if (n < 0 && (errno == EAGAIN || errno == EINTR)) return;
+        break;
+    }
+    drop_client(c);
+}
+
+static void on_client_read(int fd, void *data) {
+    CtlClient *c = data;
+    if (c->dispatched) return;
+    bool eof = false;
+    while (true) {
+        if (c->in_cap - c->in_len < 4096) {
+            size_t cap = c->in_cap ? c->in_cap * 2 : 4096;
+            if (cap > CTL_MAX_REQ + 1) cap = CTL_MAX_REQ + 1;
+            if (c->in_len >= CTL_MAX_REQ) { drop_client(c); return; }
+            char *next = realloc(c->in, cap);
+            if (!next) { drop_client(c); return; }
+            c->in = next;
+            c->in_cap = cap;
+        }
+        ssize_t n = read(fd, c->in + c->in_len, c->in_cap - c->in_len - 1);
+        if (n > 0) { c->in_len += (size_t)n; continue; }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && errno == EAGAIN) break;
+        eof = true;
+        break;
+    }
+    char *nl = c->in ? memchr(c->in, '\n', c->in_len) : NULL;
+    if (!nl && !eof) return;
+    size_t len = nl ? (size_t)(nl - c->in) : c->in_len;
+    if (len == 0) { drop_client(c); return; }
+    c->dispatched = true;
+    kj_unwatch_fd(fd);
+    c->req_id = next_req_id++;
+    if (c->req_id == 0) c->req_id = next_req_id++;
+    kj_push((KjEvent){.kind = EV_CTL, .a = c->req_id}, c->in, len);
+}
+
+static void on_accept(int fd, void *data) {
+    (void)data;
+    while (true) {
+        int cfd = accept4(fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        if (cfd < 0) {
+            if (errno == EINTR) continue;
+            return;
+        }
+        int slot = -1;
+        for (int i = 0; i < CTL_MAX_CLIENTS; i++) if (!clients[i]) { slot = i; break; }
+        if (slot < 0) { close(cfd); continue; }
+        CtlClient *c = calloc(1, sizeof *c);
+        if (!c) { close(cfd); continue; }
+        c->fd = cfd;
+        clients[slot] = c;
+        kj_watch_fd(cfd, on_client_read, c);
+    }
+}
+
+static void make_dir_0700(const char *path) {
+    char tmp[256];
+    size_t n = strlen(path);
+    if (n == 0 || n >= sizeof tmp) return;
+    memcpy(tmp, path, n + 1);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = 0;
+            mkdir(tmp, 0700);
+            *p = '/';
+        }
+    }
+    mkdir(tmp, 0700);
+}
+
+// Start listening on a local Unix socket. If `path_len == 0`, choose `$XDG_RUNTIME_DIR/kaiju/kaiju-<pid>.sock`.
+bool kj_ctl_start(const uint8_t *path, size_t path_len, uint8_t *out, size_t room, size_t *out_len) {
+    *out_len = 0;
+    if (listen_fd >= 0) {
+        size_t n = strlen(ctl_path);
+        if (n > room) n = room;
+        memcpy(out, ctl_path, n);
+        *out_len = n;
+        return true;
+    }
+    struct sockaddr_un addr = {0};
+    addr.sun_family = AF_UNIX;
+    if (path_len > 0) {
+        if (path_len >= sizeof addr.sun_path) return false;
+        memcpy(addr.sun_path, path, path_len);
+        addr.sun_path[path_len] = 0;
+        const char *slash = strrchr(addr.sun_path, '/');
+        if (slash && slash > addr.sun_path) {
+            char dir[108];
+            size_t dn = (size_t)(slash - addr.sun_path);
+            if (dn < sizeof dir) { memcpy(dir, addr.sun_path, dn); dir[dn] = 0; make_dir_0700(dir); }
+        }
+    } else {
+        char dir[96];
+        size_t dn = kj_ctl_dir((uint8_t *)dir, sizeof dir);
+        if (dn == 0 || dn >= sizeof dir) return false;
+        dir[dn] = 0;
+        make_dir_0700(dir);
+        chmod(dir, 0700);
+        int n = snprintf(addr.sun_path, sizeof addr.sun_path, "%s/kaiju-%ld.sock", dir, (long)getpid());
+        if (n <= 0 || (size_t)n >= sizeof addr.sun_path) return false;
+    }
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) return false;
+    unlink(addr.sun_path);
+    mode_t old_mask = umask(0177);
+    int ok = bind(fd, (struct sockaddr *)&addr, sizeof addr);
+    umask(old_mask);
+    if (ok < 0 || listen(fd, 16) < 0) {
+        close(fd);
+        unlink(addr.sun_path);
+        return false;
+    }
+    chmod(addr.sun_path, 0600);
+    listen_fd = fd;
+    size_t len = strlen(addr.sun_path);
+    memcpy(ctl_path, addr.sun_path, len + 1);
+    kj_watch_fd(listen_fd, on_accept, NULL);
+    size_t copy = len < room ? len : room;
+    memcpy(out, ctl_path, copy);
+    *out_len = copy;
+    return true;
+}
+
+// Send a JSON response line to the waiting client and close its connection.
+void kj_ctl_reply(uint32_t req_id, const uint8_t *data, size_t len) {
+    CtlClient *c = NULL;
+    for (int i = 0; i < CTL_MAX_CLIENTS; i++) {
+        if (clients[i] && clients[i]->req_id == req_id) { c = clients[i]; break; }
+    }
+    if (!c) return;
+    c->out = malloc(len + 1);
+    if (!c->out) { drop_client(c); return; }
+    memcpy(c->out, data, len);
+    c->out[len] = '\n';
+    c->out_len = len + 1;
+    c->out_at = 0;
+    while (c->out_at < c->out_len) {
+        ssize_t n = send(c->fd, c->out + c->out_at, c->out_len - c->out_at, MSG_NOSIGNAL);
+        if (n > 0) { c->out_at += (size_t)n; continue; }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && errno == EAGAIN) {
+            kj_watch_fd_events(c->fd, POLLOUT, on_client_write, c);
+            return;
+        }
+        break;
+    }
+    drop_client(c);
+}
+
+void kj_ctl_stop(void) {
+    for (int i = 0; i < CTL_MAX_CLIENTS; i++) if (clients[i]) drop_client(clients[i]);
+    if (listen_fd >= 0) {
+        kj_unwatch_fd(listen_fd);
+        close(listen_fd);
+        listen_fd = -1;
+    }
+    if (ctl_path[0]) {
+        unlink(ctl_path);
+        ctl_path[0] = 0;
+    }
+}
+
+// Client side: connect to `path`, send `req` + '\n', and buffer the full response. Return response length, or -1 on error.
+int64_t kj_ctl_call(const uint8_t *path, size_t path_len, const uint8_t *req, size_t req_len) {
+    free(call_resp);
+    call_resp = NULL;
+    call_resp_len = 0;
+    struct sockaddr_un addr = {0};
+    addr.sun_family = AF_UNIX;
+    if (path_len == 0 || path_len >= sizeof addr.sun_path) return -1;
+    memcpy(addr.sun_path, path, path_len);
+    addr.sun_path[path_len] = 0;
+
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    struct timeval tv = {.tv_sec = 5, .tv_usec = 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof addr) < 0) {
+        close(fd);
+        return -1;
+    }
+    size_t sent = 0;
+    while (sent < req_len) {
+        ssize_t n = send(fd, req + sent, req_len - sent, MSG_NOSIGNAL);
+        if (n > 0) { sent += (size_t)n; continue; }
+        if (n < 0 && errno == EINTR) continue;
+        close(fd);
+        return -1;
+    }
+    char nl = '\n';
+    while (send(fd, &nl, 1, MSG_NOSIGNAL) < 0) {
+        if (errno == EINTR) continue;
+        close(fd);
+        return -1;
+    }
+    shutdown(fd, SHUT_WR);
+
+    size_t cap = 4096, len = 0;
+    uint8_t *buf = malloc(cap);
+    if (!buf) { close(fd); return -1; }
+    while (true) {
+        if (cap - len < 4096) {
+            if (cap >= CTL_MAX_RESP) break;
+            size_t next_cap = cap * 2;
+            if (next_cap > CTL_MAX_RESP) next_cap = CTL_MAX_RESP;
+            uint8_t *nb = realloc(buf, next_cap);
+            if (!nb) { free(buf); close(fd); return -1; }
+            buf = nb;
+            cap = next_cap;
+        }
+        ssize_t n = read(fd, buf + len, cap - len);
+        if (n > 0) { len += (size_t)n; continue; }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) { free(buf); close(fd); return -1; }
+        break;
+    }
+    close(fd);
+    while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) len--;
+    call_resp = buf;
+    call_resp_len = len;
+    return (int64_t)len;
+}
+
+void kj_ctl_take(uint8_t *to, size_t room) {
+    if (call_resp && room > 0) {
+        size_t n = call_resp_len < room ? call_resp_len : room;
+        memcpy(to, call_resp, n);
+    }
+    free(call_resp);
+    call_resp = NULL;
+    call_resp_len = 0;
+}

@@ -16,6 +16,7 @@ priv const EV_CHANGED: u32 = 12
 priv const EV_DROP: u32 = 13
 priv const EV_RELOAD: u32 = 14
 priv const EV_PICTURE: u32 = 15
+priv const EV_CTL: u32 = 16
 
 /// A program and its terminal.
 pub struct Pane {
@@ -54,6 +55,7 @@ pub struct Start {
     pub hold: bool = false
     pub settings: Vec<(str, str)>
     pub config: str = ""
+    pub socket: str = ""
 }
 
 @derive(Copy, Eq)
@@ -138,6 +140,7 @@ pub struct App {
     lost: bool = false
     gl_ready: bool = false
     gl_error: str = ""
+    socket: str = ""
     code: i32 = 0
 }
 
@@ -187,7 +190,7 @@ pub fn load_theme(p: Paths, c: Config) -> Colors needs { std.sys.Fs } {
     colors
 }
 
-priv fn expand(p: Paths, path: str) -> str { if path.starts_with("~/") { "${p.home}${path[1..]}" } else { path.clone() } }
+pub fn expand(p: Paths, path: str) -> str { if path.starts_with("~/") { "${p.home}${path[1..]}" } else { path.clone() } }
 
 /// The built-in shaders, and the files in `~/.config/kaiju/shaders`.
 pub fn load_looks(p: Paths, c: Config) -> Vec<Look> needs { std.sys.Fs } {
@@ -202,7 +205,7 @@ pub fn load_looks(p: Paths, c: Config) -> Vec<Look> needs { std.sys.Fs } {
     all
 }
 
-priv fn file_look(path: str, code: str) -> Look {
+pub fn file_look(path: str, code: str) -> Look {
     let slash = path.rfind("/") ?? 0
     let name = path[slash + 1..].clone()
     let end = name.rfind(".") ?? name.len()
@@ -332,9 +335,9 @@ priv fn App.fit(mut a: App, i: u64, l: Layout) needs { Host } {
 
 priv fn set_size(pty: i32, l: Layout, c: Cell) needs { Host } { Sys.pty_size(pty, l.cols.to_u32(), l.rows.to_u32(), (l.cols * c.w).to_u32(), (l.rows * c.h).to_u32()) }
 
-priv fn App.opacity(a: App) -> f32 { if a.see_through { if a.cfg.opacity < 1.0 { 1.0 } else { a.cfg.transparent } } else { a.cfg.opacity } }
+pub fn App.opacity(a: App) -> f32 { if a.see_through { if a.cfg.opacity < 1.0 { 1.0 } else { a.cfg.transparent } } else { a.cfg.opacity } }
 
-priv fn App.show_opacity(mut a: App) needs { Host } {
+pub fn App.show_opacity(mut a: App) needs { Host } {
     Sys.opaque(a.opacity() >= 1.0)
     a.r.new_back()
     a.dirty = true
@@ -343,7 +346,7 @@ priv fn App.show_opacity(mut a: App) needs { Host } {
 // ---- Tabs ----
 
 /// The place of a pane in the list of programs.
-priv fn App.index(a: App, id: u64) -> Option<u64> {
+pub fn App.index(a: App, id: u64) -> Option<u64> {
     for i in 0..a.panes.len() { if a.panes[i].id == id { return .Some(i) } }
     .None
 }
@@ -372,24 +375,86 @@ priv fn App.attach(mut a: App, hole: Hole, pty: i32, child: i32, first: bool) ne
     a.panes.push(Pane { id: hole.id, term, pty, child, out: std.bytes.Bytes.new(), started: Sys.now() })
 }
 
-/// Start a program in each place that has none. The first pane of the window gets the program of the command line.
-priv fn App.fill(mut a: App, folder: str, first: bool) -> bool needs { Host } {
+/// Start a program in each place that has none. `target_id` (if > 0) receives `custom_args` and `custom_title`.
+priv fn App.fill_with(mut a: App, folder: str, first: bool, target_id: u64, custom_args: [u8], custom_title: str) -> bool needs { Host } {
     let c = a.r.fonts.cell
     let holes = std.mem.take(mut a.holes)
     let done = true
     for hole in holes {
         let main = first && hole.id == a.tabs[a.tab].focus
+        let is_target = target_id > 0 && hole.id == target_id
         let args = std.bytes.Bytes.new()
-        if main { args.push_bytes(a.start.args) }
+        if is_target && !custom_args.is_empty() { args.push_bytes(custom_args) }
+        else if main { args.push_bytes(a.start.args) }
         if args.is_empty() && !a.cfg.command.is_empty() { args.push_str("/bin/sh\0-c\0${a.cfg.command}\0") }
         let child: i32 = 0
         let l = hole.l
-        let pty = Sys.spawn(args, folder, VERSION, l.cols.to_u32(), l.rows.to_u32(), (l.cols * c.w).to_u32(), (l.rows * c.h).to_u32(), mut child)
-        if pty < 0 { a.tabs[a.tab].close(hole.id); done = false } else { a.attach(hole, pty, child, main) }
+        let pty = Sys.spawn(args, folder, VERSION, l.cols.to_u32(), l.rows.to_u32(), (l.cols * c.w).to_u32(), (l.rows * c.h).to_u32(), hole.id, mut child)
+        if pty < 0 { a.tabs[a.tab].close(hole.id); done = false } else {
+            a.attach(hole, pty, child, main)
+            if is_target && !custom_title.is_empty() {
+                if a.index(hole.id) is .Some(pi) { a.panes[pi].term.title = custom_title.clone() }
+            }
+        }
     }
     a.arrange()
     if !done { a.say("The system has no free PTY") }
     done
+}
+
+/// Start a program in each place that has none. The first pane of the window gets the program of the command line.
+pub fn App.fill(mut a: App, folder: str, first: bool) -> bool needs { Host } {
+    a.fill_with(folder, first, 0, [], "")
+}
+
+priv fn pack_cmd(cmd: Vec<str>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for part in cmd { out.push_str(part); out.push_byte(0) }
+    out
+}
+
+/// Open a new tab from `kaiju ctl` with optional layout, title, folder, and command.
+pub fn App.open_tab_custom(mut a: App, folder: str, layout: str, title: str, cmd: Vec<str>) -> Result<(u64, u64), str> needs { Host } {
+    let old = a.tab
+    if !a.tabs.is_empty() { a.tell_focus(false) }
+    let plan_name = if layout.is_empty() { a.cfg.layout.clone() } else { layout.clone() }
+    let tab = Tab.new(preset(plan_name), a.last_id + 1)
+    a.last_id += tab.order.len()
+    let focus_id = tab.focus
+    let at = if a.tabs.is_empty() { 0 } else { a.tab + 1 }
+    a.tabs.insert(at, move tab) ?? ()
+    a.tab = at
+    a.arrange()
+    let packed = pack_cmd(cmd)
+    let _ = a.fill_with(folder, false, focus_id, packed.view_of(), title)
+    let new = a.tab
+    if a.tabs[new].order.is_empty() {
+        let _ = a.tabs.remove(new) ?? return .Err("The system has no free PTY")
+        if !a.tabs.is_empty() { a.tab = old }
+        a.arrange()
+        return .Err("The system has no free PTY")
+    }
+    a.tab_changed()
+    a.arrange()
+    .Ok((a.tab + 1, a.tabs[a.tab].focus))
+}
+
+/// Split the active pane from `kaiju ctl` with direction, folder, and optional command.
+pub fn App.split_custom(mut a: App, dir: str, folder: str, cmd: Vec<str>) -> Result<u64, str> needs { Host } {
+    let id = a.last_id + 1
+    let area = a.layout_of(a.at).area
+    let across = if dir == "right" { true } else if dir == "down" { false } else { area.w >= area.h }
+    let own = dir == "right" || dir == "down"
+    let next = a.tabs[a.tab].clone()
+    if own { next.split(id, across) } else { next.add(id, across) }
+    if !a.has_room(next) { return .Err("There is no room for one more pane") }
+    a.last_id = id
+    a.tabs[a.tab] = move next
+    a.arrange()
+    let packed = pack_cmd(cmd)
+    if !a.fill_with(folder, false, id, packed.view_of(), "") { return .Err("The system has no free PTY") }
+    if a.index(id) is .Some(i) { a.go_pane(i) }
+    .Ok(id)
 }
 
 /// Add a tab with the layout of the settings. Its places have no programs yet.
@@ -452,7 +517,7 @@ priv fn App.last_used(a: App, t: u64) -> u64 {
     best ?? 0
 }
 
-priv fn App.go_tab(mut a: App, t: u64) needs { Host } {
+pub fn App.go_tab(mut a: App, t: u64) needs { Host } {
     if t >= a.tabs.len() || t == a.tab { return }
     a.tell_focus(false)
     a.tab = t
@@ -462,7 +527,7 @@ priv fn App.go_tab(mut a: App, t: u64) needs { Host } {
 }
 
 /// Give the keyboard to a pane in the window.
-priv fn App.go_pane(mut a: App, i: u64) needs { Host } {
+pub fn App.go_pane(mut a: App, i: u64) needs { Host } {
     if i == a.at { return }
     a.tell_focus(false)
     a.at = i
@@ -505,7 +570,7 @@ priv fn App.add_pane(mut a: App, across: bool, own: bool) needs { Host } {
 }
 
 /// Close a pane. The last pane closes its tab, and the last tab closes the window.
-priv fn App.drop_pane(mut a: App, i: u64) needs { Host, std.sys.Fs } {
+pub fn App.drop_pane(mut a: App, i: u64) needs { Host, std.sys.Fs } {
     // The menu shows a trial of the tab, so the tab comes back first.
     if a.menu == .Layouts { a.close_menu(false) }
     let id = a.panes[i].id
@@ -527,7 +592,7 @@ priv fn App.drop_pane(mut a: App, i: u64) needs { Host, std.sys.Fs } {
     a.arrange()
 }
 
-priv fn App.drop_tab(mut a: App, t: u64) needs { Host, std.sys.Fs } {
+pub fn App.drop_tab(mut a: App, t: u64) needs { Host, std.sys.Fs } {
     let ids = a.tabs[t].order.clone()
     for id in ids { if a.index(id) is .Some(i) { a.drop_pane(i); if a.quit { return } } }
 }
@@ -548,13 +613,13 @@ priv fn App.grow_pane(mut a: App, side: Side) needs { Host } {
 }
 
 /// Use a layout for the panes of the tab. With `fill`, its empty places get new numbers.
-priv fn App.use_plan(mut a: App, p: Preset, fill: bool) needs { Host } {
+pub fn App.use_plan(mut a: App, p: Preset, fill: bool) needs { Host } {
     let first = a.last_id + 1
     a.tabs[a.tab].use_plan(p, first, fill)
     a.arrange()
 }
 
-priv fn App.title_of(a: App, t: u64) -> str {
+pub fn App.title_of(a: App, t: u64) -> str {
     let i = a.index(a.tabs[t].focus) ?? return "kaiju"
     if !a.panes[i].term.title.is_empty() { return short_title(a.panes[i].term.title) }
     if !a.panes[i].term.folder.is_empty() { return short_path(a.paths, a.panes[i].term.folder) }
@@ -571,9 +636,9 @@ priv fn short_title(title: str) -> str {
 
 priv fn short_path(p: Paths, path: str) -> str { if p.home.len() > 1 && path.starts_with(p.home) { "~${path[p.home.len()..]}" } else { path.clone() } }
 
-priv fn App.show_title(a: App) needs { Host } { if a.start.title.is_empty() { Sys.title(a.title_of(a.tab)) } else { Sys.title(a.start.title) } }
+pub fn App.show_title(a: App) needs { Host } { if a.start.title.is_empty() { Sys.title(a.title_of(a.tab)) } else { Sys.title(a.start.title) } }
 
-priv fn App.folder(a: App) -> str needs { Host } {
+pub fn App.folder(a: App) -> str needs { Host } {
     let tab = a.panes[a.at]
     let to: Vec<u8> = Vec.filled(4096, 0u8)
     let n = Sys.folder(tab.pty, tab.child, mut to)
@@ -583,7 +648,7 @@ priv fn App.folder(a: App) -> str needs { Host } {
 
 priv fn App.send(mut a: App, bytes: [u8]) needs { Host } { a.send_to(a.at, bytes) }
 
-priv fn App.send_to(mut a: App, i: u64, bytes: [u8]) needs { Host } {
+pub fn App.send_to(mut a: App, i: u64, bytes: [u8]) needs { Host } {
     if bytes.is_empty() { return }
     a.panes[i].out.push_bytes(bytes)
     a.flush(i)
@@ -646,7 +711,7 @@ priv fn shell_words(list: str) -> str {
 
 // ---- Actions ----
 
-priv fn App.act(mut a: App, action: Action) needs { Host, std.sys.Fs } {
+pub fn App.act(mut a: App, action: Action) needs { Host, std.sys.Fs } {
     // An action can change the panes. So it ends the drag of a gap and the trial of a layout first.
     a.grip = .None
     if a.menu == .Layouts && !(action is .Layouts) { a.close_menu(false) }
@@ -729,10 +794,10 @@ priv fn App.act(mut a: App, action: Action) needs { Host, std.sys.Fs } {
 }
 
 /// Show the panes that the zoom hides.
-priv fn App.show_all(mut a: App) needs { Host } { let t = a.tab; if a.tabs[t].zoom { a.tabs[t].zoom = false; a.arrange() } }
+pub fn App.show_all(mut a: App) needs { Host } { let t = a.tab; if a.tabs[t].zoom { a.tabs[t].zoom = false; a.arrange() } }
 
 /// Show a short message.
-priv fn App.say(mut a: App, text: str) needs { Host } {
+pub fn App.say(mut a: App, text: str) needs { Host } {
     a.toast = text.clone()
     a.toast_until = Sys.now() + 1.6
     a.dirty = true
@@ -768,7 +833,7 @@ priv fn App.new_font(mut a: App, fresh: bool) needs { Host } {
 /// The height of a font in pixels. One point is 1/72 of an inch, and the screen has 96 dots for each inch.
 pub fn font_pixels(points: f32, scale: f32) -> f32 { points * 96.0 / 72.0 * scale }
 
-priv fn App.use_shader(mut a: App, name: str) -> bool needs { Host } {
+pub fn App.use_shader(mut a: App, name: str) -> bool needs { Host } {
     for i in 0..a.r.looks.len() {
         if a.r.looks[i].name != name { continue }
         let problem = a.r.set_look(i, a.cfg.trail)
@@ -787,7 +852,7 @@ priv fn App.use_shader(mut a: App, name: str) -> bool needs { Host } {
 }
 
 /// The pictures that the user can choose.
-priv fn App.backgrounds(a: App) -> Vec<Item> needs { std.sys.Fs } { list_backgrounds(a.paths) }
+pub fn App.backgrounds(a: App) -> Vec<Item> needs { std.sys.Fs } { list_backgrounds(a.paths) }
 
 pub fn list_backgrounds(p: Paths) -> Vec<Item> needs { std.sys.Fs } {
     let out: Vec<Item> = [
@@ -807,7 +872,7 @@ pub fn list_backgrounds(p: Paths) -> Vec<Item> needs { std.sys.Fs } {
     out
 }
 
-priv fn App.use_background(mut a: App, value: str) needs { Host, std.sys.Fs } {
+pub fn App.use_background(mut a: App, value: str) needs { Host, std.sys.Fs } {
     a.cfg.background = value.clone()
     let path = if value == "none" || value.is_empty() { "" } else if value == "omarchy" { "${a.paths.omarchy}/background" } else { expand(a.paths, value) }
     // A link can point to a new picture, so the real path decides.
@@ -1472,12 +1537,13 @@ priv fn App.event(mut a: App, e: Event) needs { Host, std.sys.Fs } {
                 a.dirty = true
             }
         }
+        EV_CTL => a.ctl(e.a, text)
         _ => {}
     }
 }
 
 /// Read the settings and the theme again, and change only what is different.
-priv fn App.reload(mut a: App) needs { Host, std.sys.Fs } {
+pub fn App.reload(mut a: App) needs { Host, std.sys.Fs } {
     let old = std.mem.replace(mut a.cfg, load_config(a.paths, a.start))
     if a.menu == .Shaders || a.menu == .Backgrounds { a.menu = .None }
     a.theme = load_theme(a.paths, a.cfg)
@@ -1560,6 +1626,7 @@ priv fn App.reap(mut a: App, mut buffer: Vec<u8>) needs { Host, std.sys.Fs } {
         Sys.pty_finish(a.panes[i].pty)
         for _ in 0..64u32 { if a.pull(i, mut buffer) == 0 { break } }
         a.panes[i].child = 0
+        a.panes[i].status = status
         a.code = status
         let short = status == 127 && Sys.now() - a.panes[i].started < 2.0
         if a.start.hold || short {
@@ -1778,15 +1845,21 @@ pub fn start_app(move start: Start, shot: Option<Shot>) -> Result<u8, str> needs
     let early_child: i32 = 0
     let (w, h, units): (i32, i32, u32) = (0, 0, 120)
     let is_shot = shot is .Some(_)
+    let socket = ""
+    if !is_shot || !start.socket.is_empty() {
+        let sbuf: Vec<u8> = Vec.filled(256, 0u8)
+        let slen: u64 = 0
+        if Sys.ctl_start(start.socket, mut sbuf, mut slen) { socket = std.text.from_utf8_lossy(sbuf[..slen]) }
+    }
     let problem = if shot is .Some(s) { Sys.open_offscreen(s.w, s.h, s.scale) } else {
-        if !Sys.connect() { return .Err("Kaiju cannot connect to a Wayland compositor. It does not run on X11.") }
+        if !Sys.connect() { Sys.ctl_stop(); return .Err("Kaiju cannot connect to a Wayland compositor. It does not run on X11.") }
         let p = Sys.open_surface(title, start.app_id, 0, 0)
         if p == 0 {
             // Spawn the initial child in parallel with background EGL initialization.
             let args = std.bytes.Bytes.new()
             args.push_bytes(start.args)
             if args.is_empty() && !cfg.command.is_empty() { args.push_str("/bin/sh\0-c\0${cfg.command}\0") }
-            early_pty = Sys.spawn(args, folder, VERSION, 80, 24, 640, 384, mut early_child)
+            early_pty = Sys.spawn(args, folder, VERSION, 80, 24, 640, 384, 1, mut early_child)
             if early_pty < 0 { Sys.close(); return .Err("The system has no free PTY.") }
         }
         p
@@ -1820,7 +1893,7 @@ pub fn start_app(move start: Start, shot: Option<Shot>) -> Result<u8, str> needs
     }
     let a = App {
         start, cfg, theme, paths, r: renderer, panes: [], tabs: [], views: [], holes: [], edges: [], swallow: [], items: []
-        w: w.to_u64(), h: h.to_u64(), scale, focus: is_shot, gl_ready: is_shot, began: Sys.now()
+        w: w.to_u64(), h: h.to_u64(), scale, focus: is_shot, gl_ready: is_shot, socket, began: Sys.now()
     }
     if early_pty >= 0 {
         // The first program runs already. It gets its size now, and the other places of the layout get their programs.
@@ -1881,8 +1954,8 @@ priv fn App.take(mut a: App, s: Shot) -> Result<u8, str> needs { Host, std.sys.F
             else { a.send(unescape(key)) }
         }
     }
-    if a.quit { return .Err("All tabs closed before the picture.") }
-    if s.text { return .Err(a.panes[a.at].term.screen_text()) }
+    if a.quit { Sys.ctl_stop(); return .Err("All tabs closed before the picture.") }
+    if s.text { let text = a.panes[a.at].term.screen_text(); Sys.ctl_stop(); return .Err(text) }
     let target = Target {}
     let _ = target.fit(a.w, a.h, 0x8058, false)
     a.dirty = true
@@ -1893,6 +1966,7 @@ priv fn App.take(mut a: App, s: Shot) -> Result<u8, str> needs { Host, std.sys.F
     let pixels: Vec<u8> = Vec.filled(a.w * a.h * 4, 0u8)
     Gl.read(0, 0, a.w.to_i32(), a.h.to_i32(), 0x1908, 0x1401, mut pixels)
     for pane in a.panes { Sys.hangup(pane.child) }
+    Sys.ctl_stop()
     if !Sys.save_png(s.path, a.w.to_u32(), a.h.to_u32(), pixels) { return .Err("Kaiju cannot write ${s.path}") }
     .Ok(0)
 }

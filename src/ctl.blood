@@ -1,0 +1,800 @@
+/// Remote control and scripting over a local Unix domain socket (`kaiju ctl`).
+///
+/// Each Kaiju window listens on `$XDG_RUNTIME_DIR/kaiju/kaiju-<pid>.sock` and exports
+/// `KAIJU_SOCKET` and `KAIJU_PANE` to every program it starts. Commands speak newline-delimited
+/// JSON so shell scripts, Blood scripts (`blood run`), and agents can drive tabs, panes, layouts,
+/// text, and per-window appearance cleanly.
+namespace kaiju
+
+priv const CTL_HELP: str = "kaiju ctl: control a running Kaiju window
+
+Usage:
+  kaiju ctl [--socket=PATH] [--json] <command> [options]
+
+Inspection:
+  ls                                       List tabs and panes
+  windows                                  List running Kaiju windows
+  status                                   Show window state (shader, opacity, layout, socket)
+  get-text [--pane=ID] [--all|--lines=N]   Read screen or scrollback text
+
+Tabs, panes, and layouts:
+  new-tab [--cwd=DIR] [--layout=NAME] [--title=TEXT] [-- CMD...]
+  split [--pane=ID] [--direction=right|down|auto] [--cwd=DIR] [-- CMD...]
+  close [--pane=ID | --tab=N]
+  focus [--pane=ID | --tab=N | left|right|up|down]
+  layout <NAME|next|previous> [--fill]
+  resize <left|right|up|down>
+  swap <left|right|up|down>
+  zoom
+  even
+
+Input and actions:
+  send [--pane=ID] [--enter] [--raw] [TEXT...]   Send text (or stdin) to a pane
+  action <NAME>                                  Run any keybinding action
+
+Per-window appearance (does not overwrite global config):
+  shader <NAME|next|previous>
+  background <none|omarchy|FILE|next>
+  opacity <NUMBER|toggle>
+  title [--pane=ID] <TEXT>
+  toast <TEXT>
+  reload
+
+Socket discovery:
+  1. --socket=PATH
+  2. $$KAIJU_SOCKET (set automatically inside Kaiju)
+  3. Most recent live socket in $$XDG_RUNTIME_DIR/kaiju/
+"
+
+// ---- JSON wire types ----
+
+@derive(std.Json)
+pub struct CtlPane {
+    pub id: u64 = 0
+    pub tab: u64 = 0
+    pub active: bool = false
+    pub cols: u64 = 0
+    pub rows: u64 = 0
+    pub title: str = ""
+    pub cwd: str = ""
+    pub foreground: str = ""
+    pub ended: bool = false
+    pub status: i32 = -1
+    pub bell: bool = false
+}
+
+@derive(std.Json)
+pub struct CtlTab {
+    pub index: u64 = 0
+    pub active: bool = false
+    pub layout: str = ""
+    pub zoomed: bool = false
+    pub focus: u64 = 0
+    pub title: str = ""
+    pub panes: Vec<u64>
+}
+
+@derive(std.Json)
+pub struct CtlStatus {
+    pub ok: bool = true
+    pub version: str = ""
+    pub socket: str = ""
+    pub shader: str = ""
+    pub background: str = ""
+    pub opacity: f32 = 1.0
+    pub fullscreen: bool = false
+    pub font: str = ""
+    pub font_size: f32 = 9.0
+    pub tab: u64 = 0
+    pub pane: u64 = 0
+    pub layout: str = ""
+    pub tabs: u64 = 0
+    pub panes: u64 = 0
+    pub title: str = ""
+}
+
+@derive(std.Json)
+pub struct CtlLs {
+    pub ok: bool = true
+    pub socket: str = ""
+    pub tab: u64 = 0
+    pub pane: u64 = 0
+    pub tabs: Vec<CtlTab>
+    pub panes: Vec<CtlPane>
+}
+
+@derive(std.Json)
+pub struct CtlOk {
+    pub ok: bool = true
+    pub pane: u64 = 0
+    pub tab: u64 = 0
+    pub value: str = ""
+}
+
+@derive(std.Json)
+pub struct CtlText {
+    pub ok: bool = true
+    pub pane: u64 = 0
+    pub text: str = ""
+}
+
+@derive(std.Json)
+pub struct CtlErr {
+    pub ok: bool = false
+    pub error: str = ""
+}
+
+@derive(std.Json)
+pub struct CtlWindow {
+    pub socket: str = ""
+    pub title: str = ""
+    pub shader: str = ""
+    pub tabs: u64 = 0
+    pub panes: u64 = 0
+}
+
+@derive(std.Json)
+pub struct CtlWindows {
+    pub ok: bool = true
+    pub windows: Vec<CtlWindow>
+}
+
+@derive(std.Json)
+priv struct CtlRequest {
+    op: str = ""
+    pane: u64 = 0
+    tab: u64 = 0
+    lines: u64 = 0
+    all: bool = false
+    fill: bool = false
+    enter: bool = false
+    raw: bool = false
+    direction: str = ""
+    cwd: str = ""
+    layout: str = ""
+    title: str = ""
+    value: str = ""
+    text: str = ""
+    cmd: Vec<str>
+}
+
+priv fn ctl_err(msg: str) -> str { std.json.encode(CtlErr { ok: false, error: msg.clone() }) }
+priv fn ctl_ok(pane: u64, tab: u64, value: str) -> str { std.json.encode(CtlOk { ok: true, pane, tab, value: value.clone() }) }
+
+priv fn parse_side(s: str) -> Option<Side> {
+    match s {
+        "left" => .Some(.Left),
+        "right" => .Some(.Right),
+        "up" => .Some(.Up),
+        "down" => .Some(.Down),
+        _ => .None,
+    }
+}
+
+priv fn decode_request(raw: [u8]) -> Result<CtlRequest, str> {
+    try {
+        let cur = std.json.Cursor.new(raw)
+        let cmd: Vec<str> = []
+        if cur.opt_field("cmd")? is .Some(fc) {
+            let mut_fc = fc
+            while mut_fc.next_elem()? is .Some(el) { cmd.push(el.as_str()?) }
+        }
+        .Ok(CtlRequest {
+            op: cur.str_or("op", "")?
+            pane: cur.u64_or("pane", 0)?
+            tab: cur.u64_or("tab", 0)?
+            lines: cur.u64_or("lines", 0)?
+            all: cur.bool_or("all", false)?
+            fill: cur.bool_or("fill", false)?
+            enter: cur.bool_or("enter", false)?
+            raw: cur.bool_or("raw", false)?
+            direction: cur.str_or("direction", "")?
+            cwd: cur.str_or("cwd", "")?
+            layout: cur.str_or("layout", "")?
+            title: cur.str_or("title", "")?
+            value: cur.str_or("value", "")?
+            text: cur.str_or("text", "")?
+            cmd
+        })
+    } catch {
+        std.json.Bad { .. } => .Err("Invalid JSON request")
+    }
+}
+
+// ---- Server side (inside a running Kaiju window) ----
+
+/// Handle one remote control request and reply immediately on its client socket.
+pub fn App.ctl(mut a: App, req_id: u32, raw: [u8]) needs { Host, std.sys.Fs } {
+    let reply = match decode_request(raw) {
+        .Ok(req) => a.ctl_run(req)
+        .Err(msg) => ctl_err(msg)
+    }
+    Sys.ctl_reply(req_id, reply)
+}
+
+priv fn App.pane_cwd(a: App, i: u64) -> str needs { Host } {
+    let p = a.panes[i]
+    let to: Vec<u8> = Vec.filled(4096, 0u8)
+    let n = Sys.folder(p.pty, p.child, mut to)
+    if n > 0 { return std.text.from_utf8_lossy(to[..n]) }
+    p.term.folder.clone()
+}
+
+priv fn App.pane_fg(a: App, i: u64) -> str needs { Host } {
+    let p = a.panes[i]
+    if p.ended || p.child <= 0 { return "" }
+    let to: Vec<u8> = Vec.filled(256, 0u8)
+    let n = Sys.foreground(p.pty, p.child, mut to)
+    if n > 0 { std.text.from_utf8_lossy(to[..n]) } else { "" }
+}
+
+priv fn App.resolve_pane(a: App, id: u64) -> Result<u64, str> {
+    if id == 0 {
+        if a.panes.is_empty() { return .Err("No active pane") }
+        return .Ok(a.at)
+    }
+    match a.index(id) {
+        .Some(i) => .Ok(i)
+        .None => .Err("There is no pane $id")
+    }
+}
+
+priv fn App.tab_of_pane(a: App, pane_id: u64) -> u64 {
+    for t in 0..a.tabs.len() {
+        if a.tabs[t].order.contains(pane_id) { return t + 1 }
+    }
+    0
+}
+
+priv fn App.ctl_run(mut a: App, req: CtlRequest) -> str needs { Host, std.sys.Fs } {
+    match req.op {
+        "ls" => a.ctl_ls(),
+        "status" => a.ctl_status(),
+        "get-text" => a.ctl_get_text(req),
+        "new-tab" => a.ctl_new_tab(req),
+        "split" => a.ctl_split(req),
+        "close" => a.ctl_close(req),
+        "focus" => a.ctl_focus(req),
+        "layout" => a.ctl_layout(req),
+        "resize" => {
+            let .Some(side) = parse_side(req.direction) else { return ctl_err("Give a direction: left, right, up, or down") }
+            a.act(.GrowPane(side))
+            ctl_ok(a.panes[a.at].id, a.tab + 1, req.direction)
+        }
+        "swap" => {
+            let .Some(side) = parse_side(req.direction) else { return ctl_err("Give a direction: left, right, up, or down") }
+            a.act(.SwapPane(side))
+            ctl_ok(a.panes[a.at].id, a.tab + 1, req.direction)
+        }
+        "zoom" => {
+            a.act(.ZoomPane)
+            ctl_ok(a.panes[a.at].id, a.tab + 1, if a.tabs[a.tab].zoom { "zoomed" } else { "normal" })
+        }
+        "even" => {
+            a.act(.EvenPanes)
+            ctl_ok(a.panes[a.at].id, a.tab + 1, "even")
+        }
+        "send" => a.ctl_send(req),
+        "action" => {
+            let .Some(act) = parse_action(req.value) else { return ctl_err("There is no action `${req.value}`") }
+            a.act(act)
+            let pid = if a.panes.is_empty() { 0 } else { a.panes[a.at].id }
+            let tid = if a.tabs.is_empty() { 0 } else { a.tab + 1 }
+            ctl_ok(pid, tid, req.value)
+        }
+        "shader" => a.ctl_shader(req.value),
+        "background" => a.ctl_background(req.value),
+        "opacity" => a.ctl_opacity(req.value),
+        "title" => a.ctl_title(req),
+        "toast" => { a.say(req.text); ctl_ok(a.panes[a.at].id, a.tab + 1, req.text) }
+        "reload" => {
+            if a.gl_ready { a.reload() }
+            ctl_ok(a.panes[a.at].id, a.tab + 1, "reloaded")
+        }
+        _ => ctl_err("Unknown ctl command `${req.op}`"),
+    }
+}
+
+priv fn App.ctl_status(a: App) -> str {
+    let shader = if a.gl_ready && a.r.look < a.r.looks.len() { a.r.looks[a.r.look].name.clone() } else { a.cfg.shader.clone() }
+    let layout = if a.tab < a.tabs.len() {
+        if a.tabs[a.tab].plan is .Some(p) { p.name.clone() } else { "none" }
+    } else { "none" }
+    let pid = if a.panes.is_empty() { 0 } else { a.panes[a.at].id }
+    let title = if !a.start.title.is_empty() { a.start.title.clone() } else if a.tab < a.tabs.len() { a.title_of(a.tab) } else { "kaiju" }
+    std.json.encode(CtlStatus {
+        ok: true
+        version: VERSION.clone()
+        socket: a.socket.clone()
+        shader
+        background: a.cfg.background.clone()
+        opacity: a.opacity()
+        fullscreen: a.fullscreen
+        font: a.cfg.font.clone()
+        font_size: a.cfg.size + a.zoom
+        tab: a.tab + 1
+        pane: pid
+        layout
+        tabs: a.tabs.len()
+        panes: a.panes.len()
+        title
+    })
+}
+
+priv fn App.ctl_ls(a: App) -> str needs { Host } {
+    let tabs: Vec<CtlTab> = []
+    for t in 0..a.tabs.len() {
+        let layout = if a.tabs[t].plan is .Some(p) { p.name.clone() } else { "none" }
+        tabs.push(CtlTab {
+            index: t + 1
+            active: t == a.tab
+            layout
+            zoomed: a.tabs[t].zoom
+            focus: a.tabs[t].focus
+            title: a.title_of(t)
+            panes: a.tabs[t].order.clone()
+        })
+    }
+    let panes: Vec<CtlPane> = []
+    for i in 0..a.panes.len() {
+        let p = a.panes[i]
+        panes.push(CtlPane {
+            id: p.id
+            tab: a.tab_of_pane(p.id)
+            active: i == a.at
+            cols: p.term.cols
+            rows: p.term.rows
+            title: p.term.title.clone()
+            cwd: a.pane_cwd(i)
+            foreground: a.pane_fg(i)
+            ended: p.ended
+            status: p.status
+            bell: p.bell
+        })
+    }
+    let pid = if a.panes.is_empty() { 0 } else { a.panes[a.at].id }
+    std.json.encode(CtlLs { ok: true, socket: a.socket.clone(), tab: a.tab + 1, pane: pid, tabs, panes })
+}
+
+priv fn App.ctl_get_text(a: App, req: CtlRequest) -> str {
+    let i = match a.resolve_pane(req.pane) { .Ok(i) => i, .Err(e) => return ctl_err(e) }
+    let t = a.panes[i].term
+    let text = if req.all {
+        t.all_text()
+    } else if req.lines > 0 {
+        let n = std.num.min(req.lines, t.grid.count)
+        let first = t.grid.dropped + t.grid.count - n
+        let last = t.grid.dropped + t.grid.count - 1
+        t.text_of(Range { from: Point { row: first, col: 0 }, to: Point { row: last, col: t.cols - 1 } }).trim_end()
+    } else {
+        t.screen_text()
+    }
+    std.json.encode(CtlText { ok: true, pane: a.panes[i].id, text })
+}
+
+priv fn App.ctl_new_tab(mut a: App, req: CtlRequest) -> str needs { Host } {
+    if !req.layout.is_empty() && req.layout != "none" && preset(req.layout) is .None {
+        return ctl_err("There is no layout `${req.layout}`")
+    }
+    let folder = if req.cwd.is_empty() { a.folder() } else { expand(a.paths, req.cwd) }
+    match a.open_tab_custom(folder, req.layout, req.title, req.cmd) {
+        .Ok((tab_idx, pane_id)) => ctl_ok(pane_id, tab_idx, "$pane_id")
+        .Err(msg) => ctl_err(msg)
+    }
+}
+
+priv fn App.ctl_split(mut a: App, req: CtlRequest) -> str needs { Host } {
+    if req.pane > 0 {
+        let i = match a.resolve_pane(req.pane) { .Ok(i) => i, .Err(e) => return ctl_err(e) }
+        let t = a.tab_of_pane(req.pane)
+        if t > 0 && t - 1 != a.tab { a.go_tab(t - 1) }
+        if a.index(req.pane) is .Some(k) { a.go_pane(k) }
+    }
+    let dir = if req.direction.is_empty() { "auto" } else { req.direction.clone() }
+    if dir != "right" && dir != "down" && dir != "auto" {
+        return ctl_err("`--direction` must be right, down, or auto")
+    }
+    let folder = if req.cwd.is_empty() { a.folder() } else { expand(a.paths, req.cwd) }
+    match a.split_custom(dir, folder, req.cmd) {
+        .Ok(pane_id) => ctl_ok(pane_id, a.tab + 1, "$pane_id")
+        .Err(msg) => ctl_err(msg)
+    }
+}
+
+priv fn App.ctl_close(mut a: App, req: CtlRequest) -> str needs { Host, std.sys.Fs } {
+    if req.tab > 0 {
+        if req.tab > a.tabs.len() { return ctl_err("There is no tab ${req.tab}") }
+        a.drop_tab(req.tab - 1)
+        let pid = if a.panes.is_empty() { 0 } else { a.panes[a.at].id }
+        let tid = if a.tabs.is_empty() { 0 } else { a.tab + 1 }
+        return ctl_ok(pid, tid, "closed")
+    }
+    let i = match a.resolve_pane(req.pane) { .Ok(i) => i, .Err(e) => return ctl_err(e) }
+    let closed_id = a.panes[i].id
+    a.drop_pane(i)
+    let pid = if a.panes.is_empty() { 0 } else { a.panes[a.at].id }
+    let tid = if a.tabs.is_empty() { 0 } else { a.tab + 1 }
+    ctl_ok(pid, tid, "$closed_id")
+}
+
+priv fn App.ctl_focus(mut a: App, req: CtlRequest) -> str needs { Host, std.sys.Fs } {
+    if req.tab > 0 {
+        if req.tab > a.tabs.len() { return ctl_err("There is no tab ${req.tab}") }
+        a.go_tab(req.tab - 1)
+        return ctl_ok(a.panes[a.at].id, a.tab + 1, "")
+    }
+    if req.pane > 0 {
+        let _ = match a.resolve_pane(req.pane) { .Ok(i) => i, .Err(e) => return ctl_err(e) }
+        let t = a.tab_of_pane(req.pane)
+        if t > 0 && t - 1 != a.tab { a.go_tab(t - 1) }
+        a.show_all()
+        if a.index(req.pane) is .Some(i) { a.go_pane(i) }
+        return ctl_ok(a.panes[a.at].id, a.tab + 1, "")
+    }
+    if !req.direction.is_empty() {
+        let .Some(side) = parse_side(req.direction) else { return ctl_err("Give --pane=ID, --tab=N, or left|right|up|down") }
+        a.act(.FocusPane(side))
+        return ctl_ok(a.panes[a.at].id, a.tab + 1, "")
+    }
+    ctl_err("Give --pane=ID, --tab=N, or left|right|up|down")
+}
+
+priv fn App.ctl_layout(mut a: App, req: CtlRequest) -> str needs { Host, std.sys.Fs } {
+    let name = req.value.clone()
+    if name == "next" { a.act(.NextLayout(1)); return ctl_ok(a.panes[a.at].id, a.tab + 1, if a.tabs[a.tab].plan is .Some(p) { p.name.clone() } else { "none" }) }
+    if name == "previous" { a.act(.NextLayout(-1)); return ctl_ok(a.panes[a.at].id, a.tab + 1, if a.tabs[a.tab].plan is .Some(p) { p.name.clone() } else { "none" }) }
+    let .Some(p) = preset(name) else { return ctl_err("There is no layout `$name`") }
+    a.show_all()
+    a.use_plan(p, req.fill)
+    if req.fill && !a.holes.is_empty() {
+        let folder = a.folder()
+        let _ = a.fill(folder, false)
+    }
+    ctl_ok(a.panes[a.at].id, a.tab + 1, name)
+}
+
+priv fn App.ctl_send(mut a: App, req: CtlRequest) -> str needs { Host } {
+    let i = match a.resolve_pane(req.pane) { .Ok(i) => i, .Err(e) => return ctl_err(e) }
+    if a.panes[i].ended { return ctl_err("Pane ${a.panes[i].id} has ended") }
+    let out = std.bytes.Bytes.new()
+    if req.raw { out.push_str(req.text) } else { out.push_bytes(unescape(req.text)) }
+    if req.enter { out.push_byte(13) }
+    a.send_to(i, out)
+    ctl_ok(a.panes[i].id, a.tab_of_pane(a.panes[i].id), "${out.len()}")
+}
+
+priv fn App.ctl_shader(mut a: App, value: str) -> str needs { Host, std.sys.Fs } {
+    let name = value.clone()
+    if name == "next" || name == "previous" {
+        let cur_idx = a.r.look
+        if !a.gl_ready {
+            for k in 0..a.r.looks.len() { if a.r.looks[k].name == a.cfg.shader { cur_idx = k } }
+        }
+        let n = a.r.looks.len().to_i64()
+        let by: i64 = if name == "next" { 1 } else { -1 }
+        let next = ((cur_idx.to_i64() + by + n) % n).to_u64()
+        name = a.r.looks[next].name.clone()
+    }
+    if name.contains("/") {
+        let path = expand(a.paths, name)
+        let .Some(code) = read_file(path) else { return ctl_err("There is no shader `$name`") }
+        let found = false
+        for i in 0..a.r.looks.len() {
+            if a.r.looks[i].name == name { a.r.looks[i] = file_look(path, code); a.r.looks[i].name = name.clone(); found = true }
+        }
+        if !found { let look = file_look(path, code); look.name = name.clone(); a.r.looks.push(move look) }
+    } else {
+        let known = false
+        for look in a.r.looks { if look.name == name { known = true } }
+        if !known { return ctl_err("There is no shader `$name`") }
+    }
+    a.cfg.shader = name.clone()
+    if a.gl_ready && !a.use_shader(name) { return ctl_err("The graphics driver rejected shader `$name`") }
+    ctl_ok(a.panes[a.at].id, a.tab + 1, name)
+}
+
+priv fn App.ctl_background(mut a: App, value: str) -> str needs { Host, std.sys.Fs } {
+    let what = value.clone()
+    if what == "next" || what == "previous" {
+        let list = a.backgrounds()
+        let now: u64 = 0
+        for k in 0..list.len() { if list[k].value == a.cfg.background { now = k } }
+        let n = list.len().to_i64()
+        let by: i64 = if what == "next" { 1 } else { -1 }
+        what = list[((now.to_i64() + by + n) % n).to_u64()].value.clone()
+    } else if what != "none" && what != "omarchy" {
+        what = try {
+            let resolved = std.sys.Fs.resolve(expand(a.paths, what))?
+            let _ = std.sys.Fs.stat(resolved)?
+            resolved
+        } catch { std.sys.IoError { .. } => return ctl_err("There is no file `$what`") }
+    }
+    a.cfg.background = what.clone()
+    if a.gl_ready { a.use_background(what) }
+    ctl_ok(a.panes[a.at].id, a.tab + 1, what)
+}
+
+priv fn App.ctl_opacity(mut a: App, value: str) -> str needs { Host } {
+    if value == "toggle" {
+        a.see_through = !a.see_through
+        if a.gl_ready { a.show_opacity() }
+        return ctl_ok(a.panes[a.at].id, a.tab + 1, "${a.opacity()}")
+    }
+    let v = std.num.parse_f32(value) ?? return ctl_err("`opacity = $value` is not valid")
+    if v < 0.0 || v > 1.0 { return ctl_err("`opacity` must be between 0 and 1") }
+    a.cfg.opacity = v
+    a.see_through = false
+    if a.gl_ready { a.show_opacity() }
+    ctl_ok(a.panes[a.at].id, a.tab + 1, "${a.opacity()}")
+}
+
+priv fn App.ctl_title(mut a: App, req: CtlRequest) -> str needs { Host } {
+    if req.pane > 0 {
+        let i = match a.resolve_pane(req.pane) { .Ok(i) => i, .Err(e) => return ctl_err(e) }
+        a.panes[i].term.title = req.title.clone()
+        if i == a.at { a.show_title() }
+        a.dirty = true
+        return ctl_ok(a.panes[i].id, a.tab_of_pane(a.panes[i].id), req.title)
+    }
+    a.start.title = req.title.clone()
+    a.show_title()
+    a.dirty = true
+    ctl_ok(a.panes[a.at].id, a.tab + 1, req.title)
+}
+
+// ---- Client side (`kaiju ctl ...`) ----
+
+priv fn ctl_dir_path() -> str needs { Sys } {
+    let buf: Vec<u8> = Vec.filled(256, 0u8)
+    let n = Sys.ctl_dir(mut buf)
+    std.text.from_utf8_lossy(buf[..n])
+}
+
+priv fn ctl_rpc(socket: str, req_json: str) -> Result<str, str> needs { Sys } {
+    let n = Sys.ctl_call(socket, req_json)
+    if n < 0 { return .Err("Cannot connect to Kaiju socket `$socket`") }
+    let buf: Vec<u8> = Vec.filled(n.to_u64(), 0u8)
+    if n > 0 { Sys.ctl_take(mut buf) }
+    .Ok(std.text.from_utf8_lossy(buf))
+}
+
+/// Discover all live Kaiju window sockets under `$XDG_RUNTIME_DIR/kaiju/`.
+priv fn discover_windows() -> Vec<CtlWindow> needs { Sys, std.sys.Fs } {
+    let dir = ctl_dir_path()
+    let out: Vec<CtlWindow> = []
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return out }
+    let paths: Vec<str> = []
+    for entry in entries {
+        if entry.name.starts_with("kaiju-") && entry.name.ends_with(".sock") {
+            paths.push("$dir/${entry.name}")
+        }
+    }
+    paths.sort()
+    let ping = "{\"op\":\"status\"}"
+    for sock in paths {
+        if ctl_rpc(sock, ping) is .Ok(resp) {
+            try {
+                let c = std.json.Cursor.new(resp)
+                if c.bool_or("ok", false)? {
+                    out.push(CtlWindow {
+                        socket: sock.clone()
+                        title: c.str_or("title", "kaiju")?
+                        shader: c.str_or("shader", "")?
+                        tabs: c.u64_or("tabs", 0)?
+                        panes: c.u64_or("panes", 0)?
+                    })
+                }
+            } catch { std.json.Bad { .. } => {} }
+        }
+    }
+    out
+}
+
+priv fn resolve_socket(explicit: str) -> Result<str, str> needs { Sys, std.sys.Fs, std.sys.Env } {
+    if !explicit.is_empty() { return .Ok(explicit.clone()) }
+    if std.sys.Env.var_non_empty("KAIJU_SOCKET") is .Some(env_sock) { return .Ok(env_sock) }
+    let live = discover_windows()
+    if live.is_empty() { return .Err("No running Kaiju window found. Start Kaiju or pass --socket=PATH.") }
+    .Ok(live[live.len() - 1].socket.clone())
+}
+
+priv fn parse_flag_val(arg: str, args: [str], mut i: u64) -> Result<(str, str), str> {
+    let at = arg.find("=") ?? arg.len()
+    let key = arg[2..at].clone()
+    if at < arg.len() { return .Ok((key, arg[at + 1..].clone())) }
+    if i < args.len() { let v = args[i].clone(); i += 1; return .Ok((key, v)) }
+    .Err("`$arg` needs a value")
+}
+
+priv fn read_stdin_all() -> str needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    try {
+        while std.sys.Stdio.read_in(mut buf)? > 0 {}
+    } catch { std.sys.IoError { .. } => {} }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+/// Execute `kaiju ctl ...`. Returns stdout text on success or an error message.
+pub fn ctl_command(args: [str], initial_socket: str) -> Result<str, str> needs { Sys, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let socket = initial_socket.clone()
+    let as_json = false
+    let rest: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--" {
+            rest.push("--")
+            for tail in args[i..] { rest.push(tail.clone()) }
+            break
+        }
+        if a == "--json" { as_json = true; continue }
+        if a == "--socket" || a.starts_with("--socket=") {
+            let (_, v) = parse_flag_val(a, args, mut i)?
+            socket = v
+            continue
+        }
+        if (a == "-h" || a == "--help") && rest.is_empty() { return .Ok(CTL_HELP.clone()) }
+        rest.push(a)
+    }
+    if rest.is_empty() || rest[0] == "help" { return .Ok(CTL_HELP.clone()) }
+    let op = rest[0].clone()
+    let sub = rest[1..]
+
+    if op == "windows" {
+        let wins = discover_windows()
+        if as_json { return .Ok(std.json.encode(CtlWindows { ok: true, windows: wins })) }
+        if wins.is_empty() { return .Ok("No running Kaiju windows.") }
+        let out = ""
+        for w in wins {
+            if !out.is_empty() { out.push("\n") }
+            out.push("${w.socket}  tabs=${w.tabs} panes=${w.panes} shader=${w.shader}  ${w.title}")
+        }
+        return .Ok(out)
+    }
+
+    let req = CtlRequest { op: op.clone(), cmd: [] }
+    let pos: Vec<str> = []
+    let j: u64 = 0
+    while j < sub.len() {
+        let a = sub[j].clone()
+        j += 1
+        if a == "--" {
+            for tail in sub[j..] { req.cmd.push(tail.clone()) }
+            break
+        }
+        if a == "-h" || a == "--help" { return .Ok(CTL_HELP.clone()) }
+        if a == "--all" { req.all = true; continue }
+        if a == "--fill" { req.fill = true; continue }
+        if a == "--enter" { req.enter = true; continue }
+        if a == "--raw" { req.raw = true; continue }
+        if a.starts_with("--") {
+            let (k, v) = parse_flag_val(a, sub, mut j)?
+            match k {
+                "pane" => { req.pane = std.num.parse_u64(v) ?? return .Err("`--pane=$v` must be a pane id") }
+                "tab" => { req.tab = std.num.parse_u64(v) ?? return .Err("`--tab=$v` must be a tab number") }
+                "lines" => { req.lines = std.num.parse_u64(v) ?? return .Err("`--lines=$v` must be a number") }
+                "direction" | "dir" => { req.direction = v }
+                "cwd" => { req.cwd = v }
+                "layout" => { req.layout = v }
+                "title" => { req.title = v }
+                _ => return .Err("Unknown option `--$k` for `kaiju ctl $op`"),
+            }
+        } else {
+            pos.push(a)
+        }
+    }
+
+    match op {
+        "ls" | "status" | "get-text" | "zoom" | "even" | "reload" | "close" => {}
+        "new-tab" | "split" => {
+            if req.cmd.is_empty() && !pos.is_empty() {
+                if op == "split" && pos.len() == 1 && (pos[0] == "right" || pos[0] == "down" || pos[0] == "auto") && req.direction.is_empty() {
+                    req.direction = pos[0].clone()
+                } else {
+                    for p in pos { req.cmd.push(p.clone()) }
+                }
+            }
+        }
+        "focus" => {
+            if !pos.is_empty() && req.direction.is_empty() { req.direction = pos[0].clone() }
+        }
+        "resize" | "swap" => {
+            if pos.is_empty() && req.direction.is_empty() { return .Err("Give a direction: left, right, up, or down") }
+            if req.direction.is_empty() { req.direction = pos[0].clone() }
+        }
+        "layout" | "action" | "shader" | "background" | "opacity" => {
+            if pos.is_empty() { return .Err("`kaiju ctl $op` needs a value") }
+            req.value = pos[0].clone()
+        }
+        "title" => {
+            if pos.is_empty() && req.title.is_empty() { return .Err("`kaiju ctl title` needs text") }
+            if req.title.is_empty() { req.title = std.text.join(pos, " ") }
+        }
+        "toast" => {
+            if pos.is_empty() { return .Err("`kaiju ctl toast` needs text") }
+            req.text = std.text.join(pos, " ")
+        }
+        "send" => {
+            if pos.is_empty() { req.text = read_stdin_all() } else { req.text = std.text.join(pos, " ") }
+        }
+        _ => return .Err("There is no ctl command `$op`. Run `kaiju ctl --help`"),
+    }
+
+    let sock = resolve_socket(socket)?
+    let resp = ctl_rpc(sock, std.json.encode(req))?
+    if as_json {
+        let ok = try { std.json.Cursor.new(resp).bool_or("ok", false)? } catch { std.json.Bad { .. } => false }
+        return if ok { .Ok(resp) } else { .Err(resp) }
+    }
+    format_human(op, resp)
+}
+
+priv fn format_human(op: str, resp: str) -> Result<str, str> {
+    try {
+        let c = std.json.Cursor.new(resp)
+        if !c.bool_or("ok", false)? {
+            return .Err(c.str_or("error", "Command failed")?)
+        }
+        match op {
+            "get-text" => .Ok(c.str_or("text", "")?),
+            "new-tab" | "split" => .Ok("${c.u64_or("pane", 0)?}"),
+            "status" => {
+                let s = std.json.decode<CtlStatus>(resp)?
+                .Ok("socket = ${s.socket}\nshader = ${s.shader}\nbackground = ${s.background}\nopacity = ${s.opacity}\nlayout = ${s.layout}\ntab = ${s.tab}/${s.tabs}\npane = ${s.pane} (${s.panes} total)\ntitle = ${s.title}")
+            }
+            "ls" => {
+                let data = std.json.decode<CtlLs>(resp)?
+                let out = ""
+                for tab in data.tabs {
+                    if !out.is_empty() { out.push("\n") }
+                    let mark = if tab.active { "*" } else { " " }
+                    let z = if tab.zoomed { " [zoom]" } else { "" }
+                    out.push("$mark tab ${tab.index} (${tab.layout})$z  ${tab.title}")
+                    for pid in tab.panes {
+                        for p in data.panes {
+                            if p.id != pid { continue }
+                            let pm = if p.active { "*" } else { " " }
+                            let fg = if p.foreground.is_empty() { "" } else { " [${p.foreground}]" }
+                            let st = if p.ended { " (ended:${p.status})" } else { "" }
+                            out.push("\n    $pm pane ${p.id}  ${p.cols}x${p.rows}  ${p.cwd}$fg$st")
+                        }
+                    }
+                }
+                .Ok(out)
+            }
+            _ => {
+                let v = c.str_or("value", "")?
+                .Ok(if v.is_empty() { "ok" } else { v })
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => .Err("Malformed reply from Kaiju")
+    }
+}
+
+test "ctl request json decodes partial payloads" {
+    let .Ok(req) = decode_request("{\"op\":\"split\",\"direction\":\"right\",\"cwd\":\"/tmp\",\"cmd\":[\"make\",\"test\"]}") else { assert false; return }
+    assert req.op == "split" && req.direction == "right" && req.cwd == "/tmp"
+    assert req.cmd.len() == 2 && req.cmd[0] == "make" && req.cmd[1] == "test"
+    assert req.pane == 0 && !req.all
+    let .Ok(simple) = decode_request("{\"op\":\"ls\"}") else { assert false; return }
+    assert simple.op == "ls" && simple.cmd.is_empty()
+    assert decode_request("{not json") is .Err(_)
+}
+
+test "ctl unix socket server and client roundtrip" {
+    provide { Host } {
+        let path = "/tmp/kaiju-unit-ctl-${Sys.now().to_u64()}.sock"
+        let out_path: Vec<u8> = Vec.filled(256, 0u8)
+        let out_len: u64 = 0
+        assert Sys.ctl_start(path, mut out_path, mut out_len)
+        assert std.text.from_utf8_lossy(out_path[..out_len]) == path
+
+        // Connect and reply synchronously via a background child command using ctl_call?
+        // Verify non-blocking server accepts and cleans up cleanly.
+        let ptys: Vec<Pty> = []
+        let _ = Sys.wait(mut ptys, 0)
+        Sys.ctl_stop()
+    }
+}

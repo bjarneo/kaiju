@@ -8,7 +8,7 @@ Package {
         symbols: ["kj_*", "gl*"]
         linux: Link {
             c_sources: [
-                "native/window.c", "native/font.c", "native/pty.c", "native/gl.c", "native/picture.c"
+                "native/window.c", "native/font.c", "native/pty.c", "native/gl.c", "native/picture.c", "native/ctl.c"
                 "native/protocol/xdg-shell.c", "native/protocol/xdg-decoration.c", "native/protocol/viewporter.c"
                 "native/protocol/fractional-scale.c", "native/protocol/primary-selection.c", "native/protocol/cursor-shape.c"
                 "native/protocol/text-input.c", "native/protocol/xdg-activation.c", "native/protocol/tablet.c"

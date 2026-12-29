@@ -114,7 +114,7 @@ pub shareable extern service Sys {
     fn input_at(x: i32, y: i32, w: i32, h: i32) = "kj_input_at"
     fn paste(primary: bool) -> bool = "kj_paste"
     fn copy(text: [u8], primary: bool) = "kj_copy"
-    fn spawn(args: [u8], cwd: [u8], version: [u8], cols: u32, rows: u32, w: u32, h: u32, mut child: i32) -> i32 = "kj_spawn"
+    fn spawn(args: [u8], cwd: [u8], version: [u8], cols: u32, rows: u32, w: u32, h: u32, pane_id: u64, mut child: i32) -> i32 = "kj_spawn"
     fn pty_size(fd: i32, cols: u32, rows: u32, w: u32, h: u32) = "kj_pty_size"
     fn read(fd: i32, mut to: [u8]) -> i64 = "kj_read"
     fn write(fd: i32, from: [u8]) -> i64 = "kj_write"
@@ -143,6 +143,12 @@ pub shareable extern service Sys {
     fn png(data: [u8], mut w: u32, mut h: u32) -> bool = "kj_png"
     fn png_take(mut to: [u8]) = "kj_png_take"
     fn save_png(path: [u8], w: u32, h: u32, @ptr pixels: [u8]) -> bool = "kj_save_png"
+    fn ctl_start(path: [u8], mut out: [u8], mut out_len: u64) -> bool = "kj_ctl_start"
+    fn ctl_reply(req_id: u32, data: [u8]) = "kj_ctl_reply"
+    fn ctl_stop() = "kj_ctl_stop"
+    fn ctl_dir(mut to: [u8]) -> u64 = "kj_ctl_dir"
+    fn ctl_call(path: [u8], req: [u8]) -> i64 = "kj_ctl_call"
+    fn ctl_take(mut to: [u8]) = "kj_ctl_take"
 }
 
 /// What Kaiju needs from the C side. `main` and the picture tests provide it.
