@@ -10,6 +10,7 @@
 #include <hb-ft.h>
 #include <hb.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -41,6 +42,12 @@ static FcFontSet *fallbacks[4];
 static float px;
 static char *family;
 static hb_buffer_t *shape_buffer;
+
+static pthread_t preload_tid;
+static bool preload_active;
+static char *preload_family;
+static float preload_px;
+static bool preload_ok;
 
 static void close_font(Font *f) {
     if (f->hb) hb_font_destroy(f->hb);
@@ -115,30 +122,87 @@ static uint32_t ensure_base(uint32_t style) {
     return base[s];
 }
 
-// Load the regular style of a font; bold/italic styles load lazily on first use.
-bool kj_fonts(const uint8_t *name, size_t len, float size, bool fresh, KjMetrics *m) {
-    if (!ft && FT_Init_FreeType(&ft)) return false;
-    if (fresh) FcInitReinitialize();
-    for (uint32_t i = 0; i < font_count; i++) close_font(fonts[i]);
-    font_count = 0;
-    for (int i = 0; i < 4; i++) {
-        if (fallbacks[i]) FcFontSetDestroy(fallbacks[i]);
-        fallbacks[i] = NULL;
-        base_loaded[i] = false;
-        base[i] = 0;
-    }
-    free(family);
-    family = strndup((const char *)name, len);
-    px = size;
+static void *preload_worker(void *arg) {
+    (void)arg;
+    if (!ft && FT_Init_FreeType(&ft)) return NULL;
+    family = strdup(preload_family);
+    px = preload_px;
     FcPattern *p = pattern(0);
     FcResult r;
     FcPattern *match = FcFontMatch(NULL, p, &r);
     int f0 = match ? open_font(match, false, false) : -1;
     if (match) FcPatternDestroy(match);
     FcPatternDestroy(p);
-    if (f0 < 0) return false;
-    base[0] = (uint32_t)f0;
-    base_loaded[0] = true;
+    if (f0 >= 0) {
+        base[0] = (uint32_t)f0;
+        base_loaded[0] = true;
+        preload_ok = true;
+    }
+    return NULL;
+}
+
+// Start matching and opening the regular font on a background thread while EGL/Wayland initializes.
+void kj_fonts_preload(const uint8_t *name, size_t len, float size) {
+    if (preload_active || font_count > 0) return;
+    free(preload_family);
+    preload_family = strndup((const char *)name, len);
+    preload_px = size;
+    preload_ok = false;
+    if (!pthread_create(&preload_tid, NULL, preload_worker, NULL)) preload_active = true;
+}
+
+static void resize_font_face(Font *f, float size) {
+    f->scale = 1;
+    if (FT_IS_SCALABLE(f->face)) FT_Set_Char_Size(f->face, 0, (FT_F26Dot6)lroundf(size * 64), 72, 72);
+    else if (f->face->num_fixed_sizes > 0) {
+        int best = 0;
+        for (int i = 1; i < f->face->num_fixed_sizes; i++) {
+            float now = f->face->available_sizes[best].y_ppem / 64.f, next = f->face->available_sizes[i].y_ppem / 64.f;
+            if (now < size ? next > now : next >= size && next < now) best = i;
+        }
+        FT_Select_Size(f->face, best);
+        f->scale = size / (f->face->available_sizes[best].y_ppem / 64.f);
+    }
+    hb_ft_font_changed(f->hb);
+}
+
+// Load the regular style of a font; bold/italic styles load lazily on first use.
+bool kj_fonts(const uint8_t *name, size_t len, float size, bool fresh, KjMetrics *m) {
+    if (preload_active) {
+        pthread_join(preload_tid, NULL);
+        preload_active = false;
+    }
+    if (!fresh && preload_ok && font_count == 1 && base_loaded[0] && preload_family && strlen(preload_family) == len && !memcmp(preload_family, name, len)) {
+        preload_ok = false;
+        if (fabsf(size - px) > 0.01f) {
+            px = size;
+            resize_font_face(fonts[base[0]], size);
+        }
+    } else {
+        preload_ok = false;
+        if (!ft && FT_Init_FreeType(&ft)) return false;
+        if (fresh) FcInitReinitialize();
+        for (uint32_t i = 0; i < font_count; i++) close_font(fonts[i]);
+        font_count = 0;
+        for (int i = 0; i < 4; i++) {
+            if (fallbacks[i]) FcFontSetDestroy(fallbacks[i]);
+            fallbacks[i] = NULL;
+            base_loaded[i] = false;
+            base[i] = 0;
+        }
+        free(family);
+        family = strndup((const char *)name, len);
+        px = size;
+        FcPattern *p = pattern(0);
+        FcResult r;
+        FcPattern *match = FcFontMatch(NULL, p, &r);
+        int f0 = match ? open_font(match, false, false) : -1;
+        if (match) FcPatternDestroy(match);
+        FcPatternDestroy(p);
+        if (f0 < 0) return false;
+        base[0] = (uint32_t)f0;
+        base_loaded[0] = true;
+    }
     FT_Face f = fonts[base[0]]->face;
     float k = fonts[base[0]]->scale, em = px / f->units_per_EM;
     if (FT_IS_SCALABLE(f)) {

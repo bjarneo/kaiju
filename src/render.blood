@@ -590,16 +590,24 @@ pub fn Renderer.content(mut r: Renderer, mut t: Term, s: Scene, l: Layout, cfg: 
     Gl.disable(0x0be2)
 
     if !r.back_ready {
-        r.ensure_back()
-        let _ = r.back.fit(l.sw, l.sh, 0x8058, true)
-        r.back.use_it()
-        Gl.use_program(r.back_program.id)
-        bind(1, if r.picture_w > 0 { r.picture } else { 0 })
-        Gl.set2(r.back_program.size, l.sw.to_f32(), l.sh.to_f32())
-        set_rgb(r.back_program.bg, t.colors.bg)
-        Gl.set(r.back_program.opacity, opacity)
-        Gl.set4(r.back_program.power, cfg.dim, cfg.blur, r.picture_w.to_f32(), r.picture_h.to_f32())
-        r.cover()
+        if r.picture_w > 0 {
+            r.ensure_back()
+            let _ = r.back.fit(l.sw, l.sh, 0x8058, true)
+            r.back.use_it()
+            Gl.use_program(r.back_program.id)
+            bind(1, r.picture)
+            Gl.set2(r.back_program.size, l.sw.to_f32(), l.sh.to_f32())
+            set_rgb(r.back_program.bg, t.colors.bg)
+            Gl.set(r.back_program.opacity, opacity)
+            Gl.set4(r.back_program.power, cfg.dim, cfg.blur, r.picture_w.to_f32(), r.picture_h.to_f32())
+            r.cover()
+        } else {
+            // Solid background: fill a 1x1 target with glClear — skips BACK shader compile and full-res FBO.
+            let _ = r.back.fit(1, 1, 0x8058, false)
+            r.back.use_it()
+            Gl.clear_color(part(t.colors.bg, 16) * opacity, part(t.colors.bg, 8) * opacity, part(t.colors.bg, 0) * opacity, opacity)
+            Gl.clear(0x4000)
+        }
         r.back_ready = true
     }
     if r.looks[look].glow || r.looks[look].wide {
@@ -642,7 +650,7 @@ priv fn Renderer.flatten(mut r: Renderer, l: Layout) needs { Host } {
     Gl.bind_frame(0x8ca8, r.back.frame)
     Gl.bind_frame(0x8ca9, r.flat.frame)
     let (w, h) = (l.sw.to_i32(), l.sh.to_i32())
-    Gl.copy_frame(0, 0, w, h, 0, 0, w, h, 0x4000, 0x2600)
+    Gl.copy_frame(0, 0, r.back.w.to_i32(), r.back.h.to_i32(), 0, 0, w, h, 0x4000, 0x2600)
     r.flat.use_it()
     Gl.enable(0x0be2)
     Gl.blend(1, 0x0303)

@@ -1248,6 +1248,8 @@ pub fn start_app(move start: Start, shot: Option<Shot>) -> Result<u8, str> needs
     let cfg = load_config(paths, start)
     let theme = load_theme(paths, cfg)
     let title = if start.title.is_empty() { "kaiju" } else { start.title.clone() }
+    // Overlap Fontconfig + FreeType startup with Wayland + EGL context initialization.
+    Sys.fonts_preload(cfg.font, font_pixels(cfg.size, 1.0))
     let (w, h, units): (i32, i32, u32) = (0, 0, 120)
     let problem = if shot is .Some(s) { Sys.open_offscreen(s.w, s.h, s.scale) } else {
         if !Sys.connect() { return .Err("Kaiju cannot connect to a Wayland compositor. It does not run on X11.") }
