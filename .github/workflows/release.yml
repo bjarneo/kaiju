@@ -2,7 +2,7 @@
 #
 # To release version 0.2.0:
 #   1. Set VERSION in src/osc.blood to 0.2.0, and commit the change.
-#   2. Run: git tag v0.2.0 && git push origin main v0.2.0
+#   2. Run: git tag -a v0.2.0 -m "Kaiju 0.2.0" && git push origin main v0.2.0
 #
 # To test all steps without a release, run: gh workflow run release.yml
 name: Release
@@ -86,7 +86,8 @@ jobs:
           make install BLOOD=.toolchain/blood PREFIX= DESTDIR="$NAME"
           install -Dm644 -t "$NAME/share/doc/kaiju" MANUAL.md
           install -Dm644 -t "$NAME/share/doc/kaiju/blood" .toolchain/LICENSE .toolchain/THIRD-PARTY-NOTICES.md .toolchain/UNICODE-LICENSE.txt
-          tar -czf "$NAME.tar.gz" --owner=0 --group=0 "$NAME"
+          # Add only the files. If the archive has the folders, tar changes the permissions of folders such as ~/.local/share.
+          find "$NAME" -type f | sort | tar -czf "$NAME.tar.gz" --owner=0 --group=0 --files-from=-
           tar -tzf "$NAME.tar.gz"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

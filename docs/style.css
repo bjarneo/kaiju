@@ -101,8 +101,9 @@ output { width: 5ch; padding-left: .7rem; color: var(--bone) }
 .install::before { content: ""; position: absolute; inset: 0 0 0 -2.5vw; z-index: -1; background: url(media/stroke.webp) 0 0 / 100% 100% no-repeat }
 .install ::selection { background: var(--ink) }
 .install a, .install .quiet { text-decoration-color: var(--bone) }
-.install .only { margin-top: 1rem }
-.install ol { display: grid; gap: 2rem; max-width: min(66%, 52rem); margin-top: 2.25rem; padding: 0; list-style: none; counter-reset: step }
+.install .only, .install ol { max-width: min(66%, 52rem) }
+.install .only { margin-top: 1rem; text-wrap: balance }
+.install ol { display: grid; gap: 2rem; margin-top: 2.25rem; padding: 0; list-style: none; counter-reset: step }
 .install li { counter-increment: step }
 .install li > p { display: flex; justify-content: space-between; gap: 1.5rem; font-weight: 700 }
 .install li > p > span { text-wrap: balance }
@@ -140,7 +141,7 @@ output { width: 5ch; padding-left: .7rem; color: var(--bone) }
 }
 @media (max-width: 60rem) {
   .use { grid-template-columns: 1fr }
-  .install ol { max-width: 72% }
+  .install .only, .install ol { max-width: 72% }
 }
 @media (max-width: 45rem) {
   .wall img { height: 68svh; margin-top: 32svh; object-position: 30% 100%; mask: linear-gradient(transparent, #000 14%) }
@@ -156,7 +157,7 @@ output { width: 5ch; padding-left: .7rem; color: var(--bone) }
   .foot { min-height: 3.6rem }
   .install { padding-bottom: 19rem }
   .install::before { background-image: url(media/stroke-tall.webp) }
-  .install ol { max-width: none; padding-right: .75rem }
+  .install .only, .install ol { max-width: none; padding-right: .75rem }
   .install .sign { top: auto; bottom: 1.5rem; translate: none; writing-mode: horizontal-tb; font-size: 7rem }
   .use dl div { grid-template-columns: 8.75rem 1fr }
 }

@@ -17,6 +17,8 @@ Kaiju is a terminal with 11 shaders, transparent glass, and tabs with kanji numb
 
 ## Install
 
+Download a build for x86_64 or arm64 from the [latest release](https://github.com/bjarneo/kaiju/releases/latest), or build Kaiju in 3 steps.
+
 1. Install the packages. These names are for Arch.
 
    ```sh

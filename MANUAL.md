@@ -164,7 +164,7 @@ The workflow `.github/workflows/release.yml` builds Kaiju for Linux on x86_64 an
 2. Push a tag with the same version:
 
    ```sh
-   git tag v0.2.0
+   git tag -a v0.2.0 -m "Kaiju 0.2.0"
    git push origin main v0.2.0
    ```
 
