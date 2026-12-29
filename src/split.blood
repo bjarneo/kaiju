@@ -1,0 +1,598 @@
+/// The panes of a tab: how they share the screen, and the layouts that Kaiju brings.
+namespace kaiju
+
+@derive(Copy, Eq)
+pub enum Side { Left, Right, Up, Down }
+
+/// A rectangle in pixels, from the upper left corner of the screen.
+@derive(Copy, Eq)
+pub struct Area { pub x: u64 = 0, pub y: u64 = 0, pub w: u64 = 0, pub h: u64 = 0 }
+
+/// A part of a tab. It is one pane, or a row or a column with other parts.
+pub struct Part {
+    /// The number of the pane, or 0 for a row or a column.
+    pub pane: u64 = 0
+    /// The parts are side by side. If not, they are one above the other.
+    pub across: bool = false
+    /// The share of the row or the column. Only the ratio to the parts next to it counts.
+    pub size: f32 = 1.0
+    pub parts: Vec<Part>
+}
+
+/// Where a pane is.
+@derive(Copy)
+pub struct Place { pub pane: u64, pub area: Area }
+
+/// The gap between two parts. The mouse and the keys can move it.
+pub struct Edge {
+    /// The way from the root to the row or the column: the number of the part at each step.
+    pub path: Vec<u64>
+    /// The number of the part before the gap.
+    pub at: u64
+    pub across: bool
+    pub area: Area
+    /// The start of the row or the column, and its length without the gaps.
+    pub start: u64
+    pub room: u64
+}
+
+/// The places of a gap that are easy to hit with the mouse, in percent.
+priv const STOPS: [f32; 13] = [20.0, 25.0, 33.333, 37.5, 38.2, 40.0, 50.0, 60.0, 61.8, 62.5, 66.667, 75.0, 80.0]
+priv const PULL: f32 = 1.6
+/// The smallest part, in percent.
+priv const LEAST: f32 = 5.0
+
+// ---- The tree ----
+
+pub fn one_pane(pane: u64) -> Part { Part { pane, parts: [] } }
+
+/// Put parts into a row or a column. One part stays as it is.
+priv fn group(move parts: Vec<Part>, across: bool) -> Part {
+    if parts.len() == 1 { return parts.pop() ?? one_pane(0) }
+    Part { across, parts }
+}
+
+priv fn line_of(panes: [u64], across: bool) -> Part {
+    let parts: Vec<Part> = []
+    for pane in panes { parts.push(one_pane(pane)) }
+    group(move parts, across)
+}
+
+priv fn Part.total(p: Part) -> f32 {
+    let sum: f32 = 0.0
+    for part in p.parts { sum += part.size }
+    sum
+}
+
+/// Divide the space of a pane between that pane and a new one.
+pub fn Part.split(mut p: Part, near: u64, pane: u64, across: bool) -> bool {
+    for i in 0..p.parts.len() {
+        if p.parts[i].pane == near && p.across == across {
+            let half = p.parts[i].size / 2.0
+            p.parts[i].size = half
+            let part = one_pane(pane)
+            part.size = half
+            p.parts.insert(i + 1, move part) ?? ()
+            return true
+        }
+        if p.parts[i].split(near, pane, across) { return true }
+    }
+    if near == 0 || p.pane != near { return false }
+    p.pane = 0
+    p.across = across
+    p.parts = [one_pane(near), one_pane(pane)]
+    true
+}
+
+/// Take a pane out. The parts next to it get its space.
+pub fn Part.close(mut p: Part, pane: u64) -> bool {
+    for i in 0..p.parts.len() {
+        if p.parts[i].pane == pane { let _ = p.parts.remove(i) ?? one_pane(0) } else if !p.parts[i].close(pane) { continue }
+        p.tidy()
+        return true
+    }
+    false
+}
+
+/// A row with one part becomes that part, and a row in a row becomes one row.
+priv fn Part.tidy(mut p: Part) {
+    if p.parts.len() == 1 {
+        let only = p.parts.pop() ?? return
+        only.size = p.size
+        p = move only
+    }
+    let i: u64 = 0
+    while i < p.parts.len() {
+        if p.parts[i].parts.is_empty() || p.parts[i].across != p.across { i += 1; continue }
+        let inner = p.parts.remove(i) ?? return
+        let k = inner.size / inner.total()
+        let parts = std.mem.take(mut inner.parts)
+        while parts.len() > 0 {
+            let part = parts.pop() ?? return
+            part.size *= k
+            p.parts.insert(i, move part) ?? ()
+        }
+    }
+}
+
+/// Put pane `a` in the place of pane `b`, and pane `b` in the place of pane `a`.
+pub fn Part.swap(mut p: Part, a: u64, b: u64) {
+    if p.pane == a && a != 0 { p.pane = b } else if p.pane == b && b != 0 { p.pane = a }
+    for i in 0..p.parts.len() { p.parts[i].swap(a, b) }
+}
+
+/// Give all parts of each row and each column the same size.
+pub fn Part.even(mut p: Part) {
+    for i in 0..p.parts.len() { p.parts[i].size = 1.0; p.parts[i].even() }
+}
+
+/// Find the place of each pane in `area`, and the gaps between the panes.
+pub fn Part.divide(p: Part, area: Area, gap: u64, mut places: Vec<Place>, mut edges: Vec<Edge>) { p.divide_at(area, gap, [], mut places, mut edges) }
+
+priv fn Part.divide_at(p: Part, area: Area, gap: u64, path: [u64], mut places: Vec<Place>, mut edges: Vec<Edge>) {
+    let n = p.parts.len()
+    if n == 0 { places.push(Place { pane: p.pane, area }); return }
+    let start = if p.across { area.x } else { area.y }
+    let room = (if p.across { area.w } else { area.h }).saturating_sub(gap * (n - 1))
+    let total = p.total()
+    let sum: f32 = 0.0
+    for i in 0..n {
+        // The ends come from the sums, so the parts fill the room without a rest.
+        let from = std.f32.round(room.to_f32() * sum / total).to_u64()
+        sum += p.parts[i].size
+        let to = std.num.min(std.f32.round(room.to_f32() * sum / total).to_u64(), room)
+        let at = start + from + gap * i
+        let size = to.saturating_sub(from)
+        let way = path.to_vec()
+        way.push(i)
+        p.parts[i].divide_at(if p.across { Area { x: at, y: area.y, w: size, h: area.h } } else { Area { x: area.x, y: at, w: area.w, h: size } }, gap, way, mut places, mut edges)
+        if i + 1 == n { break }
+        edges.push(Edge {
+            path: path.to_vec(), at: i, across: p.across, start, room
+            area: if p.across { Area { x: at + size, y: area.y, w: gap, h: area.h } } else { Area { x: area.x, y: at + size, w: area.w, h: gap } }
+        })
+    }
+}
+
+/// Move a gap to a place in pixels. Only the two parts next to it change. Return its new place in percent.
+pub fn Part.move_edge(mut p: Part, e: Edge, to: f32, snap: bool, gap: u64) -> f32 {
+    if e.room == 0 { return 0.0 }
+    let percent = (to - (e.start + gap * e.at).to_f32()) / e.room.to_f32() * 100.0
+    if snap {
+        let near = PULL
+        let from = percent
+        for stop in STOPS { if std.f32.abs(from - stop) < near { near = std.f32.abs(from - stop); percent = stop } }
+    }
+    p.move_at(e, 0, percent)
+}
+
+priv fn Part.move_at(mut p: Part, e: Edge, depth: u64, percent: f32) -> f32 {
+    if depth < e.path.len() { return p.parts[e.path[depth]].move_at(e, depth + 1, percent) }
+    let total = p.total()
+    let before: f32 = 0.0
+    for i in 0..e.at { before += p.parts[i].size }
+    let pair = p.parts[e.at].size + p.parts[e.at + 1].size
+    let least = std.f32.min(total * LEAST / 100.0, pair / 2.0)
+    let size = std.f32.clamp(percent / 100.0 * total - before, least, pair - least)
+    p.parts[e.at].size = size
+    p.parts[e.at + 1].size = pair - size
+    (before + size) / total * 100.0
+}
+
+/// Give the two parts next to a gap the same size.
+pub fn Part.even_edge(mut p: Part, e: Edge, depth: u64) {
+    if depth < e.path.len() { p.parts[e.path[depth]].even_edge(e, depth + 1); return }
+    let half = (p.parts[e.at].size + p.parts[e.at + 1].size) / 2.0
+    p.parts[e.at].size = half
+    p.parts[e.at + 1].size = half
+}
+
+priv fn Part.way_to(p: Part, pane: u64, mut path: Vec<u64>) -> bool {
+    if p.pane == pane { return true }
+    for i in 0..p.parts.len() {
+        path.push(i)
+        if p.parts[i].way_to(pane, mut path) { return true }
+        path.truncate(path.len() - 1)
+    }
+    false
+}
+
+/// The gap that a key moves: the closest one after the pane, or the one before it when the pane is the last one.
+pub fn Part.edge_of(p: Part, pane: u64, across: bool, edges: [Edge]) -> Option<u64> {
+    let path: Vec<u64> = []
+    if !p.way_to(pane, mut path) { return .None }
+    let depth = path.len()
+    while depth > 0 {
+        depth -= 1
+        let before: Option<u64> = .None
+        for i in 0..edges.len() {
+            if edges[i].across != across || !same(edges[i].path, path[..depth]) { continue }
+            if edges[i].at == path[depth] { return .Some(i) }
+            if edges[i].at + 1 == path[depth] { before = .Some(i) }
+        }
+        if before is .Some(i) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn same(a: [u64], b: [u64]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+/// The panes that touch one side of a pane.
+pub fn panes_at(places: [Place], pane: u64, side: Side) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let near: u64 = std.u64.MAX
+    for me in places {
+        if me.pane != pane { continue }
+        let a = me.area
+        for other in places {
+            let b = other.area
+            let level = a.y < b.y + b.h && b.y < a.y + a.h
+            let above = a.x < b.x + b.w && b.x < a.x + a.w
+            let far = match side {
+                .Left => if level && b.x + b.w <= a.x { a.x - b.x - b.w } else { continue }
+                .Right => if level && a.x + a.w <= b.x { b.x - a.x - a.w } else { continue }
+                .Up => if above && b.y + b.h <= a.y { a.y - b.y - b.h } else { continue }
+                .Down => if above && a.y + a.h <= b.y { b.y - a.y - a.h } else { continue }
+            }
+            if far > near { continue }
+            if far < near { out.clear(); near = far }
+            out.push(other.pane)
+        }
+    }
+    out
+}
+
+// ---- The layouts ----
+
+/// Where a pane goes when all places of a layout are full.
+@derive(Copy, Eq)
+pub enum More { Last, First, Next, Grid }
+
+/// A layout: columns from left to right, or rows from top to bottom.
+pub struct Preset {
+    pub name: str
+    pub note: str
+    pub across: bool = true
+    pub sizes: Vec<f32>
+    /// The place of the first pane, of the second pane and so on.
+    pub order: Vec<u64>
+    pub more: More = .Last
+}
+
+pub fn presets() -> Vec<Preset> {
+    [
+        Preset { name: "even", note: "Columns of the same width", sizes: [50.0, 50.0], order: [0, 1], more: .Next }
+        Preset { name: "main", note: "A wide pane at the left, a stack at the right", sizes: [60.0, 40.0], order: [0, 1] }
+        Preset { name: "main-right", note: "A wide pane at the right, a stack at the left", sizes: [40.0, 60.0], order: [1, 0], more: .First }
+        Preset { name: "golden", note: "Two columns in the golden ratio", sizes: [61.8, 38.2], order: [0, 1] }
+        Preset { name: "focus", note: "A wide pane between two others", sizes: [25.0, 50.0, 25.0], order: [1, 0, 2] }
+        Preset { name: "wide-centre", note: "A wider pane between two others", sizes: [20.0, 60.0, 20.0], order: [1, 0, 2] }
+        Preset { name: "thirds", note: "Three columns", sizes: [33.333, 33.333, 33.333], order: [0, 1, 2], more: .Next }
+        Preset { name: "stacked", note: "One pane above the other", across: false, sizes: [50.0, 50.0], order: [0, 1] }
+        Preset { name: "grid", note: "Rows and columns", sizes: [], order: [], more: .Grid }
+    ]
+}
+
+pub fn preset(name: str) -> Option<Preset> {
+    for p in presets() { if p.name == name { return .Some(p.clone()) } }
+    .None
+}
+
+/// The number of panes that a layout starts with.
+pub fn Preset.count(p: Preset) -> u64 { if p.more == .Grid { 4 } else { p.sizes.len() } }
+
+/// The panes in each place, for panes with the numbers from 0 to `n` - 1.
+priv fn Preset.fill(p: Preset, n: u64) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = Vec.from_fn(p.sizes.len()) { _ => [] }
+    for k in 0..n {
+        if k < p.order.len() { out[p.order[k]].push(k) }
+        else if p.more == .Next { out.push([k]) }
+        else { let at = if p.more == .First { 0 } else { p.sizes.len() - 1 }; out[at].push(k) }
+    }
+    out
+}
+
+/// Put panes into the places of the layout. The space of an empty place goes to the others.
+pub fn Preset.tree(p: Preset, panes: [u64]) -> Part {
+    let parts: Vec<Part> = []
+    if p.more == .Grid {
+        let cols: u64 = 1
+        while cols * cols < panes.len() { cols += 1 }
+        let at: u64 = 0
+        while at < panes.len() {
+            let end = std.num.min(at + cols, panes.len())
+            parts.push(line_of(panes[at..end], true))
+            at = end
+        }
+        return group(move parts, false)
+    }
+    let places = p.fill(panes.len())
+    for i in 0..places.len() {
+        if places[i].is_empty() { continue }
+        let list: Vec<u64> = []
+        for k in places[i] { list.push(panes[k]) }
+        let part = line_of(list, !p.across)
+        part.size = p.sizes[std.num.min(i, p.sizes.len() - 1)]
+        parts.push(move part)
+    }
+    group(move parts, p.across)
+}
+
+/// Keep the sizes that the user set, so that they stay when a pane opens or closes.
+pub fn Preset.learn(mut p: Preset, tree: Part, n: u64) {
+    if p.more == .Grid || n < 2 { return }
+    let places = p.fill(n)
+    let at: u64 = 0
+    for i in 0..places.len() {
+        if places[i].is_empty() { continue }
+        if at >= tree.parts.len() { return }
+        if i < p.sizes.len() { p.sizes[i] = tree.parts[at].size } else { p.sizes.push(tree.parts[at].size); p.order.push(i) }
+        at += 1
+    }
+}
+
+// ---- Tabs ----
+
+/// A tab: its panes, and the pane that has the keyboard.
+pub struct Tab {
+    pub tree: Part
+    /// The panes in the order in which a layout places them.
+    pub order: Vec<u64>
+    pub focus: u64
+    /// The layout of the tab, until the user divides a pane.
+    pub plan: Option<Preset> = .None
+    /// The pane with the keyboard covers the others.
+    pub zoom: bool = false
+}
+
+/// A tab with new panes from the number `first`: all panes of the layout, or one pane without a layout.
+pub fn Tab.new(plan: Option<Preset>, first: u64) -> Tab {
+    if plan is .Some(p) {
+        let order = Vec.from_fn(p.count()) { i => first + i }
+        return Tab { tree: p.tree(order), order, focus: first, plan: .Some(p.clone()) }
+    }
+    Tab { tree: one_pane(first), order: [first], focus: first }
+}
+
+/// Use a layout. New panes from the number `first` fill its empty places.
+pub fn Tab.use_plan(mut t: Tab, p: Preset, first: u64, fill: bool) {
+    let have = t.order.len()
+    if fill { for i in have..p.count() { t.order.push(first + i - have) } }
+    t.tree = p.tree(t.order)
+    t.plan = .Some(p.clone())
+    t.zoom = false
+}
+
+/// Add a pane. It takes the next place of the layout. Without a layout, it takes half of the pane with the keyboard.
+pub fn Tab.add(mut t: Tab, pane: u64, across: bool) {
+    t.zoom = false
+    if t.plan is .Some(p) {
+        t.order.push(pane)
+        t.tree = p.tree(t.order)
+        return
+    }
+    let _ = t.tree.split(t.focus, pane, across)
+    let at = t.order.find_index { id => id == t.focus } ?? t.order.len() - 1
+    t.order.insert(at + 1, pane) ?? ()
+}
+
+/// Divide the pane with the keyboard. The tab then has its own split and no layout.
+pub fn Tab.split(mut t: Tab, pane: u64, across: bool) {
+    t.plan = .None
+    t.add(pane, across)
+}
+
+pub fn Tab.close(mut t: Tab, pane: u64) {
+    t.order.retain { id => id != pane }
+    if t.plan is .Some(p) { if !t.order.is_empty() { t.tree = p.tree(t.order) } } else { let _ = t.tree.close(pane) }
+    if t.order.len() < 2 || t.focus == pane { t.zoom = false }
+}
+
+pub fn Tab.swap(mut t: Tab, a: u64, b: u64) {
+    t.tree.swap(a, b)
+    for i in 0..t.order.len() { if t.order[i] == a { t.order[i] = b } else if t.order[i] == b { t.order[i] = a } }
+}
+
+/// The user changed the sizes: the layout keeps them.
+pub fn Tab.learn(mut t: Tab) {
+    let n = t.order.len()
+    if t.plan is .Some(p) { let next = p.clone(); next.learn(t.tree, n); t.plan = .Some(next) }
+}
+
+// ---- Tests ----
+
+/// The panes with their rectangles in a screen of 1000 x 1000 without gaps, such as `1:0,0,500,1000`.
+priv fn drawn(p: Part) -> str {
+    let places: Vec<Place> = []
+    let edges: Vec<Edge> = []
+    p.divide(Area { w: 1000, h: 1000 }, 0, mut places, mut edges)
+    let out: Vec<str> = []
+    for q in places { out.push("${q.pane}:${q.area.x},${q.area.y},${q.area.w},${q.area.h}") }
+    std.text.join(out, " ")
+}
+
+test "a split divides one pane and leaves the others" {
+    let p = one_pane(1)
+    assert p.split(1, 2, true)
+    assert drawn(p) == "1:0,0,500,1000 2:500,0,500,1000"
+    assert p.split(2, 3, true)
+    assert drawn(p) == "1:0,0,500,1000 2:500,0,250,1000 3:750,0,250,1000"
+    assert p.split(1, 4, false)
+    assert drawn(p) == "1:0,0,500,500 4:0,500,500,500 2:500,0,250,1000 3:750,0,250,1000"
+    assert !p.split(9, 5, true)
+}
+
+test "a closed pane gives its space to the parts next to it" {
+    let p = one_pane(1)
+    let _ = p.split(1, 2, true)
+    let _ = p.split(2, 3, false)
+    let _ = p.split(3, 4, true)
+    assert p.close(2)
+    // The column has one row now, so its panes go into the row of the screen.
+    assert drawn(p) == "1:0,0,500,1000 3:500,0,250,1000 4:750,0,250,1000"
+    assert p.parts.len() == 3
+    assert p.close(1) && p.close(3)
+    assert p.pane == 4 && p.parts.is_empty() && drawn(p) == "4:0,0,1000,1000"
+    assert !p.close(4)
+}
+
+test "the parts and the gaps fill the area" {
+    for name in ["even", "main", "golden", "focus", "thirds", "stacked", "grid"] {
+        let .Some(p) = preset(name) else { assert false; return }
+        for n in 1..=9u64 {
+            let list = Vec.from_fn(n) { i => i + 1 }
+            let places: Vec<Place> = []
+            let edges: Vec<Edge> = []
+            p.tree(list).divide(Area { x: 7, y: 5, w: 1237, h: 811 }, 11, mut places, mut edges)
+            assert places.len() == n
+            let used: u64 = 0
+            for q in places {
+                used += q.area.w * q.area.h
+                assert q.area.x >= 7 && q.area.y >= 5 && q.area.x + q.area.w <= 1244 && q.area.y + q.area.h <= 816
+                assert q.area.w > 0 && q.area.h > 0
+            }
+            for e in edges { used += e.area.w * e.area.h }
+            assert used == 1237 * 811
+        }
+    }
+}
+
+test "the first pane takes the widest place" {
+    let .Some(focus) = preset("focus") else { assert false; return }
+    assert drawn(focus.tree([1, 2, 3])) == "2:0,0,250,1000 1:250,0,500,1000 3:750,0,250,1000"
+    assert drawn(focus.tree([1, 2, 3, 4])) == "2:0,0,250,1000 1:250,0,500,1000 3:750,0,250,500 4:750,500,250,500"
+    let .Some(right) = preset("main-right") else { assert false; return }
+    assert drawn(right.tree([1, 2, 3])) == "2:0,0,400,500 3:0,500,400,500 1:400,0,600,1000"
+    let .Some(even) = preset("even") else { assert false; return }
+    assert drawn(even.tree([1, 2, 3, 4])) == "1:0,0,250,1000 2:250,0,250,1000 3:500,0,250,1000 4:750,0,250,1000"
+    let .Some(grid) = preset("grid") else { assert false; return }
+    assert drawn(grid.tree([1, 2, 3])) == "1:0,0,500,500 2:500,0,500,500 3:0,500,1000,500"
+}
+
+test "each layout has a place for each pane that it starts with" {
+    for p in presets() {
+        assert p.order.len() == p.sizes.len()
+        let t = Tab.new(.Some(p.clone()), 5)
+        assert t.order.len() == p.count() && t.focus == 5
+        let sum: f32 = 0.0
+        for size in p.sizes { sum += size }
+        assert p.sizes.is_empty() || std.f32.abs(sum - 100.0) < 0.01
+        // The first place is the widest one.
+        for size in p.sizes { assert size <= p.sizes[p.order[0]] }
+    }
+}
+
+test "a gap moves only the parts next to it" {
+    let .Some(thirds) = preset("thirds") else { assert false; return }
+    let tree = thirds.tree([1, 2, 3])
+    let places: Vec<Place> = []
+    let edges: Vec<Edge> = []
+    tree.divide(Area { w: 1000, h: 500 }, 0, mut places, mut edges)
+    assert edges.len() == 2
+    // 247 is close to a quarter.
+    let at = tree.move_edge(edges[0], 247.0, true, 0)
+    assert std.f32.abs(at - 25.0) < 0.01
+    assert drawn(tree) == "1:0,0,250,1000 2:250,0,417,1000 3:667,0,333,1000"
+    let _ = tree.move_edge(edges[0], 247.0, false, 0)
+    assert drawn(tree) == "1:0,0,247,1000 2:247,0,420,1000 3:667,0,333,1000"
+    // A part keeps at least 5 percent.
+    let _ = tree.move_edge(edges[0], 990.0, false, 0)
+    assert drawn(tree) == "1:0,0,617,1000 2:617,0,50,1000 3:667,0,333,1000"
+    tree.even_edge(edges[0], 0)
+    assert drawn(tree) == "1:0,0,333,1000 2:333,0,334,1000 3:667,0,333,1000"
+}
+
+test "a layout keeps the sizes of the user" {
+    let t = Tab.new(preset("main"), 1)
+    let places: Vec<Place> = []
+    let edges: Vec<Edge> = []
+    t.tree.divide(Area { w: 1000, h: 1000 }, 0, mut places, mut edges)
+    let _ = t.tree.move_edge(edges[0], 300.0, false, 0)
+    t.learn()
+    t.add(3, true)
+    // The second column is wider now, but the panes stay in their places.
+    assert drawn(t.tree) == "1:0,0,300,1000 2:300,0,700,500 3:300,500,700,500"
+    t.close(1)
+    assert drawn(t.tree) == "2:0,0,300,1000 3:300,0,700,1000"
+    let t = Tab.new(preset("even"), 1)
+    t.add(3, true)
+    t.tree.parts[2].size = 100.0
+    t.learn()
+    t.add(4, true)
+    assert drawn(t.tree) == "1:0,0,167,1000 2:167,0,166,1000 3:333,0,334,1000 4:667,0,333,1000"
+}
+
+test "a tab without a layout" {
+    let t = Tab.new(.None, 1)
+    t.add(2, true)
+    t.focus = 2
+    t.add(3, false)
+    assert drawn(t.tree) == "1:0,0,500,1000 2:500,0,500,500 3:500,500,500,500"
+    assert t.order[0] == 1 && t.order[1] == 2 && t.order[2] == 3
+    t.swap(1, 3)
+    assert drawn(t.tree) == "3:0,0,500,1000 2:500,0,500,500 1:500,500,500,500"
+    t.zoom = true
+    t.close(2)
+    assert !t.zoom && t.order.len() == 2 && drawn(t.tree) == "3:0,0,500,1000 1:500,0,500,1000"
+    let .Some(focus) = preset("focus") else { assert false; return }
+    t.use_plan(focus, 7, true)
+    assert t.order.len() == 3 && t.order[2] == 7
+    t.split(8, false)
+    assert t.plan is .None && t.order.len() == 4
+}
+
+test "the panes next to a pane" {
+    let p = one_pane(1)
+    let _ = p.split(1, 2, true)
+    let _ = p.split(2, 3, false)
+    let places: Vec<Place> = []
+    let edges: Vec<Edge> = []
+    p.divide(Area { x: 10, y: 10, w: 800, h: 600 }, 6, mut places, mut edges)
+    assert same(panes_at(places, 1, .Right), [2, 3]) && panes_at(places, 1, .Left).is_empty()
+    assert same(panes_at(places, 3, .Up), [2]) && same(panes_at(places, 3, .Left), [1])
+    // The key moves the gap after a pane, or the gap before the last pane.
+    assert (p.edge_of(1, true, edges) ?? 9) == (p.edge_of(3, true, edges) ?? 8)
+    if p.edge_of(3, false, edges) is .Some(i) { assert !edges[i].across && edges[i].path.len() == 1 } else { assert false }
+    assert p.edge_of(1, false, edges) is .None
+}
+
+test "each pane stays in the tree once after random changes" {
+    let list = presets()
+    let seed: u64 = 7
+    for _ in 0..80u32 {
+        let t = Tab.new(.None, 1)
+        let next: u64 = 2
+        for _ in 0..40u32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            let r = seed >> 33
+            let flag = r & 16 != 0
+            let one = t.order[(r >> 8) % t.order.len()]
+            match r % 8 {
+                0 | 1 => { t.split(next, flag); next += 1 }
+                2 => { t.add(next, flag); next += 1 }
+                3 | 4 => { if t.order.len() > 1 { t.close(one); if t.focus == one { t.focus = t.order[0] } } }
+                5 => t.swap(t.focus, one)
+                6 => { let had = t.order.len(); t.use_plan(list[(r >> 8) % list.len()], next, flag); next += t.order.len() - had }
+                _ => { t.focus = one; if flag { t.tree.even(); t.learn() } }
+            }
+            let places: Vec<Place> = []
+            let edges: Vec<Edge> = []
+            t.tree.divide(Area { x: 3, y: 4, w: 1900, h: 1000 }, 8, mut places, mut edges)
+            assert places.len() == t.order.len() && edges.len() + 1 == places.len()
+            for id in t.order {
+                let found: u64 = 0
+                for q in places { if q.pane == id { found += 1 } }
+                assert found == 1
+            }
+            if edges.is_empty() { continue }
+            // The keys can move each gap, and the sizes stay positive.
+            let _ = t.tree.move_edge(edges[(r >> 8) % edges.len()], (r % 1900).to_f32(), flag, 8)
+            t.learn()
+            for part in t.tree.parts { assert part.size > 0.0 }
+        }
+    }
+}

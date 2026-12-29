@@ -1,4 +1,4 @@
-/// The window: its tabs, the input, the menus and the main loop.
+/// The window: its tabs and panes, the input, the menus and the main loop.
 namespace kaiju
 
 priv const EV_CLOSE: u32 = 1
@@ -17,7 +17,10 @@ priv const EV_DROP: u32 = 13
 priv const EV_RELOAD: u32 = 14
 priv const EV_PICTURE: u32 = 15
 
-pub struct Tab {
+/// A program and its terminal.
+pub struct Pane {
+    /// The number of the pane in the tree of its tab.
+    pub id: u64
     pub term: Term
     pub pty: i32
     pub child: i32
@@ -30,7 +33,16 @@ pub struct Tab {
     pub bell: bool = false
     pub ended: bool = false
     pub status: i32 = -1
+    /// The pane is in the window now.
+    pub shown: bool = false
+    /// The pane with the highest number had the keyboard last.
+    pub used: u64 = 0
+    /// The pointer that the program asked for.
+    pub shape: str = ""
 }
+
+/// A place in the window that has no program yet.
+priv struct Hole { id: u64, l: Layout }
 
 /// What the command line asks for.
 pub struct Start {
@@ -45,7 +57,7 @@ pub struct Start {
 }
 
 @derive(Copy, Eq)
-priv enum Menu { None, Search, Shaders, Backgrounds, Help }
+priv enum Menu { None, Search, Shaders, Backgrounds, Layouts, Help }
 
 priv struct Item { label: str, note: str, value: str }
 
@@ -55,8 +67,24 @@ pub struct App {
     theme: Colors
     paths: Paths
     r: Renderer
-    tabs: Vec<Tab>
+    /// The programs of all tabs, in the order of their start.
+    panes: Vec<Pane>
+    /// The pane with the keyboard.
     at: u64 = 0
+    tabs: Vec<Tab>
+    /// The tab in the window.
+    tab: u64 = 0
+    /// What the window shows: the panes, the places without a program, and the gaps between them.
+    views: Vec<View>
+    holes: Vec<Hole>
+    edges: Vec<Edge>
+    last_id: u64 = 0
+    last_use: u64 = 0
+    /// The gap that the mouse moves, and the place of the pointer in it.
+    grip: Option<u64> = .None
+    grip_at: f32 = 0.0
+    /// The mouse moved a gap. The next frame gives the panes their new sizes.
+    stale: bool = false
     w: u64 = 0
     h: u64 = 0
     scale: f32 = 1.0
@@ -85,12 +113,12 @@ pub struct App {
     click_at: [f32; 2] = [0.0, 0.0]
     drag_scroll: i64 = 0
     drag_at: f64 = 0.0
-    last_cell: [u64; 2] = [0, 0]
+    last_cell: [u64; 3] = [0, 0, 0]
     wheel: f32 = 0.0
     wheel_x: f32 = 0.0
     hover: Option<Range> = .None
+    hover_at: u64 = 0
     link: str = ""
-    shape: str = ""
     swallow: Vec<u32>
     asked: bool = false
     // The menus.
@@ -99,6 +127,8 @@ pub struct App {
     query: str = ""
     picked: u64 = 0
     before: str = ""
+    /// The tab before the menu showed a layout.
+    saved: Option<Tab> = .None
     toast: str = ""
     toast_until: f64 = 0.0
     background_path: str = ""
@@ -214,7 +244,25 @@ pub fn place(cfg: Config, cell: Cell, w: u64, h: u64, scale: f32, bar: bool) -> 
         y: px[4] + left_y + (if cfg.tabs_bottom { 0 } else { bar_h })
         cols, rows, bar_h
         bar_y: if cfg.tabs_bottom { sh.saturating_sub(px[6] + bar_h) } else { px[4] }
+        area: Area { x: 0, y: 0, w: std.num.max(sw, 1), h: std.num.max(sh, 1) }
     }
+}
+
+/// The width of a line, such as the frame of a pane.
+priv fn line_width(scale: f32) -> u64 { std.num.max(std.f32.round(scale * 1.5).to_u64(), 1) }
+
+/// Find the place of the text in the frame of a pane. The text keeps half of the padding of the window.
+pub fn place_pane(cfg: Config, cell: Cell, l: Layout, area: Area, scale: f32) -> Layout {
+    let px = Vec.from_fn(4) { i => std.f32.round(std.f32.max(cfg.padding[i] / 2.0, 3.0) * scale).to_u64() + line_width(scale) }
+    let room_w = area.w.saturating_sub(px[1] + px[3])
+    let room_h = area.h.saturating_sub(px[0] + px[2])
+    let out = l
+    out.cols = std.num.clamp(room_w / cell.w, 2, 2000)
+    out.rows = std.num.clamp(room_h / cell.h, 1, 1000)
+    out.x = area.x + px[3] + (if cfg.balance { room_w.saturating_sub(out.cols * cell.w) / 2 } else { 0 })
+    out.y = area.y + px[0] + (if cfg.balance { room_h.saturating_sub(out.rows * cell.h) / 2 } else { 0 })
+    out.area = area
+    out
 }
 
 /// A number in Japanese: 一, 二, 三. The numbers go up to 99.
@@ -228,19 +276,61 @@ pub fn kanji(n: u64) -> str {
 
 priv fn App.has_bar(a: App) -> bool { match a.cfg.tabs { .Always => true, .Never => false, .Auto => a.tabs.len() > 1 } }
 
+/// The space between two panes.
+priv fn App.gap(a: App) -> u64 { std.f32.round(a.cfg.gap * a.scale).to_u64() }
+
+/// The part of the screen for the panes of a split. It starts and ends with the text of a tab that has one pane.
+priv fn App.room(a: App) -> Area {
+    let c = a.r.fonts.cell
+    let h = a.l.rows * c.h
+    let air = if a.l.bar_h > 0 { std.num.min(std.num.max(a.gap(), line_width(a.scale) * 2), h - 1) } else { 0 }
+    Area { x: a.l.x, y: a.l.y + (if a.cfg.tabs_bottom { 0 } else { air }), w: a.l.cols * c.w, h: h - air }
+}
+
+/// The place of each pane of a tab, and the gaps between them.
+priv fn App.divide(a: App, t: Tab, mut edges: Vec<Edge>) -> Vec<Hole> {
+    if t.order.len() < 2 { return [Hole { id: t.focus, l: a.l }] }
+    let places: Vec<Place> = []
+    if t.zoom { places.push(Place { pane: t.focus, area: a.room() }) } else { t.tree.divide(a.room(), a.gap(), mut places, mut edges) }
+    Vec.from_fn(places.len()) { i => Hole { id: places[i].pane, l: place_pane(a.cfg, a.r.fonts.cell, a.l, places[i].area, a.scale) } }
+}
+
+/// Give each pane its place, and tell the programs their new sizes.
 priv fn App.arrange(mut a: App) needs { Host } {
     a.l = place(a.cfg, a.r.fonts.cell, a.w, a.h, a.scale, a.has_bar())
-    let c = a.r.fonts.cell
-    for i in 0..a.tabs.len() {
-        a.tabs[i].term.cell_w = c.w
-        a.tabs[i].term.cell_h = c.h
-        if a.tabs[i].term.cols != a.l.cols || a.tabs[i].term.rows != a.l.rows {
-            a.tabs[i].term.resize(a.l.cols, a.l.rows)
-            Sys.pty_size(a.tabs[i].pty, a.l.cols.to_u32(), a.l.rows.to_u32(), (a.l.cols * c.w).to_u32(), (a.l.rows * c.h).to_u32())
+    a.views.clear()
+    a.holes.clear()
+    a.edges.clear()
+    for i in 0..a.panes.len() { a.panes[i].shown = false }
+    for t in 0..a.tabs.len() {
+        let edges: Vec<Edge> = []
+        let places = a.divide(a.tabs[t], mut edges)
+        for k in 0..places.len() {
+            let id = places[k].id
+            let l = places[k].l
+            if a.index(id) is .Some(i) {
+                // The programs keep their sizes while the menu shows a layout.
+                if t != a.tab || a.menu != .Layouts { a.fit(i, l) }
+                if t == a.tab { a.panes[i].shown = true; a.views.push(View { at: i, id, l }) }
+            } else if t == a.tab { a.holes.push(Hole { id, l }) }
         }
+        if t == a.tab { a.edges = move edges }
     }
+    a.stale = false
     a.dirty = true
 }
+
+/// Tell a program its size.
+priv fn App.fit(mut a: App, i: u64, l: Layout) needs { Host } {
+    let c = a.r.fonts.cell
+    a.panes[i].term.cell_w = c.w
+    a.panes[i].term.cell_h = c.h
+    if a.panes[i].term.cols == l.cols && a.panes[i].term.rows == l.rows { return }
+    a.panes[i].term.resize(l.cols, l.rows)
+    set_size(a.panes[i].pty, l, c)
+}
+
+priv fn set_size(pty: i32, l: Layout, c: Cell) needs { Host } { Sys.pty_size(pty, l.cols.to_u32(), l.rows.to_u32(), (l.cols * c.w).to_u32(), (l.rows * c.h).to_u32()) }
 
 priv fn App.opacity(a: App) -> f32 { if a.see_through { if a.cfg.opacity < 1.0 { 1.0 } else { a.cfg.transparent } } else { a.cfg.opacity } }
 
@@ -252,9 +342,25 @@ priv fn App.show_opacity(mut a: App) needs { Host } {
 
 // ---- Tabs ----
 
-priv fn App.attach_tab(mut a: App, pty: i32, child: i32, first: bool) needs { Host } {
+/// The place of a pane in the list of programs.
+priv fn App.index(a: App, id: u64) -> Option<u64> {
+    for i in 0..a.panes.len() { if a.panes[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The tab in the window has more than one pane.
+priv fn App.is_split(a: App) -> bool { a.tabs[a.tab].order.len() > 1 }
+
+/// The place of a pane in the window.
+priv fn App.layout_of(a: App, i: u64) -> Layout {
+    for v in a.views { if v.at == i { return v.l } }
+    a.l
+}
+
+/// Give a program that runs already to a place in the window.
+priv fn App.attach(mut a: App, hole: Hole, pty: i32, child: i32, first: bool) needs { Host } {
     let c = a.r.fonts.cell
-    let term = Term.new(a.l.cols, a.l.rows, a.cfg.scrollback)
+    let term = Term.new(hole.l.cols, hole.l.rows, a.cfg.scrollback)
     term.cell_w = c.w
     term.cell_h = c.h
     term.shape = a.cfg.cursor
@@ -263,61 +369,195 @@ priv fn App.attach_tab(mut a: App, pty: i32, child: i32, first: bool) needs { Ho
     term.blink_default = a.cfg.blink
     term.set_theme(a.theme)
     if first { term.title = a.start.title.clone() }
-    let at = if a.tabs.is_empty() { 0 } else { a.at + 1 }
-    let tab = Tab { term, pty, child, out: std.bytes.Bytes.new(), started: Sys.now() }
+    a.panes.push(Pane { id: hole.id, term, pty, child, out: std.bytes.Bytes.new(), started: Sys.now() })
+}
+
+/// Start a program in each place that has none. The first pane of the window gets the program of the command line.
+priv fn App.fill(mut a: App, folder: str, first: bool) -> bool needs { Host } {
+    let c = a.r.fonts.cell
+    let holes = std.mem.take(mut a.holes)
+    let done = true
+    for hole in holes {
+        let main = first && hole.id == a.tabs[a.tab].focus
+        let args = std.bytes.Bytes.new()
+        if main { args.push_bytes(a.start.args) }
+        if args.is_empty() && !a.cfg.command.is_empty() { args.push_str("/bin/sh\0-c\0${a.cfg.command}\0") }
+        let child: i32 = 0
+        let l = hole.l
+        let pty = Sys.spawn(args, folder, VERSION, l.cols.to_u32(), l.rows.to_u32(), (l.cols * c.w).to_u32(), (l.rows * c.h).to_u32(), mut child)
+        if pty < 0 { a.tabs[a.tab].close(hole.id); done = false } else { a.attach(hole, pty, child, main) }
+    }
+    a.arrange()
+    if !done { a.say("The system has no free PTY") }
+    done
+}
+
+/// Add a tab with the layout of the settings. Its places have no programs yet.
+priv fn App.add_tab(mut a: App) needs { Host } {
+    let tab = Tab.new(preset(a.cfg.layout), a.last_id + 1)
+    a.last_id += tab.order.len()
+    let at = if a.tabs.is_empty() { 0 } else { a.tab + 1 }
     a.tabs.insert(at, move tab) ?? ()
-    a.at = at
-    a.tab_changed()
+    a.tab = at
     a.arrange()
 }
 
 priv fn App.open_tab(mut a: App, folder: str, first: bool) -> bool needs { Host } {
-    let c = a.r.fonts.cell
-    let args = std.bytes.Bytes.new()
-    if first { args.push_bytes(a.start.args) }
-    if args.is_empty() && !a.cfg.command.is_empty() { args.push_str("/bin/sh\0-c\0${a.cfg.command}\0") }
-    let child: i32 = 0
-    let pty = Sys.spawn(args, folder, VERSION, a.l.cols.to_u32(), a.l.rows.to_u32(), (a.l.cols * c.w).to_u32(), (a.l.rows * c.h).to_u32(), mut child)
-    if pty < 0 { return false }
-    a.attach_tab(pty, child, first)
+    let old = a.tab
+    if !a.tabs.is_empty() { a.tell_focus(false) }
+    a.add_tab()
+    let _ = a.fill(folder, first)
+    let new = a.tab
+    if a.tabs[new].order.is_empty() {
+        let _ = a.tabs.remove(new) ?? return false
+        if a.tabs.is_empty() { return false }
+        a.tab = old
+    }
+    a.tab_changed()
+    a.arrange()
     true
 }
 
 /// Show a different tab: the title, the menus and the selection belong to one tab.
 priv fn App.tab_changed(mut a: App) needs { Host } {
+    let t = a.tab
+    if a.index(a.tabs[t].focus) is .Some(i) { a.at = i } else { a.at = a.last_used(t); a.tabs[t].focus = a.panes[a.at].id }
     a.hover = .None
     a.held = 3
     a.drag = false
-    a.tabs[a.at].bell = false
+    a.drag_scroll = 0
+    a.grip = .None
+    a.use_pane()
     a.r.cursor = [0.0; 4]
     a.r.new_back()
+}
+
+/// The pane `a.at` has the keyboard now.
+priv fn App.use_pane(mut a: App) needs { Host } {
+    a.last_use += 1
+    a.panes[a.at].used = a.last_use
+    a.panes[a.at].bell = false
     a.show_title()
     a.dirty = true
 }
 
-priv fn App.go_tab(mut a: App, i: u64) needs { Host } {
-    if i >= a.tabs.len() || i == a.at { return }
-    a.tell_focus(false)
-    a.at = i
-    a.tell_focus(a.focus)
-    a.tab_changed()
+/// The pane of a tab that had the keyboard last.
+priv fn App.last_used(a: App, t: u64) -> u64 {
+    let best: Option<u64> = .None
+    for i in 0..a.panes.len() {
+        if !a.tabs[t].order.contains(a.panes[i].id) { continue }
+        if best is .Some(b) { if a.panes[i].used <= a.panes[b].used { continue } }
+        best = .Some(i)
+    }
+    best ?? 0
 }
 
-priv fn App.drop_tab(mut a: App, i: u64) needs { Host } {
-    Sys.hangup(a.tabs[i].child)
-    Sys.close_pty(a.tabs[i].pty)
-    let gone = a.tabs.remove(i) ?? return
-    a.r.free_pictures(gone.term)
-    if a.tabs.is_empty() { a.quit = true; return }
-    if a.at > i || a.at == a.tabs.len() { a.at -= 1 }
+priv fn App.go_tab(mut a: App, t: u64) needs { Host } {
+    if t >= a.tabs.len() || t == a.tab { return }
+    a.tell_focus(false)
+    a.tab = t
     a.tab_changed()
+    a.tell_focus(a.focus)
     a.arrange()
 }
 
-priv fn App.title_of(a: App, i: u64) -> str {
-    let t = a.tabs[i].term
-    if !t.title.is_empty() { return short_title(t.title) }
-    if !t.folder.is_empty() { return short_path(a.paths, t.folder) }
+/// Give the keyboard to a pane in the window.
+priv fn App.go_pane(mut a: App, i: u64) needs { Host } {
+    if i == a.at { return }
+    a.tell_focus(false)
+    a.at = i
+    a.tabs[a.tab].focus = a.panes[i].id
+    a.use_pane()
+    a.tell_focus(a.focus)
+}
+
+/// The pane next to the one with the keyboard. If a side has more than one pane, the last used one counts.
+priv fn App.pane_at(a: App, side: Side) -> Option<u64> {
+    let places = Vec.from_fn(a.views.len()) { k => Place { pane: a.views[k].id, area: a.views[k].l.area } }
+    let best: Option<u64> = .None
+    for id in panes_at(places, a.panes[a.at].id, side) {
+        let .Some(i) = a.index(id) else { continue }
+        if best is .Some(b) { if a.panes[i].used <= a.panes[b].used { continue } }
+        best = .Some(i)
+    }
+    best
+}
+
+/// Each pane of a tab has room for at least 8 columns and 2 rows of text.
+priv fn App.has_room(a: App, t: Tab) -> bool {
+    let edges: Vec<Edge> = []
+    for hole in a.divide(t, mut edges) { if hole.l.cols < 8 || hole.l.rows < 2 { return false } }
+    true
+}
+
+/// Open a pane in the same folder. `own` makes a split without a layout.
+priv fn App.add_pane(mut a: App, across: bool, own: bool) needs { Host } {
+    let folder = a.folder()
+    let id = a.last_id + 1
+    let next = a.tabs[a.tab].clone()
+    if own { next.split(id, across) } else { next.add(id, across) }
+    if !a.has_room(next) { a.say("There is no room for one more pane"); return }
+    a.last_id = id
+    a.tabs[a.tab] = move next
+    a.arrange()
+    let _ = a.fill(folder, false)
+    if a.index(id) is .Some(i) { a.go_pane(i) }
+}
+
+/// Close a pane. The last pane closes its tab, and the last tab closes the window.
+priv fn App.drop_pane(mut a: App, i: u64) needs { Host, std.sys.Fs } {
+    // The menu shows a trial of the tab, so the tab comes back first.
+    if a.menu == .Layouts { a.close_menu(false) }
+    let id = a.panes[i].id
+    let had_keys = i == a.at
+    Sys.hangup(a.panes[i].child)
+    Sys.close_pty(a.panes[i].pty)
+    let gone = a.panes.remove(i) ?? return
+    a.r.free_pictures(gone.term)
+    let t = a.tabs.find_index { tab => tab.order.contains(id) } ?? return
+    a.tabs[t].close(id)
+    if a.tabs[t].order.is_empty() {
+        let _ = a.tabs.remove(t) ?? return
+        if a.tabs.is_empty() { a.quit = true; return }
+        if a.tab > t || a.tab == a.tabs.len() { a.tab -= 1 }
+    } else if a.tabs[t].focus == id { a.tabs[t].focus = a.panes[a.last_used(t)].id }
+    if had_keys { a.tab_changed(); a.tell_focus(a.focus) } else if a.at > i { a.at -= 1 }
+    a.hover = .None
+    a.grip = .None
+    a.arrange()
+}
+
+priv fn App.drop_tab(mut a: App, t: u64) needs { Host, std.sys.Fs } {
+    let ids = a.tabs[t].order.clone()
+    for id in ids { if a.index(id) is .Some(i) { a.drop_pane(i); if a.quit { return } } }
+}
+
+/// Move the gap next to the pane with the keyboard.
+priv fn App.grow_pane(mut a: App, side: Side) needs { Host } {
+    let across = side == .Left || side == .Right
+    let t = a.tab
+    let g = a.tabs[t].tree.edge_of(a.panes[a.at].id, across, a.edges) ?? return
+    let c = a.r.fonts.cell
+    let area = a.edges[g].area
+    let step = (if across { 5 * c.w } else { 2 * c.h }).to_f32()
+    let from = (if across { area.x } else { area.y }).to_f32()
+    let gap = a.gap()
+    let _ = a.tabs[t].tree.move_edge(a.edges[g], if side == .Left || side == .Up { from - step } else { from + step }, false, gap)
+    a.tabs[t].learn()
+    a.arrange()
+}
+
+/// Use a layout for the panes of the tab. With `fill`, its empty places get new numbers.
+priv fn App.use_plan(mut a: App, p: Preset, fill: bool) needs { Host } {
+    let first = a.last_id + 1
+    a.tabs[a.tab].use_plan(p, first, fill)
+    a.arrange()
+}
+
+priv fn App.title_of(a: App, t: u64) -> str {
+    let i = a.index(a.tabs[t].focus) ?? return "kaiju"
+    if !a.panes[i].term.title.is_empty() { return short_title(a.panes[i].term.title) }
+    if !a.panes[i].term.folder.is_empty() { return short_path(a.paths, a.panes[i].term.folder) }
     "kaiju"
 }
 
@@ -331,51 +571,53 @@ priv fn short_title(title: str) -> str {
 
 priv fn short_path(p: Paths, path: str) -> str { if p.home.len() > 1 && path.starts_with(p.home) { "~${path[p.home.len()..]}" } else { path.clone() } }
 
-priv fn App.show_title(a: App) needs { Host } { if a.start.title.is_empty() { Sys.title(a.title_of(a.at)) } else { Sys.title(a.start.title) } }
+priv fn App.show_title(a: App) needs { Host } { if a.start.title.is_empty() { Sys.title(a.title_of(a.tab)) } else { Sys.title(a.start.title) } }
 
 priv fn App.folder(a: App) -> str needs { Host } {
-    let tab = a.tabs[a.at]
+    let tab = a.panes[a.at]
     let to: Vec<u8> = Vec.filled(4096, 0u8)
     let n = Sys.folder(tab.pty, tab.child, mut to)
     if n > 0 { return std.text.from_utf8_lossy(to[..n]) }
     tab.term.folder.clone()
 }
 
-priv fn App.send(mut a: App, bytes: [u8]) needs { Host } {
+priv fn App.send(mut a: App, bytes: [u8]) needs { Host } { a.send_to(a.at, bytes) }
+
+priv fn App.send_to(mut a: App, i: u64, bytes: [u8]) needs { Host } {
     if bytes.is_empty() { return }
-    a.tabs[a.at].out.push_bytes(bytes)
-    a.flush(a.at)
+    a.panes[i].out.push_bytes(bytes)
+    a.flush(i)
 }
 
 priv fn App.flush(mut a: App, i: u64) needs { Host } {
-    while !a.tabs[i].out.is_empty() {
-        let n = Sys.write(a.tabs[i].pty, a.tabs[i].out)
-        if n < 0 { a.tabs[i].out.clear() }
+    while !a.panes[i].out.is_empty() {
+        let n = Sys.write(a.panes[i].pty, a.panes[i].out)
+        if n < 0 { a.panes[i].out.clear() }
         if n <= 0 { return }
-        a.tabs[i].out.consume(n.to_u64())
+        a.panes[i].out.consume(n.to_u64())
     }
 }
 
 /// The user typed something: go to the end of the text and remove the selection.
 priv fn App.typed(mut a: App) {
     let i = a.at
-    if a.tabs[i].term.view != 0 { a.tabs[i].term.view = 0; a.dirty = true }
-    if a.tabs[i].select.on { a.tabs[i].select.on = false; a.dirty = true }
+    if a.panes[i].term.view != 0 { a.panes[i].term.view = 0; a.dirty = true }
+    if a.panes[i].select.on { a.panes[i].select.on = false; a.dirty = true }
 }
 
-priv fn App.tell_focus(mut a: App, on: bool) needs { Host } { if a.tabs[a.at].term.modes.focus { a.send(if on { "\x1b[I" } else { "\x1b[O" }) } }
+priv fn App.tell_focus(mut a: App, on: bool) needs { Host } { if a.panes[a.at].term.modes.focus { a.send(if on { "\x1b[I" } else { "\x1b[O" }) } }
 
 // ---- The clipboard ----
 
 priv fn App.selected(a: App) -> Option<str> {
-    let tab = a.tabs[a.at]
+    let tab = a.panes[a.at]
     if tab.term.range_of(tab.select) is .Some(range) { return .Some(tab.term.text_of(range)) }
     .None
 }
 
 /// Give text to the program as a paste. Control characters cannot leave the paste.
 priv fn App.paste(mut a: App, text: [u8]) needs { Host } {
-    let quoted = a.tabs[a.at].term.modes.paste
+    let quoted = a.panes[a.at].term.modes.paste
     let out = std.bytes.Bytes.new()
     if quoted { out.push_str("\x1b[200~") }
     let last: u8 = 0
@@ -405,24 +647,50 @@ priv fn shell_words(list: str) -> str {
 // ---- Actions ----
 
 priv fn App.act(mut a: App, action: Action) needs { Host, std.sys.Fs } {
+    // An action can change the panes. So it ends the drag of a gap and the trial of a layout first.
+    a.grip = .None
+    if a.menu == .Layouts && !(action is .Layouts) { a.close_menu(false) }
     let i = a.at
-    let rows = a.tabs[i].term.rows.to_i64()
+    let rows = a.panes[i].term.rows.to_i64()
     match action {
         .None => {}
         .Copy => if a.selected() is .Some(text) { Sys.copy(text, false); a.say("copied") }
         .Paste => { let _ = Sys.paste(false) }
         .PastePrimary => { let _ = Sys.paste(true) }
-        .NewTab => { let folder = a.folder(); if !a.open_tab(folder, false) { a.say("The system has no free PTY") } }
-        .CloseTab => a.drop_tab(i)
-        .NextTab => { let n = a.tabs.len(); a.go_tab((i + 1) % n) }
-        .PreviousTab => { let n = a.tabs.len(); a.go_tab((i + n - 1) % n) }
+        .NewTab => { let folder = a.folder(); let _ = a.open_tab(folder, false) }
+        .CloseTab => a.drop_tab(a.tab)
+        .NextTab => { let n = a.tabs.len(); a.go_tab((a.tab + 1) % n) }
+        .PreviousTab => { let n = a.tabs.len(); a.go_tab((a.tab + n - 1) % n) }
         .MoveTab(by) => {
-            let to = std.num.clamp(i.to_i64() + by, 0, a.tabs.len().to_i64() - 1).to_u64()
-            a.tabs.swap(i, to)
-            a.at = to
+            let from = a.tab
+            let to = std.num.clamp(from.to_i64() + by, 0, a.tabs.len().to_i64() - 1).to_u64()
+            a.tabs.swap(from, to)
+            a.tab = to
             a.dirty = true
         }
         .Tab(n) => a.go_tab(n)
+        .NewPane => { let area = a.layout_of(i).area; a.add_pane(area.w >= area.h, false) }
+        .SplitRight => a.add_pane(true, true)
+        .SplitDown => a.add_pane(false, true)
+        .ClosePane => a.drop_pane(i)
+        .FocusPane(side) => { a.show_all(); if a.pane_at(side) is .Some(to) { a.go_pane(to) } }
+        .GrowPane(side) => { a.show_all(); a.grow_pane(side) }
+        .SwapPane(side) => {
+            a.show_all()
+            if a.pane_at(side) is .Some(to) { let (x, y) = (a.panes[i].id, a.panes[to].id); a.tabs[a.tab].swap(x, y); a.arrange() }
+        }
+        .ZoomPane => if a.is_split() { let t = a.tab; a.tabs[t].zoom = !a.tabs[t].zoom; a.arrange(); a.say(if a.tabs[t].zoom { "one pane" } else { "all panes" }) }
+        .EvenPanes => { a.show_all(); let t = a.tab; a.tabs[t].tree.even(); a.tabs[t].learn(); a.arrange() }
+        .Layouts => a.open_menu(.Layouts)
+        .NextLayout(by) => {
+            let list = presets()
+            let n = list.len().to_i64()
+            let now: i64 = if by > 0 { -1 } else { 0 }
+            if a.tabs[a.tab].plan is .Some(p) { for k in 0..list.len() { if list[k].name == p.name { now = k.to_i64() } } }
+            let next = ((now + by + n) % n).to_u64()
+            a.use_plan(list[next], false)
+            a.say(list[next].name)
+        }
         .NewWindow => { let _ = Sys.launch("/proc/self/exe\0", a.folder()) }
         .Search => a.open_menu(.Search)
         .Shaders => a.open_menu(.Shaders)
@@ -450,15 +718,18 @@ priv fn App.act(mut a: App, action: Action) needs { Host, std.sys.Fs } {
         .Zoom(by) => { a.zoom = std.f32.clamp(a.zoom + by, 2.0 - a.cfg.size, 100.0); a.new_font(false) }
         .ZoomReset => { a.zoom = 0.0; a.new_font(false) }
         .Fullscreen => { a.fullscreen = !a.fullscreen; Sys.fullscreen(a.fullscreen) }
-        .Scroll(by) => { a.tabs[i].term.scroll_view(by); a.dirty = true }
-        .ScrollPage(by) => { a.tabs[i].term.scroll_view(by * std.num.max(rows - 1, 1)); a.dirty = true }
-        .ScrollTop => { a.tabs[i].term.scroll_view(1_000_000_000); a.dirty = true }
-        .ScrollBottom => { a.tabs[i].term.view = 0; a.dirty = true }
-        .Prompt(back) => { a.tabs[i].term.jump_prompt(back); a.dirty = true }
-        .Clear => { a.tabs[i].term.grid.clear_history(); a.tabs[i].term.view = 0; a.tabs[i].select.on = false; a.send("\x0c"); a.dirty = true }
+        .Scroll(by) => { a.panes[i].term.scroll_view(by); a.dirty = true }
+        .ScrollPage(by) => { a.panes[i].term.scroll_view(by * std.num.max(rows - 1, 1)); a.dirty = true }
+        .ScrollTop => { a.panes[i].term.scroll_view(1_000_000_000); a.dirty = true }
+        .ScrollBottom => { a.panes[i].term.view = 0; a.dirty = true }
+        .Prompt(back) => { a.panes[i].term.jump_prompt(back); a.dirty = true }
+        .Clear => { a.panes[i].term.grid.clear_history(); a.panes[i].term.view = 0; a.panes[i].select.on = false; a.send("\x0c"); a.dirty = true }
         .Text(text) => a.send(text)
     }
 }
+
+/// Show the panes that the zoom hides.
+priv fn App.show_all(mut a: App) needs { Host } { let t = a.tab; if a.tabs[t].zoom { a.tabs[t].zoom = false; a.arrange() } }
 
 /// Show a short message.
 priv fn App.say(mut a: App, text: str) needs { Host } {
@@ -567,6 +838,12 @@ priv fn App.open_menu(mut a: App, m: Menu) needs { Host, std.sys.Fs } {
             a.before = a.cfg.background.clone()
             for i in 0..a.items.len() { if a.items[i].value == a.before { a.picked = i } }
         }
+        .Layouts => {
+            let now = if a.tabs[a.tab].plan is .Some(p) { p.name.clone() } else { "" }
+            for p in presets() { if p.name == now { a.picked = a.items.len() }; a.items.push(Item { label: p.name.clone(), note: p.note.clone(), value: p.name.clone() }) }
+            a.saved = .Some(a.tabs[a.tab].clone())
+            a.preview()
+        }
         .Help => { a.items = key_list(a.cfg.keys) }
         _ => {}
     }
@@ -580,6 +857,14 @@ priv fn key_list(keys: Vec<Binding>) -> Vec<Item> {
         if b.name.starts_with("tab-") && b.name != "tab-1" { continue }
         let label = if b.name == "tab-1" { "${key_name(b)} to 9" } else { key_name(b) }
         let note = if b.name == "tab-1" { "tab-1 to tab-9" } else { b.name.clone() }
+        // The four arrow keys share a row when they do the same thing in four directions.
+        if b.sym >= 0xff51 && b.sym <= 0xff54 && b.action is .FocusPane(_) || b.sym >= 0xff51 && b.sym <= 0xff54 && b.action is .GrowPane(_) {
+            label = "${label[..label.rfind("+") ?? 0]}+arrows"
+            note = "${b.name[..b.name.find("-") ?? 0]}-left, right, up, down"
+            let known = false
+            for item in out { if item.note == note && item.label == label { known = true } }
+            if known { continue }
+        }
         let found = false
         for i in 0..out.len() { if out[i].note == note { let both = "${out[i].label}, $label"; out[i].label = both; found = true } }
         if !found { out.push(Item { label, note, value: "" }) }
@@ -610,7 +895,14 @@ priv fn App.preview(mut a: App) needs { Host, std.sys.Fs } {
     if a.picked >= a.items.len() { return }
     let value = a.items[a.picked].value.clone()
     if a.menu == .Shaders { let _ = a.use_shader(value) } else if a.menu == .Backgrounds { a.use_background(value) }
+    else if a.menu == .Layouts {
+        a.restore_tab()
+        if preset(value) is .Some(p) { a.use_plan(p, true) }
+    }
 }
+
+/// Bring back the tab from before the menu.
+priv fn App.restore_tab(mut a: App) { if a.saved is .Some(tab) { a.tabs[a.tab] = tab.clone() } }
 
 priv fn App.close_menu(mut a: App, keep: bool) needs { Host, std.sys.Fs } {
     let menu = a.menu
@@ -620,6 +912,18 @@ priv fn App.close_menu(mut a: App, keep: bool) needs { Host, std.sys.Fs } {
     if menu == .Backgrounds { if keep { a.save("background-image", value) } else { a.use_background(before) } }
     a.menu = .None
     a.dirty = true
+    if menu != .Layouts { return }
+    // From here, the programs follow the sizes of their panes again.
+    let fits = a.has_room(a.tabs[a.tab])
+    if !keep || !fits { a.restore_tab() }
+    a.saved = .None
+    a.arrange()
+    if !a.holes.is_empty() {
+        a.last_id += a.holes.len()
+        let folder = a.folder()
+        let _ = a.fill(folder, false)
+    }
+    if keep && !fits { a.say("The window is too small for this layout") }
 }
 
 priv fn App.menu_key(mut a: App, k: Key) needs { Host, std.sys.Fs } {
@@ -652,7 +956,7 @@ priv fn App.menu_key(mut a: App, k: Key) needs { Host, std.sys.Fs } {
 
 priv fn App.query_changed(mut a: App) needs { Host, std.sys.Fs } {
     a.dirty = true
-    if a.menu == .Search { a.tabs[a.at].select.on = false; a.find(false); return }
+    if a.menu == .Search { a.panes[a.at].select.on = false; a.find(false); return }
     let list = a.matches()
     if list.is_empty() { return }
     for i in list { if i == a.picked { return } }
@@ -664,19 +968,19 @@ priv fn App.query_changed(mut a: App) needs { Host, std.sys.Fs } {
 priv fn App.find(mut a: App, down: bool) needs { Host } {
     a.dirty = true
     let i = a.at
-    if a.query.is_empty() { a.tabs[i].select.on = false; return }
-    let from = if a.tabs[i].select.on { a.tabs[i].select.from } else { Point { row: a.tabs[i].term.shown_top() + a.tabs[i].term.rows - 1, col: a.tabs[i].term.cols } }
-    if a.tabs[i].term.find(a.query, from, !down) is .Some(range) {
-        a.tabs[i].select = Selection { on: true, kind: .Cells, from: range.from, to: range.to }
-        let top = a.tabs[i].term.shown_top()
-        let rows = a.tabs[i].term.rows
+    if a.query.is_empty() { a.panes[i].select.on = false; return }
+    let from = if a.panes[i].select.on { a.panes[i].select.from } else { Point { row: a.panes[i].term.shown_top() + a.panes[i].term.rows - 1, col: a.panes[i].term.cols } }
+    if a.panes[i].term.find(a.query, from, !down) is .Some(range) {
+        a.panes[i].select = Selection { on: true, kind: .Cells, from: range.from, to: range.to }
+        let top = a.panes[i].term.shown_top()
+        let rows = a.panes[i].term.rows
         if range.from.row < top || range.from.row >= top + rows {
-            let end = a.tabs[i].term.grid.dropped + a.tabs[i].term.grid.count
+            let end = a.panes[i].term.grid.dropped + a.panes[i].term.grid.count
             let below = end - range.from.row
-            a.tabs[i].term.view = 0
-            a.tabs[i].term.scroll_view(below.to_i64() - (rows / 2).to_i64() - 1)
+            a.panes[i].term.view = 0
+            a.panes[i].term.scroll_view(below.to_i64() - (rows / 2).to_i64() - 1)
         }
-    } else { a.tabs[i].select.on = false }
+    } else { a.panes[i].select.on = false }
 }
 
 // ---- Drawing of the bar and the menus ----
@@ -685,15 +989,16 @@ priv fn App.draw_ui(mut a: App) needs { Host } {
     a.r.ui.clear()
     let l = a.l
     let c = a.r.fonts.cell
-    let colors = a.tabs[a.at].term.colors.copy_of()
-    let line = std.num.max(std.f32.round(a.scale * 1.5).to_u64(), 1)
+    let colors = a.colors()
+    let line = line_width(a.scale)
+    if a.is_split() { a.draw_frames(colors, line) }
     if l.bar_h > 0 {
         let y = l.bar_y.to_i64()
         for i in 0..a.tabs.len() {
             let (x, cells) = a.tab_box(i)
-            let on = i == a.at
+            let on = i == a.tab
             let number = if a.cfg.kanji { kanji(i + 1) } else { "${i + 1}" }
-            let mark = if a.tabs[i].bell { colors.list[3] } else if on { colors.accent } else { colors.list[8] }
+            let mark = if a.rings(i) { colors.list[3] } else if on { colors.accent } else { colors.list[8] }
             let px = (l.x + x * c.w).to_i64()
             if on {
                 a.r.box(px, y, cells * c.w, l.bar_h - line, mix_rgb(colors.bg, colors.fg, 0.07), 255)
@@ -707,10 +1012,11 @@ priv fn App.draw_ui(mut a: App) needs { Host } {
     }
     if a.menu == .Search {
         let text = if a.query.is_empty() { "search" } else { a.query.clone() }
-        let found = a.tabs[a.at].select.on || a.query.is_empty()
+        let found = a.panes[a.at].select.on || a.query.is_empty()
+        let l = a.layout_of(a.at)
         let width = std.num.min(std.num.max(text_cells(text) + 4, 26), l.cols)
-        a.panel(l.cols - width, 0, width, 1, colors)
-        let at = a.panel_at(l.cols - width, 0)
+        a.panel(l, l.cols - width, 0, width, 1, colors)
+        let at = a.panel_at(l, l.cols - width, 0)
         let ink = if a.query.is_empty() { colors.list[8] } else if found { colors.fg } else { colors.list[1] }
         let _ = a.r.label(at.0, at.1, text, ink, false, width - 2)
         a.r.box(at.0 + ((if a.query.is_empty() { 0 } else { text_cells(text) }) * c.w).to_i64(), at.1, line * 2, c.h, colors.accent, 255)
@@ -719,25 +1025,64 @@ priv fn App.draw_ui(mut a: App) needs { Host } {
         let width = std.num.min(text_cells(a.toast) + 2, l.cols)
         let x = l.cols - width
         let y = l.rows - 1
-        a.panel(x, y, width, 1, colors)
-        let at = a.panel_at(x, y)
+        a.panel(l, x, y, width, 1, colors)
+        let at = a.panel_at(l, x, y)
         let _ = a.r.label(at.0, at.1, a.toast, colors.fg, false, width - 1)
     }
 }
 
-/// The first cell of the text in a panel.
-priv fn App.panel_at(a: App, col: u64, row: u64) -> (i64, i64) {
+/// The colors of the window. A program can change its own colors, and in a split they stay in its pane.
+priv fn App.colors(a: App) -> Colors { if a.is_split() { a.theme.copy_of() } else { a.panes[a.at].term.colors.copy_of() } }
+
+/// A program in this tab rang the bell, and the user did not look at it yet.
+priv fn App.rings(a: App, t: u64) -> bool {
+    for pane in a.panes { if pane.bell && a.tabs[t].order.contains(pane.id) { return true } }
+    false
+}
+
+/// Draw the frames of the panes, and a number in each place that has no program.
+priv fn App.draw_frames(mut a: App, colors: Colors, line: u64) needs { Host } {
     let c = a.r.fonts.cell
-    ((a.l.x + col * c.w + c.w).to_i64(), (a.l.y + row * c.h).to_i64())
+    let dim = mix_rgb(colors.bg, colors.fg, 0.24)
+    for k in 0..a.views.len() {
+        let i = a.views[k].at
+        a.r.frame(a.views[k].l.area, line, if i == a.at { colors.accent } else if a.panes[i].bell { colors.list[3] } else { dim })
+    }
+    for k in 0..a.holes.len() {
+        let area = a.holes[k].l.area
+        let id = a.holes[k].id
+        let n = (a.tabs[a.tab].order.find_index { other => other == id } ?? 0) + 1
+        let number = if a.cfg.kanji { kanji(n) } else { "$n" }
+        a.r.frame(area, line, dim)
+        let _ = a.r.label((area.x + area.w.saturating_sub(text_cells(number) * c.w) / 2).to_i64(), (area.y + area.h.saturating_sub(c.h) / 2).to_i64(), number, colors.accent, true, 6)
+    }
+}
+
+/// Draw a layout as a small picture. The first pane has the color `main`.
+priv fn App.draw_plan(mut a: App, p: Preset, area: Area, main: u32, rest: u32) {
+    let ids = Vec.from_fn(std.num.max(p.count(), a.panes_before())) { i => i + 1 }
+    let places: Vec<Place> = []
+    let edges: Vec<Edge> = []
+    p.tree(ids).divide(area, line_width(a.scale), mut places, mut edges)
+    for q in places { a.r.box(q.area.x.to_i64(), q.area.y.to_i64(), q.area.w, q.area.h, if q.pane == 1 { main } else { rest }, 255) }
+}
+
+/// The number of panes in the tab before the menu.
+priv fn App.panes_before(a: App) -> u64 { if a.saved is .Some(tab) { tab.order.len() } else { 1 } }
+
+/// The first cell of the text in a panel.
+priv fn App.panel_at(a: App, l: Layout, col: u64, row: u64) -> (i64, i64) {
+    let c = a.r.fonts.cell
+    ((l.x + col * c.w + c.w).to_i64(), (l.y + row * c.h).to_i64())
 }
 
 /// Draw a box with a border around some cells.
-priv fn App.panel(mut a: App, col: u64, row: u64, cols: u64, rows: u64, colors: Colors) {
+priv fn App.panel(mut a: App, l: Layout, col: u64, row: u64, cols: u64, rows: u64, colors: Colors) {
     let c = a.r.fonts.cell
-    let line = std.num.max(std.f32.round(a.scale * 1.5).to_i64(), 1)
+    let line = line_width(a.scale).to_i64()
     let air = (c.h / 4).to_i64()
-    let x = (a.l.x + col * c.w).to_i64()
-    let y = (a.l.y + row * c.h).to_i64()
+    let x = (l.x + col * c.w).to_i64()
+    let y = (l.y + row * c.h).to_i64()
     // The box moves into the screen at the edges.
     let w = cols * c.w
     let h = rows * c.h + 2 * air.to_u64()
@@ -753,15 +1098,17 @@ priv fn App.draw_list(mut a: App, colors: Colors) needs { Host } {
     let note_w: u64 = 0
     for item in a.items { label_w = std.num.max(label_w, text_cells(item.label)); note_w = std.num.max(note_w, text_cells(item.note)) }
     label_w = std.num.min(label_w, 36)
-    let width = std.num.min(label_w + note_w + 5, l.cols.saturating_sub(2))
+    // A layout has a picture of 5 cells before its name.
+    let art: u64 = if a.menu == .Layouts { 7 } else { 0 }
+    let width = std.num.min(art + label_w + note_w + 5, l.cols.saturating_sub(2))
     if width < 12 || l.rows < 5 { return }
     let shown = std.num.min(std.num.max(list.len(), 1), l.rows.saturating_sub(4))
     let col = (l.cols - width) / 2
     let row = (l.rows - shown - 2) / 2
-    a.panel(col, row, width, shown + 2, colors)
-    let at = a.panel_at(col, row)
+    a.panel(l, col, row, width, shown + 2, colors)
+    let at = a.panel_at(l, col, row)
     let muted = mix_rgb(colors.bg, colors.fg, 0.50)
-    let title = match a.menu { .Shaders => "Shader", .Backgrounds => "Background", _ => "Keys" }
+    let title = match a.menu { .Shaders => "Shader", .Backgrounds => "Background", .Layouts => "Layout", _ => "Keys" }
     let head = if a.query.is_empty() { title.clone() } else { a.query.clone() }
     let _ = a.r.label(at.0, at.1, head, if a.query.is_empty() { colors.accent } else { colors.fg }, true, width - 2)
     if !a.query.is_empty() { a.r.box(at.0 + (text_cells(head) * c.w).to_i64(), at.1, std.num.max(c.w / 6, 1), c.h, colors.accent, 255) }
@@ -774,8 +1121,14 @@ priv fn App.draw_list(mut a: App, colors: Colors) needs { Host } {
         let on = i == a.picked && a.menu != .Help
         if on { a.r.box(at.0 - c.w.to_i64(), y, width * c.w, c.h, colors.select_bg, 255) }
         let item = Item { label: a.items[i].label.clone(), note: a.items[i].note.clone(), value: "" }
-        let _ = a.r.label(at.0, y, item.label, if on { colors.accent } else { colors.fg }, on, label_w)
-        let _ = a.r.label(at.0 + ((label_w + 2) * c.w).to_i64(), y, item.note, if on { colors.select_fg } else { muted }, false, width.saturating_sub(label_w + 4))
+        if art > 0 {
+            let air = c.h / 6
+            let area = Area { x: at.0.to_u64(), y: y.to_u64() + air, w: (art - 2) * c.w, h: c.h - 2 * air }
+            if preset(a.items[i].value) is .Some(p) { a.draw_plan(p, area, if on { colors.accent } else { muted }, mix_rgb(colors.bg, if on { colors.accent } else { colors.fg }, if on { 0.5 } else { 0.28 })) }
+        }
+        let x = at.0 + (art * c.w).to_i64()
+        let _ = a.r.label(x, y, item.label, if on { colors.accent } else { colors.fg }, on, std.num.min(label_w, width.saturating_sub(art + 2)))
+        let _ = a.r.label(x + ((label_w + 2) * c.w).to_i64(), y, item.note, if on { colors.select_fg } else { muted }, false, width.saturating_sub(art + label_w + 4))
     }
 }
 
@@ -795,58 +1148,106 @@ priv fn App.tab_box(a: App, i: u64) -> (u64, u64) {
 
 // ---- The mouse ----
 
-/// The place of the pointer: the column, the row, and the pixel in the text. Each value is inside the text.
-priv fn App.cell_under(a: App) -> (u64, u64, u64, u64) {
-    let (x, y) = a.r.unbend(a.l, a.cfg.curve, a.mx - a.l.sx.to_f32(), a.my - a.l.sy.to_f32())
+/// The place of the pointer on the picture, in pixels from the corner of the screen.
+priv fn App.pointer(a: App) -> (f32, f32) { a.r.unbend(a.l, a.cfg.curve, a.mx - a.l.sx.to_f32(), a.my - a.l.sy.to_f32()) }
+
+/// The place of the pointer in a pane: the column, the row, and the pixel in the text. Each value is inside the text.
+priv fn App.cell_under(a: App, i: u64) -> (u64, u64, u64, u64) {
+    let (x, y) = a.pointer()
+    let l = a.layout_of(i)
     let c = a.r.fonts.cell
-    let px = std.f32.clamp(x - a.l.x.to_f32(), 0.0, (a.l.cols * c.w).to_f32() - 1.0).to_u64()
-    let py = std.f32.clamp(y - a.l.y.to_f32(), 0.0, (a.l.rows * c.h).to_f32() - 1.0).to_u64()
+    let px = std.f32.clamp(x - l.x.to_f32(), 0.0, (l.cols * c.w).to_f32() - 1.0).to_u64()
+    let py = std.f32.clamp(y - l.y.to_f32(), 0.0, (l.rows * c.h).to_f32() - 1.0).to_u64()
     (px / c.w, py / c.h, px, py)
+}
+
+/// The pane under the pointer, or the closest one. A pane keeps the pointer while a button is down.
+priv fn App.pane_under(a: App) -> u64 {
+    if a.views.len() < 2 || a.drag || a.held != 3 { return a.at }
+    let (x, y) = a.pointer()
+    let best = a.at
+    let near = std.f32.MAX
+    for v in a.views {
+        let b = v.l.area
+        let dx = x - std.f32.clamp(x, b.x.to_f32(), (b.x + b.w).to_f32())
+        let dy = y - std.f32.clamp(y, b.y.to_f32(), (b.y + b.h).to_f32())
+        let far = dx * dx + dy * dy
+        if far < near { near = far; best = v.at }
+    }
+    best
+}
+
+/// The gap under the pointer. The frames next to it count too, so that it is easy to hit.
+priv fn App.edge_under(a: App) -> Option<u64> {
+    if a.edges.is_empty() || (a.menu != .None && a.menu != .Search) { return .None }
+    let (x, y) = a.pointer()
+    let reach = (line_width(a.scale) * 2).to_f32()
+    for i in 0..a.edges.len() {
+        let b = a.edges[i].area
+        let (dx, dy) = if a.edges[i].across { (reach, 0.0f32) } else { (0.0f32, reach) }
+        if x >= b.x.to_f32() - dx && x < (b.x + b.w).to_f32() + dx && y >= b.y.to_f32() - dy && y < (b.y + b.h).to_f32() + dy { return .Some(i) }
+    }
+    .None
+}
+
+/// Move the gap that the mouse holds. It stops at round sizes, except with Shift.
+priv fn App.move_grip(mut a: App, g: u64, snap: bool) needs { Host } {
+    let (x, y) = a.pointer()
+    let to = (if a.edges[g].across { x } else { y }) - a.grip_at
+    let gap = a.gap()
+    let t = a.tab
+    let at = a.tabs[t].tree.move_edge(a.edges[g], to, snap, gap)
+    a.tabs[t].learn()
+    a.stale = true
+    let tenths = std.f32.round(at * 10.0).to_u64()
+    a.say(if tenths % 10 == 0 { "${tenths / 10} %" } else { "${tenths / 10}.${tenths % 10} %" })
 }
 
 /// The tab under the pointer.
 priv fn App.tab_under(a: App) -> Option<u64> {
     if a.l.bar_h == 0 { return .None }
-    let (x, y) = a.r.unbend(a.l, a.cfg.curve, a.mx - a.l.sx.to_f32(), a.my - a.l.sy.to_f32())
+    let (x, y) = a.pointer()
     if y < a.l.bar_y.to_f32() || y >= (a.l.bar_y + a.l.bar_h).to_f32() { return .None }
     let col = std.f32.max(x - a.l.x.to_f32(), 0.0).to_u64() / a.r.fonts.cell.w
     for i in 0..a.tabs.len() { let (from, w) = a.tab_box(i); if col >= from && col < from + w { return .Some(i) } }
     .Some(a.tabs.len())
 }
 
-priv fn App.point(a: App) -> Point {
-    let (col, row, _, _) = a.cell_under()
-    Point { row: a.tabs[a.at].term.shown_top() + row, col }
+priv fn App.point(a: App, i: u64) -> Point {
+    let (col, row, _, _) = a.cell_under(i)
+    Point { row: a.panes[i].term.shown_top() + row, col }
 }
 
-priv fn App.report(mut a: App, button: u32, press: bool, moved: bool, mods: u32) -> bool needs { Host } {
-    let (x, y, px, py) = a.cell_under()
+priv fn App.report(mut a: App, i: u64, button: u32, press: bool, moved: bool, mods: u32) -> bool needs { Host } {
+    let (x, y, px, py) = a.cell_under(i)
     let out = std.bytes.Bytes.new()
-    let done = encode_mouse(Mouse { button, press, motion: moved, mods, x, y, px, py }, a.tabs[a.at].term.modes, mut out)
-    a.send(out)
+    let done = encode_mouse(Mouse { button, press, motion: moved, mods, x, y, px, py }, a.panes[i].term.modes, mut out)
+    a.send_to(i, out)
     done
 }
 
 priv fn App.motion(mut a: App, e: Event) needs { Host } {
     a.mx = e.x
     a.my = e.y
-    let (col, row, _, _) = a.cell_under()
-    let same = a.last_cell[0] == col && a.last_cell[1] == row
-    a.last_cell = [col, row]
-    let i = a.at
+    if a.grip is .Some(g) { a.move_grip(g, e.mods & SHIFT == 0); return }
+    let i = a.pane_under()
+    let (col, row, _, _) = a.cell_under(i)
+    let same = a.last_cell[0] == col && a.last_cell[1] == row && a.last_cell[2] == i
+    a.last_cell = [col, row, i]
     if a.drag {
         let x0 = a.click_at[0]
         let y0 = a.click_at[1]
         let far = std.f32.abs(e.x - x0) + std.f32.abs(e.y - y0) > a.r.fonts.cell.w.to_f32() * 0.5
-        if a.tabs[i].select.on || far { a.tabs[i].select.on = true; a.tabs[i].select.to = a.point(); a.dirty = true }
+        if a.panes[i].select.on || far { a.panes[i].select.on = true; a.panes[i].select.to = a.point(i); a.dirty = true }
         // The text scrolls while the pointer is above or below it.
-        let y = a.my - a.l.sy.to_f32() - a.l.y.to_f32()
-        a.drag_scroll = if y < 0.0 { 1 } else if y > (a.l.rows * a.r.fonts.cell.h).to_f32() { -1 } else { 0 }
+        let l = a.layout_of(i)
+        let y = a.my - l.sy.to_f32() - l.y.to_f32()
+        a.drag_scroll = if y < 0.0 { 1 } else if y > (l.rows * a.r.fonts.cell.h).to_f32() { -1 } else { 0 }
         return
     }
-    let modes = a.tabs[i].term.modes
-    if modes.mouse >= 1002 && e.mods & SHIFT == 0 && a.tab_under() is .None {
-        if !same || modes.mouse_format == 1016 { let _ = a.report(a.held, true, true, e.mods) }
+    let modes = a.panes[i].term.modes
+    if modes.mouse >= 1002 && e.mods & SHIFT == 0 && a.tab_under() is .None && (a.held != 3 || a.edge_under() is .None) {
+        if !same || modes.mouse_format == 1016 { let _ = a.report(i, a.held, true, true, e.mods) }
     }
     a.look_at_link(e.mods)
     a.set_pointer()
@@ -858,15 +1259,18 @@ priv fn App.look_at_link(mut a: App, mods: u32) {
     a.link = ""
     a.hover = .None
     if mods & CTRL != 0 && a.tab_under() is .None {
-        if a.tabs[a.at].term.link_at(a.point()) is .Some(hit) { a.link = hit.uri.clone(); a.hover = .Some(hit.range); a.dirty = true }
+        let i = a.pane_under()
+        if a.panes[i].term.link_at(a.point(i)) is .Some(hit) { a.link = hit.uri.clone(); a.hover = .Some(hit.range); a.hover_at = i; a.dirty = true }
     }
     if had { a.dirty = true }
 }
 
 priv fn App.set_pointer(a: App) needs { Host } {
     let names = ["", "default", "context-menu", "help", "pointer", "progress", "wait", "cell", "crosshair", "text", "vertical-text", "alias", "copy", "move", "no-drop", "not-allowed", "grab", "grabbing", "e-resize", "n-resize", "ne-resize", "nw-resize", "s-resize", "se-resize", "sw-resize", "w-resize", "ew-resize", "ns-resize", "nesw-resize", "nwse-resize", "col-resize", "row-resize", "all-scroll", "zoom-in", "zoom-out"]
-    let shape: u32 = if a.tabs[a.at].term.modes.mouse != 0 { 1 } else { 9 }
-    if !a.shape.is_empty() { for i in 1..names.len() { if names[i] == a.shape { shape = i.to_u32() } } }
+    let pane = a.pane_under()
+    let shape: u32 = if a.panes[pane].term.modes.mouse != 0 { 1 } else { 9 }
+    let want = if a.edge_under() is .Some(g) { if a.edges[g].across { "col-resize" } else { "row-resize" } } else { a.panes[pane].shape.clone() }
+    if !want.is_empty() { for i in 1..names.len() { if names[i] == want { shape = i.to_u32() } } }
     if a.tab_under() is .Some(_) { shape = 1 }
     if !a.link.is_empty() { shape = 4 }
     Sys.pointer(shape)
@@ -876,33 +1280,43 @@ priv fn App.button(mut a: App, e: Event) needs { Host, std.sys.Fs } {
     a.mx = e.x
     a.my = e.y
     let press = e.b == 1
-    let i = a.at
+    if a.grip is .Some(_) { if e.a == 0 && !press { a.grip = .None; a.set_pointer() }; return }
     if press && a.menu != .None && a.menu != .Search { a.close_menu(true); return }
     if press { if a.tab_under() is .Some(n) {
         if e.a == 0 { if n < a.tabs.len() { a.go_tab(n) } else { a.act(.NewTab) } }
         else if e.a == 1 && n < a.tabs.len() { a.drop_tab(n) }
         return
     } }
-    let mouse = a.tabs[i].term.modes.mouse
-    if mouse != 0 && e.mods & SHIFT == 0 && !a.drag && !(e.mods & CTRL != 0 && !a.link.is_empty()) {
-        a.held = if press { e.a } else { 3 }
-        let _ = a.report(e.a, press, false, e.mods)
-        return
-    }
-    if e.a == 0 && press {
-        if e.mods & CTRL != 0 && !a.link.is_empty() { a.open_link(); return }
+    if press && e.a == 0 {
         let x0 = a.click_at[0]
         let y0 = a.click_at[1]
         let near = std.f32.abs(e.x - x0) + std.f32.abs(e.y - y0) < a.r.fonts.cell.h.to_f32()
         a.clicks = if near && e.c.wrapping_sub(a.click_time) < 400 { a.clicks % 3 + 1 } else { 1 }
         a.click_at = [e.x, e.y]
         a.click_time = e.c
+    }
+    if press && !a.drag && a.held == 3 {
+        if a.edge_under() is .Some(g) {
+            if e.a == 0 { a.hold_edge(g) }
+            return
+        }
+        a.go_pane(a.pane_under())
+    }
+    let i = a.at
+    let mouse = a.panes[i].term.modes.mouse
+    if mouse != 0 && e.mods & SHIFT == 0 && !a.drag && !(e.mods & CTRL != 0 && !a.link.is_empty()) {
+        a.held = if press { e.a } else { 3 }
+        let _ = a.report(i, e.a, press, false, e.mods)
+        return
+    }
+    if e.a == 0 && press {
+        if e.mods & CTRL != 0 && !a.link.is_empty() { a.open_link(); return }
         a.drag = true
-        let point = a.point()
-        if e.mods & SHIFT != 0 && a.tabs[i].select.on && a.clicks == 1 { a.tabs[i].select.to = point }
+        let point = a.point(i)
+        if e.mods & SHIFT != 0 && a.panes[i].select.on && a.clicks == 1 { a.panes[i].select.to = point }
         else {
             let kind: SelectKind = if a.clicks == 2 { .Words } else if a.clicks == 3 { .Rows } else if e.mods & (CTRL | ALT) != 0 { .Box } else { .Cells }
-            a.tabs[i].select = Selection { on: a.clicks > 1, kind, from: point, to: point }
+            a.panes[i].select = Selection { on: a.clicks > 1, kind, from: point, to: point }
         }
         a.dirty = true
     } else if e.a == 0 {
@@ -910,6 +1324,21 @@ priv fn App.button(mut a: App, e: Event) needs { Host, std.sys.Fs } {
         a.drag_scroll = 0
         if a.selected() is .Some(text) { if !text.is_empty() { Sys.copy(text, true); if a.cfg.copy_on_select { Sys.copy(text, false) } } }
     } else if e.a == 1 && press { let _ = Sys.paste(true) }
+}
+
+/// Hold a gap with the mouse. A double click gives both sides the same size.
+priv fn App.hold_edge(mut a: App, g: u64) needs { Host } {
+    if a.clicks == 2 {
+        let t = a.tab
+        a.tabs[t].tree.even_edge(a.edges[g], 0)
+        a.tabs[t].learn()
+        a.arrange()
+        return
+    }
+    let (x, y) = a.pointer()
+    let area = a.edges[g].area
+    a.grip_at = if a.edges[g].across { x - area.x.to_f32() } else { y - area.y.to_f32() }
+    a.grip = .Some(g)
 }
 
 priv fn App.open_link(mut a: App) needs { Host } {
@@ -920,12 +1349,12 @@ priv fn App.open_link(mut a: App) needs { Host } {
     a.say("Kaiju does not open this kind of link")
 }
 
-priv fn App.scroll(mut a: App, e: Event) needs { Host } {
-    let i = a.at
+priv fn App.scroll(mut a: App, e: Event) needs { Host, std.sys.Fs } {
+    let i = a.pane_under()
     let cell = a.r.fonts.cell.h.to_f32()
     let by = if e.a == 1 { 3.0 * a.cfg.scroll_speed } else { a.cfg.scroll_speed / cell }
     if a.tab_under() is .Some(_) {
-        if e.a == 1 { let n = a.tabs.len(); a.go_tab(if e.y > 0.0 { (i + 1) % n } else { (i + n - 1) % n }) }
+        if e.a == 1 { a.act(if e.y > 0.0 { .NextTab } else { .PreviousTab }) }
         return
     }
     a.wheel += e.y * by
@@ -934,25 +1363,25 @@ priv fn App.scroll(mut a: App, e: Event) needs { Host } {
     let side = std.f32.trunc(a.wheel_x).to_i64()
     a.wheel -= lines.to_f32()
     a.wheel_x -= side.to_f32()
-    let modes = a.tabs[i].term.modes
+    let modes = a.panes[i].term.modes
     let n = std.num.min((if lines < 0 { -lines } else { lines }), 60)
     if modes.mouse != 0 && e.mods & SHIFT == 0 {
         // A program gets one event for each step of the wheel.
         let events = if e.a == 1 { std.num.max(std.f32.round(std.f32.abs(e.y)).to_i64(), if e.y != 0.0 { 1 } else { 0 }) } else { n }
-        for _ in 0..events { let _ = a.report(if e.y < 0.0 { 64 } else { 65 }, true, false, e.mods) }
-        for _ in 0..std.num.min(if side < 0 { -side } else { side }, 20) { let _ = a.report(if side < 0 { 66 } else { 67 }, true, false, e.mods) }
+        for _ in 0..events { let _ = a.report(i, if e.y < 0.0 { 64 } else { 65 }, true, false, e.mods) }
+        for _ in 0..std.num.min(if side < 0 { -side } else { side }, 20) { let _ = a.report(i, if side < 0 { 66 } else { 67 }, true, false, e.mods) }
         return
     }
     if lines == 0 { return }
-    if a.tabs[i].term.on_alt {
+    if a.panes[i].term.on_alt {
         if !modes.alt_scroll { return }
         let key = Key { sym: if lines < 0 { 0xff52 } else { 0xff54 } }
         let out = std.bytes.Bytes.new()
         for _ in 0..n { encode_key(key, modes, 0, mut out) }
-        a.send(out)
+        a.send_to(i, out)
         return
     }
-    a.tabs[i].term.scroll_view(-lines)
+    a.panes[i].term.scroll_view(-lines)
     a.dirty = true
 }
 
@@ -971,10 +1400,12 @@ priv fn App.key(mut a: App, k: Key, code: u32) needs { Host, std.sys.Fs } {
             if a.cfg.keys[i].mods == mods && (b == k.plain || b == k.sym || (us != 0 && b == us)) { found = .Some(i) }
         }
         if found is .Some(i) {
-            let menu_only = a.menu != .None && !(a.cfg.keys[i].name == "shaders" || a.cfg.keys[i].name == "backgrounds" || a.cfg.keys[i].name == "search" || a.cfg.keys[i].name == "help")
-            if !menu_only {
+            // With one pane, the keys for the other panes go to the program, such as tmux.
+            let alone = !a.is_split() && (a.cfg.keys[i].action is .FocusPane(_) || a.cfg.keys[i].action is .GrowPane(_))
+            let menu_only = a.menu != .None && !(a.cfg.keys[i].name == "shaders" || a.cfg.keys[i].name == "layouts" || a.cfg.keys[i].name == "backgrounds" || a.cfg.keys[i].name == "search" || a.cfg.keys[i].name == "help")
+            if !menu_only && !alone {
                 if k.action == 1 { a.swallow.push(code) }
-                if a.cfg.keys[i].action is .Copy && !a.tabs[a.at].select.on { return }
+                if a.cfg.keys[i].action is .Copy && !a.panes[a.at].select.on { return }
                 let action = a.cfg.keys[i].action.clone()
                 a.act(action)
                 return
@@ -987,9 +1418,9 @@ priv fn App.key(mut a: App, k: Key, code: u32) needs { Host, std.sys.Fs } {
         return
     }
     let i = a.at
-    if a.tabs[i].ended { if k.action == 1 && (k.sym == 0xff0d || k.sym == 0xff1b) { a.drop_tab(i) }; return }
+    if a.panes[i].ended { if k.action == 1 && (k.sym == 0xff0d || k.sym == 0xff1b) { a.drop_pane(i) }; return }
     let out = std.bytes.Bytes.new()
-    encode_key(k, a.tabs[i].term.modes, a.tabs[i].term.kitty.now(), mut out)
+    encode_key(k, a.panes[i].term.modes, a.panes[i].term.kitty.now(), mut out)
     if out.is_empty() { return }
     if k.action != 0 && !is_modifier(k.sym) { a.typed() }
     a.send(out)
@@ -1050,11 +1481,11 @@ priv fn App.reload(mut a: App) needs { Host, std.sys.Fs } {
     let old = std.mem.replace(mut a.cfg, load_config(a.paths, a.start))
     if a.menu == .Shaders || a.menu == .Backgrounds { a.menu = .None }
     a.theme = load_theme(a.paths, a.cfg)
-    for i in 0..a.tabs.len() {
-        a.tabs[i].term.set_theme(a.theme)
-        if a.tabs[i].term.modes.scheme { a.tabs[i].term.report_scheme() }
-        a.tabs[i].term.shape_default = a.cfg.cursor
-        a.tabs[i].term.blink_default = a.cfg.blink
+    for i in 0..a.panes.len() {
+        a.panes[i].term.set_theme(a.theme)
+        if a.panes[i].term.modes.scheme { a.panes[i].term.report_scheme() }
+        a.panes[i].term.shape_default = a.cfg.cursor
+        a.panes[i].term.blink_default = a.cfg.blink
     }
     a.r.looks = load_looks(a.paths, a.cfg)
     let name = a.cfg.shader.clone()
@@ -1073,70 +1504,70 @@ priv fn is_built_in(name: str) -> bool {
     false
 }
 
-/// Do what the program of a tab asked for.
+/// Do what the program of a pane asked for.
 priv fn App.answer(mut a: App, i: u64) needs { Host } {
-    let events = std.mem.take(mut a.tabs[i].term.events)
+    let events = std.mem.take(mut a.panes[i].term.events)
     for event in events {
         match event {
             .Title(_) => { if i == a.at { a.show_title() }; if a.l.bar_h > 0 { a.dirty = true } }
             .Folder(_) => { if a.l.bar_h > 0 { a.dirty = true } }
             .Bell => {
-                if i != a.at { a.tabs[i].bell = true; a.dirty = true }
+                if i != a.at { a.panes[i].bell = true; a.dirty = true }
                 if !a.focus && a.cfg.bell_urgent { Sys.urgent() }
             }
             .Copy { text, primary } => Sys.copy(text, primary)
             .AskPaste { .. } => { if a.cfg.clipboard_read && i == a.at { a.asked = Sys.paste(false) } }
             .Notify { title, body } => { let _ = Sys.launch("notify-send\0--app-name=kaiju\0--\0${if title.is_empty() { "kaiju" } else { title.clone() }}\0$body\0", "") }
-            .Pointer(name) => { a.shape = name.clone(); if i == a.at { a.set_pointer() } }
+            .Pointer(name) => { a.panes[i].shape = name.clone(); a.set_pointer() }
             .Colors => { a.r.new_back(); a.dirty = true }
             .Size { .. } => {}
         }
     }
-    if !a.tabs[i].term.reply.is_empty() {
-        let reply = std.mem.take(mut a.tabs[i].term.reply)
-        a.tabs[i].out.push_bytes(reply)
+    if !a.panes[i].term.reply.is_empty() {
+        let reply = std.mem.take(mut a.panes[i].term.reply)
+        a.panes[i].out.push_bytes(reply)
         a.flush(i)
     }
 }
 
 /// Read the output of a program. Return the byte count read so the caller can keep draining.
 priv fn App.pull(mut a: App, i: u64, mut buffer: Vec<u8>) -> u64 needs { Host, std.sys.Fs } {
-    let n = Sys.read(a.tabs[i].pty, mut buffer)
+    let n = Sys.read(a.panes[i].pty, mut buffer)
     if n <= 0 { return 0 }
     let n = n.to_u64()
-    let was = a.tabs[i].term.modes.sync
-    let view = a.tabs[i].term.view
-    let top = if view > 0 { a.tabs[i].term.shown_top() } else { 0 }
-    feed_all(mut a.tabs[i].term, buffer[..n])
+    let was = a.panes[i].term.modes.sync
+    let view = a.panes[i].term.view
+    let top = if view > 0 { a.panes[i].term.shown_top() } else { 0 }
+    feed_all(mut a.panes[i].term, buffer[..n])
     // The text that the user reads does not move while new text comes.
-    if view > 0 && a.tabs[i].term.view > 0 {
-        let now = a.tabs[i].term.shown_top()
-        if now > top { a.tabs[i].term.scroll_view((now - top).to_i64()) }
+    if view > 0 && a.panes[i].term.view > 0 {
+        let now = a.panes[i].term.shown_top()
+        if now > top { a.panes[i].term.scroll_view((now - top).to_i64()) }
     }
-    if a.tabs[i].term.modes.sync && !was { a.tabs[i].synced = Sys.now() }
-    if !a.tabs[i].term.events.is_empty() || !a.tabs[i].term.reply.is_empty() { a.answer(i) }
-    if i == a.at { a.dirty = true }
+    if a.panes[i].term.modes.sync && !was { a.panes[i].synced = Sys.now() }
+    if !a.panes[i].term.events.is_empty() || !a.panes[i].term.reply.is_empty() { a.answer(i) }
+    if a.panes[i].shown { a.dirty = true }
     n
 }
 
-/// Close the tabs of the programs that ended.
+/// Close the panes of the programs that ended.
 priv fn App.reap(mut a: App, mut buffer: Vec<u8>) needs { Host, std.sys.Fs } {
     let i: u64 = 0
-    while i < a.tabs.len() {
-        if a.tabs[i].ended { i += 1; continue }
-        let status = Sys.child_status(a.tabs[i].child)
+    while i < a.panes.len() {
+        if a.panes[i].ended { i += 1; continue }
+        let status = Sys.child_status(a.panes[i].child)
         if status < 0 { i += 1; continue }
-        Sys.pty_finish(a.tabs[i].pty)
+        Sys.pty_finish(a.panes[i].pty)
         for _ in 0..64u32 { if a.pull(i, mut buffer) == 0 { break } }
-        a.tabs[i].child = 0
+        a.panes[i].child = 0
         a.code = status
-        let short = status == 127 && Sys.now() - a.tabs[i].started < 2.0
+        let short = status == 127 && Sys.now() - a.panes[i].started < 2.0
         if a.start.hold || short {
-            a.tabs[i].ended = true
-            a.tabs[i].term.feed_str("\r\n\x1b[2mThe program ended with status $status. Press Enter to close.\x1b[0m")
+            a.panes[i].ended = true
+            a.panes[i].term.feed_str("\r\n\x1b[2mThe program ended with status $status. Press Enter to close.\x1b[0m")
             a.dirty = true
             i += 1
-        } else { a.drop_tab(i) }
+        } else { a.drop_pane(i) }
         if a.quit { return }
     }
 }
@@ -1156,30 +1587,38 @@ priv fn App.next_frame(a: App, now: f64) -> f64 {
 }
 
 priv fn App.cursor_shown(a: App, now: f64) -> bool {
-    !(a.tabs[a.at].term.blink && a.focus && (now * 1.66).to_u64() % 2 == 1 && now - a.last_change > 0.5)
+    !(a.panes[a.at].term.blink && a.focus && (now * 1.66).to_u64() % 2 == 1 && now - a.last_change > 0.5)
 }
 
-priv fn App.scene(a: App, now: f64) -> Scene {
-    let tab = a.tabs[a.at]
+priv fn App.scene(a: App, i: u64, now: f64) -> Scene {
+    let on = i == a.at
     Scene {
-        focus: a.focus
-        select: tab.term.range_of(tab.select)
-        hover: a.hover
-        preedit: a.preedit.clone()
-        cursor_on: a.cursor_shown(now)
+        focus: a.focus && on
+        active: on
+        select: a.panes[i].term.range_of(a.panes[i].select)
+        hover: if a.hover_at == i { a.hover } else { .None }
+        preedit: if on { a.preedit.clone() } else { "" }
+        cursor_on: !on || a.cursor_shown(now)
         time: (now - a.began).to_f32()
         open: (now - a.began).to_f32()
         delta: (now - a.last_frame).to_f32()
     }
 }
 
-priv fn App.draw(mut a: App, now: f64) needs { Host } {
-    let i = a.at
-    let scene = a.scene(now)
-    let opacity = a.opacity()
+/// Draw the text of all panes in the window.
+priv fn App.draw_text(mut a: App, now: f64, colors: Colors) needs { Host } {
+    a.draw_ui()
+    for k in 0..a.views.len() { a.views[k].scene = a.scene(a.views[k].at, now) }
+    a.r.content(mut a.panes, a.views, colors, a.l, a.cfg, a.opacity())
+}
+
+/// Draw the window. `frame` is 0 for the window, or the frame of a picture for the tests.
+priv fn App.draw(mut a: App, now: f64, frame: u32) needs { Host } {
+    if a.stale { a.arrange() }
+    let scene = a.scene(a.at, now)
+    let colors = a.colors()
     if a.dirty || a.blink_dirty {
-        a.draw_ui()
-        a.r.content(mut a.tabs[i].term, scene, a.l, a.cfg, opacity)
+        a.draw_text(now, colors)
         if a.dirty { a.last_change = now }
         a.blink_on = scene.cursor_on
         a.dirty = false
@@ -1187,9 +1626,20 @@ priv fn App.draw(mut a: App, now: f64) needs { Host } {
         let c = a.r.cursor
         Sys.input_at((a.l.sx.to_f32() + c[0]).to_i32(), (a.l.sy.to_f32() + a.l.sh.to_f32() - c[1] - c[3]).to_i32(), c[2].to_i32(), c[3].to_i32())
     }
-    a.r.fade_step(a.tabs[i].term, a.l, std.f32.min(scene.delta, 0.1))
-    a.r.present(a.tabs[i].term, scene, a.l, a.cfg, opacity, 0)
+    a.r.fade_step(colors, a.l, std.f32.min(scene.delta, 0.1))
+    a.r.present(colors, scene, a.l, a.cfg, a.opacity(), frame)
     a.last_frame = now
+}
+
+/// The time until which a program in the window holds the picture while it draws, or 0.
+priv fn App.held_until(a: App, now: f64) -> f64 {
+    let until: f64 = 0.0
+    for v in a.views {
+        if !a.panes[v.at].term.modes.sync { continue }
+        let end = a.panes[v.at].synced + 0.15
+        if now < end { until = std.f64.max(until, end) }
+    }
+    until
 }
 
 priv fn App.finish_gl(mut a: App) needs { Host, std.sys.Fs } {
@@ -1227,7 +1677,7 @@ priv fn App.run(mut a: App) needs { Host, std.sys.Fs } {
     let ptys: Vec<Pty> = Vec.with_capacity(8)
     let event = Event {}
     // Drain any initial output already buffered from the child before drawing the first frame.
-    for i in 0..a.tabs.len() {
+    for i in 0..a.panes.len() {
         let end = Sys.now() + 0.004
         while a.pull(i, mut buffer) > 0 { if Sys.now() > end { break } }
     }
@@ -1236,14 +1686,15 @@ priv fn App.run(mut a: App) needs { Host, std.sys.Fs } {
     while !a.quit {
         let now = Sys.now()
         // A program can hold the picture for a short time while it draws; bulk output bursts coalesce up to 16ms (~60fps).
-        let sync_held = a.tabs[a.at].term.modes.sync && now - a.tabs[a.at].synced < 0.15
+        let sync_until = a.held_until(now)
+        let sync_held = sync_until > 0.0
         let burst_held = coalesce_until > 0.0 && now < coalesce_until && now - burst_start < 0.016
         let held = sync_held || burst_held
         if a.gl_ready {
             let next = a.next_frame(now)
             let due = ((a.dirty || a.blink_dirty) && !held) || (next > 0.0 && now >= next && !burst_held)
             if due && Sys.frame_ready() {
-                a.draw(now)
+                a.draw(now, 0)
                 Sys.swap()
                 coalesce_until = 0.0
                 burst_start = 0.0
@@ -1252,24 +1703,24 @@ priv fn App.run(mut a: App) needs { Host, std.sys.Fs } {
 
         let wake: f64 = 1.0e18
         if a.gl_ready {
-            if sync_held && a.dirty { wake = std.f64.min(wake, a.tabs[a.at].synced + 0.15) }
+            if sync_held && a.dirty { wake = std.f64.min(wake, sync_until) }
             if burst_held && a.dirty { wake = std.f64.min(wake, std.f64.min(coalesce_until, burst_start + 0.016)) }
             let next = a.next_frame(now)
             if next > 0.0 && Sys.frame_ready() && !burst_held { wake = std.f64.min(wake, next) }
             if a.toast_until > 0.0 { wake = std.f64.min(wake, a.toast_until) }
             if a.reload_at > 0.0 { wake = std.f64.min(wake, a.reload_at) }
             if a.drag_scroll != 0 { wake = std.f64.min(wake, a.drag_at) }
-            if a.tabs[a.at].term.blink && a.focus { wake = std.f64.min(wake, now + 0.3) }
+            if a.panes[a.at].term.blink && a.focus { wake = std.f64.min(wake, now + 0.3) }
         }
         let timeout: i32 = if wake > 1.0e17 { -1 } else { std.f64.ceil(std.f64.clamp((wake - now) * 1000.0, 0.0, 60000.0)).to_i32() }
 
         ptys.clear()
-        for i in 0..a.tabs.len() {
-            ptys.push(Pty { fd: if a.tabs[i].ended { -1 } else { a.tabs[i].pty }, want_write: if a.tabs[i].out.is_empty() { 0 } else { 1 } })
+        for i in 0..a.panes.len() {
+            ptys.push(Pty { fd: if a.panes[i].ended { -1 } else { a.panes[i].pty }, want_write: if a.panes[i].out.is_empty() { 0 } else { 1 } })
         }
         let bits = Sys.wait(mut ptys, timeout)
         if bits & 2 != 0 { a.lost = true; return }
-        // Read before the keys, because a key can close a tab and move the others.
+        // Read before the keys, because a key can close a pane and move the others.
         for i in 0..ptys.len() {
             if ptys[i].ready & 2 != 0 { a.flush(i) }
             if ptys[i].ready & 5 != 0 {
@@ -1302,10 +1753,10 @@ priv fn App.run(mut a: App) needs { Host, std.sys.Fs } {
             let now = Sys.now()
             if a.toast_until > 0.0 && now >= a.toast_until { a.toast_until = 0.0; a.dirty = true }
             if a.reload_at > 0.0 && now >= a.reload_at { a.reload_at = 0.0; a.reload() }
-            if a.tabs[a.at].term.blink && a.focus && a.cursor_shown(now) != a.blink_on { a.blink_dirty = true }
+            if a.panes[a.at].term.blink && a.focus && a.cursor_shown(now) != a.blink_on { a.blink_dirty = true }
             if a.drag_scroll != 0 && now >= a.drag_at {
-                a.tabs[a.at].term.scroll_view(a.drag_scroll)
-                a.tabs[a.at].select.to = a.point()
+                a.panes[a.at].term.scroll_view(a.drag_scroll)
+                a.panes[a.at].select.to = a.point(a.at)
                 a.drag_at = now + 0.03
                 a.dirty = true
             }
@@ -1368,14 +1819,19 @@ pub fn start_app(move start: Start, shot: Option<Shot>) -> Result<u8, str> needs
         Renderer.new_deferred(move fonts, move list)
     }
     let a = App {
-        start, cfg, theme, paths, r: renderer, tabs: [], swallow: [], items: []
+        start, cfg, theme, paths, r: renderer, panes: [], tabs: [], views: [], holes: [], edges: [], swallow: [], items: []
         w: w.to_u64(), h: h.to_u64(), scale, focus: is_shot, gl_ready: is_shot, began: Sys.now()
     }
-    a.l = place(a.cfg, a.r.fonts.cell, a.w, a.h, a.scale, a.has_bar())
     if early_pty >= 0 {
+        // The first program runs already. It gets its size now, and the other places of the layout get their programs.
+        a.add_tab()
         let c = a.r.fonts.cell
-        Sys.pty_size(early_pty, a.l.cols.to_u32(), a.l.rows.to_u32(), (a.l.cols * c.w).to_u32(), (a.l.rows * c.h).to_u32())
-        a.attach_tab(early_pty, early_child, true)
+        let main = a.tabs[0].focus
+        let holes = std.mem.take(mut a.holes)
+        for hole in holes { if hole.id == main { set_size(early_pty, hole.l, c); a.attach(hole, early_pty, early_child, true) } }
+        a.arrange()
+        if !a.holes.is_empty() { let _ = a.fill(folder, false) }
+        a.tab_changed()
     } else if !a.open_tab(folder, true) {
         return .Err("The system has no free PTY.")
     }
@@ -1389,7 +1845,7 @@ pub fn start_app(move start: Start, shot: Option<Shot>) -> Result<u8, str> needs
         return a.take(s)
     }
     a.run()
-    for tab in a.tabs { Sys.hangup(tab.child) }
+    for pane in a.panes { Sys.hangup(pane.child) }
     Sys.close()
     if !a.gl_error.is_empty() { return .Err(a.gl_error) }
     if a.lost { return .Err("The connection to the compositor ended.") }
@@ -1405,7 +1861,7 @@ priv fn App.take(mut a: App, s: Shot) -> Result<u8, str> needs { Host, std.sys.F
     let start = Sys.now()
     let sent: u64 = 0
     while Sys.now() - start < s.wait && !a.quit {
-        let ptys = Vec.from_fn(a.tabs.len()) { i => Pty { fd: if a.tabs[i].ended { -1 } else { a.tabs[i].pty } } }
+        let ptys = Vec.from_fn(a.panes.len()) { i => Pty { fd: if a.panes[i].ended { -1 } else { a.panes[i].pty } } }
         let bits = Sys.wait(mut ptys, 10)
         for i in 0..ptys.len() { if ptys[i].ready & 1 != 0 { while a.pull(i, mut buffer) > 0 {} } }
         while Sys.next(mut event) { a.event(event) }
@@ -1415,27 +1871,28 @@ priv fn App.take(mut a: App, s: Shot) -> Result<u8, str> needs { Host, std.sys.F
             let key = s.keys[sent].clone()
             sent += 1
             if key.starts_with("@") { if parse_action(key[1..]) is .Some(action) { a.act(action) } }
-            else if key.starts_with("menu:") { a.query = key[5..].clone(); a.query_changed() }
+            else if key.starts_with("menu:") {
+                // A line end accepts the menu.
+                let text = unescape(key[5..])
+                a.query = text.trim()
+                a.query_changed()
+                if text.ends_with("\n") { a.close_menu(true) }
+            }
             else { a.send(unescape(key)) }
         }
     }
-    if s.text { return .Err(a.tabs[a.at].term.screen_text()) }
+    if a.quit { return .Err("All tabs closed before the picture.") }
+    if s.text { return .Err(a.panes[a.at].term.screen_text()) }
     let target = Target {}
     let _ = target.fit(a.w, a.h, 0x8058, false)
     a.dirty = true
     a.toast_until = if a.toast_until > Sys.now() { a.toast_until } else { 0.0 }
     let now = a.began + s.time
     a.last_frame = now - 0.033
-    let i = a.at
-    let scene = a.scene(now)
-    a.draw_ui()
-    let opacity = a.opacity()
-    a.r.content(mut a.tabs[i].term, scene, a.l, a.cfg, opacity)
-    a.r.fade_step(a.tabs[i].term, a.l, 0.03)
-    a.r.present(a.tabs[i].term, scene, a.l, a.cfg, opacity, target.frame)
+    a.draw(now, target.frame)
     let pixels: Vec<u8> = Vec.filled(a.w * a.h * 4, 0u8)
     Gl.read(0, 0, a.w.to_i32(), a.h.to_i32(), 0x1908, 0x1401, mut pixels)
-    for tab in a.tabs { Sys.hangup(tab.child) }
+    for pane in a.panes { Sys.hangup(pane.child) }
     if !Sys.save_png(s.path, a.w.to_u32(), a.h.to_u32(), pixels) { return .Err("Kaiju cannot write ${s.path}") }
     .Ok(0)
 }
@@ -1458,6 +1915,18 @@ test "the parts of the window" {
     assert l.cols == 2 && l.rows == 1
 }
 
+test "the text in the frame of a pane" {
+    let c = Config.new()
+    let cell = Cell { w: 10, h: 20 }
+    let l = place(c, cell, 1000, 600, 1.0, false)
+    let p = place_pane(c, cell, l, Area { x: 15, y: 20, w: 481, h: 560 }, 1.0)
+    // 463 pixels are left for 46 columns, and 542 pixels for 27 rows.
+    assert p.cols == 46 && p.rows == 27 && p.x == 15 + 9 + 1 && p.y == 20 + 9 + 1
+    assert p.sw == l.sw && p.area.w == 481
+    let tiny = place_pane(c, cell, l, Area { x: 15, y: 20, w: 3, h: 3 }, 1.0)
+    assert tiny.cols == 2 && tiny.rows == 1
+}
+
 test "dropped files become words for the shell" {
     assert shell_words("file:///tmp/a%20b\r\nfile:///tmp/it's\r\n") == "'/tmp/a b' '/tmp/it'\\''s'"
 }
@@ -1474,9 +1943,11 @@ test "the help puts keys with the same action on one row" {
     let list = key_list(Config.new().keys)
     let copy = false
     let tabs: u64 = 0
+    let arrows: u64 = 0
     for item in list {
+        if item.label.ends_with("+arrows") { arrows += 1 }
         if item.note == "copy" { copy = item.label == "ctrl+shift+c, ctrl+insert" }
         if item.note.starts_with("tab-") { tabs += 1 }
     }
-    assert copy && tabs == 1
+    assert copy && tabs == 1 && arrows == 2
 }

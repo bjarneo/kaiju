@@ -99,11 +99,15 @@ pub struct Layout {
     /// The tab bar, or a height of 0.
     pub bar_y: u64 = 0
     pub bar_h: u64 = 0
+    /// The part of the screen that belongs to the text, with its frame.
+    pub area: Area = Area {}
 }
 
 /// What changes the picture but is not in the terminal.
 pub struct Scene {
     pub focus: bool = true
+    /// The pane has the keyboard. The shader follows its cursor.
+    pub active: bool = true
     pub select: Option<Range> = .None
     pub hover: Option<Range> = .None
     /// Text from the input method that is not final.
@@ -112,6 +116,19 @@ pub struct Scene {
     pub time: f32 = 0.0
     pub open: f32 = 100.0
     pub delta: f32 = 0.0
+}
+
+/// A pane in the window: its number in the list of panes, its id, and its place.
+pub struct View { pub at: u64, pub id: u64, pub l: Layout, pub scene: Scene = Scene {} }
+
+/// The quads of a pane, one list for each row. A row stays until its `RowInfo.gen` or its slot changes.
+priv struct Rows {
+    gen: Vec<u64>
+    slot: Vec<u64>
+    under: Vec<Vec<Quad>>
+    over: Vec<Vec<Quad>>
+    cursor: Vec<Quad>
+    sig: u64 = 0
 }
 
 pub struct Renderer {
@@ -148,18 +165,13 @@ pub struct Renderer {
     pub picture_w: u64 = 0
     pub picture_h: u64 = 0
     back_ready: bool = false
-    under: Vec<Quad>
-    over: Vec<Quad>
     batch: Vec<Quad>
-    cursor_quads: Vec<Quad>
     palette_buf: Vec<f32>
     run_buf: str = ""
-    // Per-row quad cache keyed by RowInfo.gen & slot.
-    row_gen: Vec<u64>
-    row_slot: Vec<u64>
-    row_under: Vec<Vec<Quad>>
-    row_over: Vec<Vec<Quad>>
-    cache_sig: u64 = 0
+    /// The rows of the pane that `build` works on.
+    now: Rows
+    /// The rows of all panes in the window.
+    rows: Vec<Rows>
     cache_epoch: u64 = 1
     /// The quads of the tab bar and the menus.
     pub ui: Vec<Quad>
@@ -184,14 +196,15 @@ pub fn mix_rgb(a: u32, b: u32, k: f32) -> u32 {
     out
 }
 
+priv fn new_rows() -> Rows { Rows { gen: [], slot: [], under: [], over: [], cursor: [] } }
+
 /// Create a renderer shell without issuing OpenGL calls yet (used until background EGL init completes).
 pub fn Renderer.new_deferred(move fonts: Fonts, move looks: Vec<Look>) -> Renderer {
     Renderer {
         fonts: move fonts, looks: move looks
         quad_program: 0, quad_size: -1
         plain_array: 0, quad_array: 0, quad_buffer: 0
-        under: [], over: [], batch: [], cursor_quads: [], palette_buf: Vec.filled(768, 0.0f32)
-        row_gen: [], row_slot: [], row_under: [], row_over: [], ui: []
+        batch: [], palette_buf: Vec.filled(768, 0.0f32), now: new_rows(), rows: [], ui: []
     }
 }
 
@@ -321,10 +334,11 @@ priv fn glyph_quad(g: Glyph, x: i64, y: i64, color: u32) -> Quad {
     Quad { x: (x + g.x.to_i64()).to_i16(), y: (y + g.y.to_i64()).to_i16(), w: g.w.to_u16(), h: g.h.to_u16(), u: g.u.to_u16(), v: g.v.to_u16(), kind: g.kind, color: if g.kind == COLOR { 0xffffffff } else { color } }
 }
 
-/// Make the quads of all rows that the user sees, caching unchanged rows via `RowInfo.gen`.
-priv fn Renderer.build(mut r: Renderer, t: Term, s: Scene, l: Layout, ligatures: bool, single_batch: bool) needs { Host } {
-    r.under.clear()
-    r.over.clear()
+/// Make the quads of all rows of pane `k` that the user sees, caching unchanged rows via `RowInfo.gen`.
+priv fn Renderer.build(mut r: Renderer, k: u64, t: Term, v: View, ligatures: bool) needs { Host } {
+    let s = v.scene
+    let l = v.l
+    std.mem.swap(mut r.now, mut r.rows[k])
     let c = r.fonts.cell
     let base_fg = if t.modes.reverse { t.colors.bg } else { t.colors.fg }
     let base_bg = if t.modes.reverse { t.colors.fg } else { t.colors.bg }
@@ -332,14 +346,14 @@ priv fn Renderer.build(mut r: Renderer, t: Term, s: Scene, l: Layout, ligatures:
     let chosen = Paint { fg: pack(t.colors.select_fg, 255), bg: pack(t.colors.select_bg, 255), line: pack(t.colors.select_fg, 255), attr: 0, filled: true }
     let rows = std.num.min(t.rows, l.rows)
     let cols = std.num.min(t.cols, l.cols)
-    let sig = (l.x << 48) ^ (l.y << 36) ^ (cols << 24) ^ (rows << 12) ^ (c.w << 6) ^ c.h ^ r.cache_epoch.wrapping_mul(0x9e3779b97f4a7c15) ^ (if t.modes.reverse { 1 } else { 0 }) ^ (if ligatures { 2 } else { 0 }) ^ (if t.on_alt { 4 } else { 0 }) ^ (base_fg.to_u64() << 16) ^ base_bg.to_u64()
-    if sig != r.cache_sig || r.row_gen.len() != rows {
-        r.cache_sig = sig
-        r.row_gen = Vec.filled(rows, 0u64)
-        r.row_slot = Vec.filled(rows, std.u64.MAX)
-        r.row_under.clear()
-        r.row_over.clear()
-        for _ in 0..rows { r.row_under.push([]); r.row_over.push([]) }
+    let sig = (l.x << 48) ^ (l.y << 36) ^ (cols << 24) ^ (rows << 12) ^ (c.w << 6) ^ c.h ^ r.cache_epoch.wrapping_mul(0x9e3779b97f4a7c15) ^ (if t.modes.reverse { 1 } else { 0 }) ^ (if ligatures { 2 } else { 0 }) ^ (if t.on_alt { 4 } else { 0 }) ^ (base_fg.to_u64() << 16) ^ base_bg.to_u64() ^ v.id.wrapping_mul(0xc2b2ae3d27d4eb4f)
+    if sig != r.now.sig || r.now.gen.len() != rows {
+        r.now.sig = sig
+        r.now.gen = Vec.filled(rows, 0u64)
+        r.now.slot = Vec.filled(rows, std.u64.MAX)
+        r.now.under.clear()
+        r.now.over.clear()
+        for _ in 0..rows { r.now.under.push([]); r.now.over.push([]) }
     }
     let first = t.shown_top()
     for row in 0..rows {
@@ -348,9 +362,9 @@ priv fn Renderer.build(mut r: Renderer, t: Term, s: Scene, l: Layout, ligatures:
         let abs = first + row
         let some_selected = if s.select is .Some(range) { abs >= range.from.row && abs <= range.to.row } else { false }
         let some_hover = if s.hover is .Some(range) { abs >= range.from.row && abs <= range.to.row } else { false }
-        if !some_selected && !some_hover && gen != 0 && r.row_gen[row] == gen && r.row_slot[row] == slot { continue }
-        r.row_under[row].clear()
-        r.row_over[row].clear()
+        if !some_selected && !some_hover && gen != 0 && r.now.gen[row] == gen && r.now.slot[row] == slot { continue }
+        r.now.under[row].clear()
+        r.now.over[row].clear()
         let y = (l.y + row * c.h).to_i64()
         let cells = t.grid.row(slot)
         let last_style: u64 = 0
@@ -369,26 +383,26 @@ priv fn Renderer.build(mut r: Renderer, t: Term, s: Scene, l: Layout, ligatures:
             if p.filled {
                 // One box covers all neighbors with the same color.
                 let joined = false
-                let un = r.row_under[row].len()
+                let un = r.now.under[row].len()
                 if un > 0 {
-                    let q = r.row_under[row][un - 1]
+                    let q = r.now.under[row][un - 1]
                     if q.color == p.bg && q.y.to_i64() == y && q.x.to_i64() + q.w.to_i64() == px && q.h.to_u64() == c.h {
-                        r.row_under[row][un - 1].w += c.w.to_u16()
+                        r.now.under[row][un - 1].w += c.w.to_u16()
                         joined = true
                     }
                 }
-                if !joined { r.row_under[row].push(box_quad(px, y, c.w, c.h, p.bg)) }
+                if !joined { r.now.under[row].push(box_quad(px, y, c.w, c.h, p.bg)) }
             }
             if cell & TAIL != 0 { continue }
             let wide: u64 = if cell & WIDE != 0 { 2 } else { 1 }
             if p.attr & (UNDERLINE_MASK | STRIKE | OVERLINE) != 0 { r.lines_into(row, p, px, y, c.w * wide) }
-            if some_hover { if s.hover is .Some(range) { if range.has(abs, x) { r.row_over[row].push(box_quad(px, y + c.under.to_i64(), c.w * wide, c.thick, p.fg)) } } }
+            if some_hover { if s.hover is .Some(range) { if range.has(abs, x) { r.now.over[row].push(box_quad(px, y + c.under.to_i64(), c.w * wide, c.thick, p.fg)) } } }
             if x < skip { continue }
             let cp = cell_cp(cell)
             if cp == 0 || cp == 32 { continue }
             let style = ((p.attr & BOLD) | ((p.attr & ITALIC) >> 1)).to_u64()
             if cell & CLUSTER != 0 {
-                for g in r.fonts.shape(style, t.clusters.list[cell & CP_MASK], wide) { r.row_over[row].push(glyph_quad(r.fonts.list[g.glyph], px + g.x.to_i64(), y, p.fg)) }
+                for g in r.fonts.shape(style, t.clusters.list[cell & CP_MASK], wide) { r.now.over[row].push(glyph_quad(r.fonts.list[g.glyph], px + g.x.to_i64(), y, p.fg)) }
                 continue
             }
             if ligatures && joins(cp) && x + 1 < cols && joins(cell_cp(cells[x + 1])) && cells[x + 1] & CLUSTER == 0 && cell_style(cells[x + 1]) == id && !some_selected {
@@ -400,49 +414,64 @@ priv fn Renderer.build(mut r: Renderer, t: Term, s: Scene, l: Layout, ligatures:
                     r.run_buf.push_scalar(cell_cp(next))
                     end += 1
                 }
-                for g in r.fonts.shape(style, r.run_buf, 1) { r.row_over[row].push(glyph_quad(r.fonts.list[g.glyph], px + g.x.to_i64(), y, p.fg)) }
+                for g in r.fonts.shape(style, r.run_buf, 1) { r.now.over[row].push(glyph_quad(r.fonts.list[g.glyph], px + g.x.to_i64(), y, p.fg)) }
                 skip = end
                 continue
             }
             let room = x + 1 < cols && (cells[x + 1] & CP_MASK == 0 || cells[x + 1] & CP_MASK == 32) && cells[x + 1] & (TAIL | CLUSTER) == 0
             let g = r.fonts.list[r.fonts.get(style, cp, wide, room)]
-            if g.w > 0 { r.row_over[row].push(glyph_quad(g, px, y, p.fg)) }
+            if g.w > 0 { r.now.over[row].push(glyph_quad(g, px, y, p.fg)) }
         }
-        r.row_gen[row] = if some_selected || some_hover { 0 } else { gen }
-        r.row_slot[row] = slot
+        r.now.gen[row] = if some_selected || some_hover { 0 } else { gen }
+        r.now.slot[row] = slot
     }
-    if single_batch {
-        r.batch.clear()
-        if t.modes.reverse { r.batch.push(box_quad(0, 0, l.sw, l.sh, pack(base_bg, 255))) }
-        for row in 0..rows { if !r.row_under[row].is_empty() { r.batch.append_copy(r.row_under[row]) } }
-        for row in 0..rows { if !r.row_over[row].is_empty() { r.batch.append_copy(r.row_over[row]) } }
-    } else {
-        if t.modes.reverse { r.under.push(box_quad(0, 0, l.sw, l.sh, pack(base_bg, 255))) }
-        for row in 0..rows { if !r.row_under[row].is_empty() { r.under.append_copy(r.row_under[row]) } }
-        for row in 0..rows { if !r.row_over[row].is_empty() { r.over.append_copy(r.row_over[row]) } }
-    }
+    r.now.cursor = r.add_cursor(t, s, l)
+    std.mem.swap(mut r.now, mut r.rows[k])
+}
+
+/// Put the colors below the text of pane `k` into the batch. `bg` is the color of the window.
+priv fn Renderer.put_under(mut r: Renderer, k: u64, t: Term, area: Area, bg: u32) {
+    // A program can change its colors. Then its pane covers the background of the window.
+    let own = if t.modes.reverse { t.colors.fg } else { t.colors.bg }
+    if own != bg { r.batch.push(box_quad(area.x.to_i64(), area.y.to_i64(), area.w, area.h, pack(own, 255))) }
+    for row in 0..r.rows[k].under.len() { if !r.rows[k].under[row].is_empty() { r.batch.append_copy(r.rows[k].under[row]) } }
+}
+
+/// Put the text of pane `k` into the batch.
+priv fn Renderer.put_over(mut r: Renderer, k: u64) {
+    for row in 0..r.rows[k].over.len() { if !r.rows[k].over[row].is_empty() { r.batch.append_copy(r.rows[k].over[row]) } }
 }
 
 /// The underline, the line through the text and the line above it.
 priv fn Renderer.lines_into(mut r: Renderer, row: u64, p: Paint, x: i64, y: i64, w: u64) needs { Host } {
     let c = r.fonts.cell
     let kind = (p.attr & UNDERLINE_MASK) >> UNDERLINE_SHIFT
-    if kind == 1 { r.row_over[row].push(box_quad(x, y + c.under.to_i64(), w, c.thick, p.line)) }
+    if kind == 1 { r.now.over[row].push(box_quad(x, y + c.under.to_i64(), w, c.thick, p.line)) }
     else if kind == 2 {
         let low = std.num.min(c.under.to_i64() + c.thick.to_i64(), (c.h - c.thick).to_i64())
-        r.row_over[row].push(box_quad(x, y + low, w, c.thick, p.line))
-        r.row_over[row].push(box_quad(x, y + low - 2 * c.thick.to_i64(), w, c.thick, p.line))
+        r.now.over[row].push(box_quad(x, y + low, w, c.thick, p.line))
+        r.now.over[row].push(box_quad(x, y + low - 2 * c.thick.to_i64(), w, c.thick, p.line))
     } else if kind >= 3 {
         let g = r.fonts.list[r.fonts.underline(std.num.min(kind, 5))]
         let at: u64 = 0
-        while at < w { r.row_over[row].push(glyph_quad(g, x + at.to_i64(), y, p.line)); at += c.w }
+        while at < w { r.now.over[row].push(glyph_quad(g, x + at.to_i64(), y, p.line)); at += c.w }
     }
-    if p.attr & STRIKE != 0 { r.row_over[row].push(box_quad(x, y + c.strike.to_i64(), w, c.thick, p.fg)) }
-    if p.attr & OVERLINE != 0 { r.row_over[row].push(box_quad(x, y, w, c.thick, p.fg)) }
+    if p.attr & STRIKE != 0 { r.now.over[row].push(box_quad(x, y + c.strike.to_i64(), w, c.thick, p.fg)) }
+    if p.attr & OVERLINE != 0 { r.now.over[row].push(box_quad(x, y, w, c.thick, p.fg)) }
 }
 
 /// Draw a box for the tab bar or a menu.
 pub fn Renderer.box(mut r: Renderer, x: i64, y: i64, w: u64, h: u64, rgb: u32, alpha: u32) { r.ui.push(box_quad(x, y, w, h, pack(rgb, alpha))) }
+
+/// Draw the frame of a pane.
+pub fn Renderer.frame(mut r: Renderer, a: Area, line: u64, rgb: u32) {
+    if a.w < line * 2 || a.h < line * 2 { return }
+    let (x, y) = (a.x.to_i64(), a.y.to_i64())
+    r.box(x, y, a.w, line, rgb, 255)
+    r.box(x, y + (a.h - line).to_i64(), a.w, line, rgb, 255)
+    r.box(x, y + line.to_i64(), line, a.h - line * 2, rgb, 255)
+    r.box(x + (a.w - line).to_i64(), y + line.to_i64(), line, a.h - line * 2, rgb, 255)
+}
 
 /// Draw a line of text for the tab bar or a menu. Return its width in cells.
 pub fn Renderer.label(mut r: Renderer, x: i64, y: i64, text: str, rgb: u32, bold: bool, most: u64) -> u64 needs { Host } {
@@ -493,7 +522,9 @@ priv fn Renderer.add_cursor(mut r: Renderer, t: Term, s: Scene, l: Layout) -> Ve
     let y = (l.y + row * c.h).to_i64()
     let w = c.w * wide
     let place: [f32; 4] = [x.to_f32(), l.sh.to_f32() - (y + c.h.to_i64()).to_f32(), w.to_f32(), c.h.to_f32()]
-    if r.cursor[2] == 0.0 {
+    if !s.active {
+        // The shader does not follow this cursor.
+    } else if r.cursor[2] == 0.0 {
         r.cursor = place
         r.cursor_before = place
     } else if place[0] != r.cursor[0] || place[1] != r.cursor[1] {
@@ -569,16 +600,16 @@ priv fn Renderer.cover(r: Renderer) needs { Host } {
 
 priv fn set_rgb(at: i32, rgb: u32) needs { Host } { Gl.set3(at, part(rgb, 16), part(rgb, 8), part(rgb, 0)) }
 
-/// Draw the text and its light again.
-pub fn Renderer.content(mut r: Renderer, mut t: Term, s: Scene, l: Layout, cfg: Config, opacity: f32) needs { Host } {
+/// Draw the text of all panes and its light again. `colors` are the colors of the window.
+pub fn Renderer.content(mut r: Renderer, mut panes: Vec<Pane>, views: Vec<View>, colors: Colors, l: Layout, cfg: Config, opacity: f32) needs { Host } {
     let look = r.look
     let unit = r.fonts.cell.h.to_f32() / 16.0
     if r.front.fit(l.sw, l.sh, 0x8058, true) { r.back_ready = false }
-    let single_batch = t.images.places.is_empty() && t.images.dead.is_empty()
+    r.rows.truncate(views.len())
+    while r.rows.len() < views.len() { r.rows.push(new_rows()) }
     // A full texture starts again from the beginning. The second try has room.
     for attempt in 0..2u32 {
-        r.build(t, s, l, cfg.ligatures, single_batch)
-        r.cursor_quads = r.add_cursor(t, s, l)
+        for k in 0..views.len() { r.build(k, panes[views[k].at].term, views[k], cfg.ligatures) }
         if !r.fonts.full { break }
         if attempt == 0 { r.fonts.clear(); r.cache_epoch += 1 }
     }
@@ -589,21 +620,19 @@ pub fn Renderer.content(mut r: Renderer, mut t: Term, s: Scene, l: Layout, cfg: 
     Gl.blend(1, 0x0303)
     Gl.use_program(r.quad_program)
     Gl.set2(r.quad_size, l.sw.to_f32(), l.sh.to_f32())
-    if single_batch {
-        // Common path: all layers already in r.batch — append cursor & ui for one upload + one draw call.
-        if !r.cursor_quads.is_empty() { r.batch.append_copy(r.cursor_quads) }
-        if !r.ui.is_empty() { r.batch.append_copy(r.ui) }
-        r.send(r.batch)
-    } else {
-        r.send(r.under)
-        r.pictures(mut t, l, true)
-        r.send(r.over)
-        r.pictures(mut t, l, false)
-        r.batch.clear()
-        if !r.cursor_quads.is_empty() { r.batch.append_copy(r.cursor_quads) }
-        if !r.ui.is_empty() { r.batch.append_copy(r.ui) }
-        r.send(r.batch)
+    // Common path: all panes, the cursors and the ui share one upload and one draw call. Only a picture of a program divides the batch.
+    r.batch.clear()
+    for k in 0..views.len() {
+        let i = views[k].at
+        let pictures = !panes[i].term.images.places.is_empty() || !panes[i].term.images.dead.is_empty()
+        r.put_under(k, panes[i].term, views[k].l.area, colors.bg)
+        if pictures { r.send(r.batch); r.batch.clear(); r.pictures(mut panes[i].term, views[k].l, true) }
+        r.put_over(k)
+        if pictures { r.send(r.batch); r.batch.clear(); r.pictures(mut panes[i].term, views[k].l, false) }
+        if !r.rows[k].cursor.is_empty() { r.batch.append_copy(r.rows[k].cursor) }
     }
+    if !r.ui.is_empty() { r.batch.append_copy(r.ui) }
+    r.send(r.batch)
     Gl.disable(0x0be2)
 
     if !r.back_ready {
@@ -614,7 +643,7 @@ pub fn Renderer.content(mut r: Renderer, mut t: Term, s: Scene, l: Layout, cfg: 
             Gl.use_program(r.back_program.id)
             bind(1, r.picture)
             Gl.set2(r.back_program.size, l.sw.to_f32(), l.sh.to_f32())
-            set_rgb(r.back_program.bg, t.colors.bg)
+            set_rgb(r.back_program.bg, colors.bg)
             Gl.set(r.back_program.opacity, opacity)
             Gl.set4(r.back_program.power, cfg.dim, cfg.blur, r.picture_w.to_f32(), r.picture_h.to_f32())
             r.cover()
@@ -622,7 +651,7 @@ pub fn Renderer.content(mut r: Renderer, mut t: Term, s: Scene, l: Layout, cfg: 
             // Solid background: fill a 1x1 target with glClear — skips BACK shader compile and full-res FBO.
             let _ = r.back.fit(1, 1, 0x8058, false)
             r.back.use_it()
-            Gl.clear_color(part(t.colors.bg, 16) * opacity, part(t.colors.bg, 8) * opacity, part(t.colors.bg, 0) * opacity, opacity)
+            Gl.clear_color(part(colors.bg, 16) * opacity, part(colors.bg, 8) * opacity, part(colors.bg, 0) * opacity, opacity)
             Gl.clear(0x4000)
         }
         r.back_ready = true
@@ -635,7 +664,7 @@ pub fn Renderer.content(mut r: Renderer, mut t: Term, s: Scene, l: Layout, cfg: 
         bind(0, r.front.texture)
         Gl.set2(r.glow_program.size, l.sw.to_f32(), l.sh.to_f32())
         Gl.set(r.glow_program.unit, unit)
-        set_rgb(r.glow_program.bg, t.colors.bg)
+        set_rgb(r.glow_program.bg, colors.bg)
         r.cover()
     }
     if r.looks[look].wide {
@@ -707,7 +736,7 @@ priv fn Renderer.draw_signs(mut r: Renderer) needs { Host } {
 }
 
 /// Move the light that stays one step. `delta` is the time since the last step.
-pub fn Renderer.fade_step(mut r: Renderer, t: Term, l: Layout, delta: f32) needs { Host } {
+pub fn Renderer.fade_step(mut r: Renderer, colors: Colors, l: Layout, delta: f32) needs { Host } {
     if !r.looks[r.look].fade { return }
     r.ensure_fade()
     let _ = r.fade.fit(l.sw, l.sh, 0x822d, true)
@@ -718,24 +747,24 @@ pub fn Renderer.fade_step(mut r: Renderer, t: Term, l: Layout, delta: f32) needs
     bind(4, r.fade.texture)
     Gl.set2(r.fade_program.size, l.sw.to_f32(), l.sh.to_f32())
     Gl.set(r.fade_program.open, delta)
-    set_rgb(r.fade_program.bg, t.colors.bg)
+    set_rgb(r.fade_program.bg, colors.bg)
     r.cover()
     std.mem.swap(mut r.fade, mut r.fade_next)
 }
 
 /// Draw the window. `frame` is 0 for the window, or the frame of a picture for the tests.
-pub fn Renderer.present(mut r: Renderer, t: Term, s: Scene, l: Layout, cfg: Config, opacity: f32, frame: u32) needs { Host } {
+pub fn Renderer.present(mut r: Renderer, colors: Colors, s: Scene, l: Layout, cfg: Config, opacity: f32, frame: u32) needs { Host } {
     Gl.bind_frame(FRAME, frame)
     Gl.viewport(0, 0, l.w.to_i32(), l.h.to_i32())
     let tube = r.looks[r.look].tube
     let k = (if tube { 0.43f32 } else { 1.0 }) * opacity
-    Gl.clear_color(part(t.colors.bg, 16) * k, part(t.colors.bg, 8) * k, part(t.colors.bg, 0) * k, opacity)
+    Gl.clear_color(part(colors.bg, 16) * k, part(colors.bg, 8) * k, part(colors.bg, 0) * k, opacity)
     Gl.clear(0x4000)
     let bottom = l.h.saturating_sub(l.sy + l.sh)
     Gl.viewport(l.sx.to_i32(), bottom.to_i32(), l.sw.to_i32(), l.sh.to_i32())
     let count: u64 = if r.custom.id != 0 { 256 } else { 16 }
     for i in 0..count {
-        let rgb = t.colors.list[i]
+        let rgb = colors.list[i]
         r.palette_buf[i * 3] = part(rgb, 16)
         r.palette_buf[i * 3 + 1] = part(rgb, 8)
         r.palette_buf[i * 3 + 2] = part(rgb, 0)
@@ -754,12 +783,12 @@ pub fn Renderer.present(mut r: Renderer, t: Term, s: Scene, l: Layout, cfg: Conf
         // Ghostty gives the upper left corner of the cursor.
         Gl.set4(r.custom.cursor, r.cursor[0], r.cursor[1] + r.cursor[3], r.cursor[2], r.cursor[3])
         Gl.set4(r.custom.before, r.cursor_before[0], r.cursor_before[1] + r.cursor_before[3], r.cursor_before[2], r.cursor_before[3])
-        Gl.set4(r.custom.color, part(t.colors.cursor, 16), part(t.colors.cursor, 8), part(t.colors.cursor, 0), 1.0)
-        Gl.set4(r.custom.color_before, part(t.colors.cursor, 16), part(t.colors.cursor, 8), part(t.colors.cursor, 0), 1.0)
+        Gl.set4(r.custom.color, part(colors.cursor, 16), part(colors.cursor, 8), part(colors.cursor, 0), 1.0)
+        Gl.set4(r.custom.color_before, part(colors.cursor, 16), part(colors.cursor, 8), part(colors.cursor, 0), 1.0)
         Gl.set(r.custom.cursor_time, r.cursor_moved)
-        set_rgb(r.custom.bg, t.colors.bg)
-        set_rgb(r.custom.fg, t.colors.fg)
-        set_rgb(r.custom.cursor_rgb, t.colors.cursor)
+        set_rgb(r.custom.bg, colors.bg)
+        set_rgb(r.custom.fg, colors.fg)
+        set_rgb(r.custom.cursor_rgb, colors.cursor)
         Gl.set3s(r.custom.palette, 256, r.palette_buf)
         Gl.set(r.custom.opacity, opacity)
         r.cover()
@@ -781,10 +810,10 @@ pub fn Renderer.present(mut r: Renderer, t: Term, s: Scene, l: Layout, cfg: Conf
     Gl.set4(r.program.cursor, r.cursor[0], r.cursor[1], r.cursor[2], r.cursor[3])
     Gl.set4(r.program.before, r.cursor_before[0], r.cursor_before[1], r.cursor_before[2], r.cursor_before[3])
     Gl.set(r.program.age, s.time - r.cursor_moved)
-    set_rgb(r.program.cursor_color, t.colors.cursor)
-    set_rgb(r.program.bg, t.colors.bg)
-    set_rgb(r.program.fg, t.colors.fg)
-    set_rgb(r.program.accent, t.colors.accent)
+    set_rgb(r.program.cursor_color, colors.cursor)
+    set_rgb(r.program.bg, colors.bg)
+    set_rgb(r.program.fg, colors.fg)
+    set_rgb(r.program.accent, colors.accent)
     Gl.set3s(r.program.palette, 16, r.palette_buf)
     Gl.set(r.program.opacity, opacity)
     Gl.set4(r.program.power, cfg.glow, cfg.curve, cfg.lines, cfg.noise)

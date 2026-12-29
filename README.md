@@ -7,7 +7,7 @@
   </a>
 </h1>
 
-Kaiju is a terminal with 11 shaders, transparent glass, and tabs with kanji numbers. On Omarchy, it follows the colors of your theme.
+Kaiju is a terminal with 11 shaders, transparent glass, split panes, and tabs with kanji numbers. On Omarchy, it follows the colors of your theme.
 
 **Linux only.** Kaiju needs a Wayland desktop. It does not run on macOS, Windows or X11.
 
@@ -58,6 +58,8 @@ All open windows follow at once.
 | `ctrl+shift+b` | Choose a background |
 | `ctrl+shift+o` | Turn the transparent mode on or off |
 | `ctrl+shift+t` | Open a tab |
+| `ctrl+shift+r`, `ctrl+shift+d` | Split to the right, or down |
+| `ctrl+shift+l` | Choose a layout for the panes |
 | `ctrl+shift+f1` | Show all keys |
 
 [MANUAL.md](MANUAL.md) has all keys and settings. It also shows how to add your own shader.

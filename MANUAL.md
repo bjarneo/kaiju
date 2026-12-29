@@ -54,12 +54,60 @@ kaiju shader next
 
 To add your own shader, put a `.glsl` or `.frag` file with a `mainImage` function in `~/.config/kaiju/shaders`. Kaiju supports `iResolution`, `iTime` and `iChannel0`. The `ghostty.frag` file of the Kaiju theme runs without a change.
 
+## Panes
+
+![A tab with four panes](assets/panes.webp)
+
+A tab can show more than one terminal. Each terminal is a pane. A new pane starts in the folder of the pane that you use.
+
+| Key | Action |
+|---|---|
+| `ctrl+shift+r` | Vertical split: open a pane at the right |
+| `ctrl+shift+d` | Horizontal split: open a pane below |
+| `ctrl+shift+enter` | Open a pane in the next place of the layout |
+| `ctrl+shift+w` | Close the pane. The last pane closes the tab |
+| `ctrl+alt+arrows` | Go to the pane in that direction |
+| `ctrl+shift+alt+arrows` | Change the size of the pane |
+| `ctrl+shift+z` | Show only this pane, or show all panes again |
+| `ctrl+shift+e` | Give all panes the same size |
+| `ctrl+shift+l` | Choose a layout |
+
+Click a pane to use it. To change the size of two panes, drag the gap between them. The gap stops at round sizes, such as 50 %, 33.3 % and 61.8 %. Hold `shift` to move it freely. Double-click the gap to give both sides the same size.
+
+If a tab has one pane, the keys with arrows go to the program. The same keys then work in tmux.
+
+### Layouts
+
+Press `ctrl+shift+l` to open the menu. The window shows each layout while you move through the list. An empty place shows its number. Press `Enter` to start a shell in each empty place, or `Escape` to go back.
+
+| Name | Places | The next pane goes to |
+|---|---|---|
+| `even` | 2 columns: 50 % and 50 % | A new column |
+| `main` | 2 columns: 60 % and 40 % | The right column |
+| `main-right` | 2 columns: 40 % and 60 % | The left column |
+| `golden` | 2 columns: 61.8 % and 38.2 % | The right column |
+| `focus` | 3 columns: 25 %, 50 % and 25 % | The right column |
+| `wide-centre` | 3 columns: 20 %, 60 % and 20 % | The right column |
+| `thirds` | 3 columns of the same width | A new column |
+| `stacked` | 2 rows: 50 % and 50 % | The lower row |
+| `grid` | 2 rows with 2 columns | A larger grid |
+
+The first pane takes the widest place. If you change the size of a column or a row, the layout keeps it when you open or close a pane. Only `grid` gives all panes the same size again. A split with `ctrl+shift+r` or `ctrl+shift+d` ends the layout, and the panes stay in their places.
+
+To start each new tab with a layout, set `layout = main` in the settings file. To use a layout for one window, use an option. The first pane runs your program, and the others run your shell:
+
+```sh
+kaiju --layout=main -e nvim
+```
+
+`pane-gap = 8` sets the space between the panes.
+
 ## Keys
 
 | Key | Action |
 |---|---|
 | `ctrl+shift+c`, `ctrl+shift+v` | Copy and paste |
-| `ctrl+shift+t`, `ctrl+shift+w` | Open and close a tab |
+| `ctrl+shift+t` | Open a tab |
 | `ctrl+tab`, `ctrl+1` to `ctrl+9` | Go to a tab |
 | `ctrl+shift+page_up`, `ctrl+shift+page_down` | Move a tab |
 | `ctrl+shift+n` | Open a window in the same folder |
@@ -73,15 +121,20 @@ To add your own shader, put a `.glsl` or `.frag` file with a `mainImage` functio
 | `f11` | Fullscreen |
 | `ctrl+shift+f1` | Show all keys |
 
+The keys for splits and layouts are in [Panes](#panes).
+
 Hold `ctrl` and click to open a link. Hold `shift` to select text while a program uses the mouse. Hold `ctrl` or `alt` and drag to select a block.
 
 To change a key, add a line to the settings file. The action `none` removes a key.
 
 ```
-key = ctrl+shift+enter=new-tab
+key = alt+shift+enter=split-right
+key = alt+enter=split-down
 key = ctrl+shift+k=none
 key = alt+g=text:git status\n
 ```
+
+These actions have no key: `close-tab`, `next-layout`, `previous-layout`, `swap-left`, `swap-right`, `swap-up` and `swap-down`. The `swap` actions put the pane in the place of the pane next to it.
 
 ## Settings
 
@@ -123,7 +176,7 @@ Kaiju sets `TERM=xterm-256color`, so programs also work over SSH without a termi
 - Emoji sequences, wide characters, and input methods
 - OSC 52 copy. A program can read the clipboard only with `clipboard-read = true`
 
-Kaiju does not run on X11, and it has no splits. Use Hyprland or tmux for splits.
+Kaiju does not run on X11.
 
 ## Development
 
@@ -143,7 +196,8 @@ build/kaiju --config=/dev/null --shader=neon --shot=neon.png --shot-size=720x450
 | `src/parse.blood`, `src/osc.blood` | The escape sequences |
 | `src/term.blood`, `src/grid.blood`, `src/cell.blood` | The screen and the scrollback |
 | `src/render.blood`, `src/shaders.blood`, `src/glyphs.blood`, `src/sprite.blood` | The picture |
-| `src/app.blood`, `src/config.blood`, `src/keys.blood`, `src/main.blood` | The window, the settings, the keys and the command line |
+| `src/app.blood`, `src/split.blood` | The window, and the panes with their layouts |
+| `src/config.blood`, `src/keys.blood`, `src/main.blood` | The settings, the keys and the command line |
 | `native/` | The C code for Wayland, EGL, the PTY, the fonts and the image files |
 | `tools/` | Generators for the width table, the Wayland protocols and the shaders of the page |
 | `docs/` | The page at https://bjarneo.github.io/kaiju/ |

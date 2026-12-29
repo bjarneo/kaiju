@@ -18,6 +18,7 @@ Options:
   --class=ID                 Set the application id
   --working-directory=DIR    Start in this folder
   --hold                     Keep the window after the program ends
+  --layout=NAME              Start with panes in a layout, such as --layout=main
   --config=FILE              Read this settings file
   --KEY=VALUE                Set one setting for this window, such as --shader=matrix
   --version                  Show the version

@@ -16,6 +16,17 @@ pub enum Action {
     PreviousTab
     MoveTab(i64)
     Tab(u64)
+    NewPane
+    SplitRight
+    SplitDown
+    ClosePane
+    FocusPane(Side)
+    GrowPane(Side)
+    SwapPane(Side)
+    ZoomPane
+    EvenPanes
+    Layouts
+    NextLayout(i64)
     NewWindow
     Search
     Shaders
@@ -70,6 +81,10 @@ pub struct Config {
     pub tabs: When = .Auto
     pub tabs_bottom: bool = false
     pub kanji: bool = true
+    /// The layout of a new tab, or `none` for one pane.
+    pub layout: str = "none"
+    /// The space between two panes.
+    pub gap: f32 = 8.0
     pub cursor: CursorShape = .Block
     pub blink: bool = false
     pub trail: bool = false
@@ -91,7 +106,6 @@ ctrl+insert=copy
 ctrl+shift+v=paste
 shift+insert=paste
 ctrl+shift+t=new-tab
-ctrl+shift+w=close-tab
 ctrl+tab=next-tab
 ctrl+shift+tab=previous-tab
 ctrl+page_down=next-tab
@@ -107,6 +121,21 @@ ctrl+6=tab-6
 ctrl+7=tab-7
 ctrl+8=tab-8
 ctrl+9=tab-9
+ctrl+shift+enter=new-pane
+ctrl+shift+r=split-right
+ctrl+shift+d=split-down
+ctrl+shift+w=close-pane
+ctrl+shift+z=zoom-pane
+ctrl+shift+e=even-panes
+ctrl+shift+l=layouts
+ctrl+alt+left=focus-left
+ctrl+alt+right=focus-right
+ctrl+alt+up=focus-up
+ctrl+alt+down=focus-down
+ctrl+alt+shift+left=resize-left
+ctrl+alt+shift+right=resize-right
+ctrl+alt+shift+up=resize-up
+ctrl+alt+shift+down=resize-down
 ctrl+shift+n=new-window
 ctrl+shift+f=search
 ctrl+shift+s=shaders
@@ -175,6 +204,11 @@ pub const EXAMPLE: str = "# Settings of Kaiju. Remove the # in front of a line t
 # tab-position = top
 # tab-numbers = kanji
 
+# ---- Panes ----
+# The layout of a new tab: none, even, main, main-right, golden, focus, wide-centre, thirds, stacked or grid.
+# layout = none
+# pane-gap = 8
+
 # ---- Cursor and mouse ----
 # block, beam or underline
 # cursor = block
@@ -208,6 +242,12 @@ pub fn parse_action(name: str) -> Option<Action> {
         "none" => .None, "copy" => .Copy, "paste" => .Paste, "paste-selection" => .PastePrimary
         "new-tab" => .NewTab, "close-tab" => .CloseTab, "next-tab" => .NextTab, "previous-tab" => .PreviousTab
         "move-tab-left" => .MoveTab(-1), "move-tab-right" => .MoveTab(1), "new-window" => .NewWindow
+        "new-pane" => .NewPane, "split-right" => .SplitRight, "split-down" => .SplitDown, "close-pane" => .ClosePane
+        "focus-left" => .FocusPane(.Left), "focus-right" => .FocusPane(.Right), "focus-up" => .FocusPane(.Up), "focus-down" => .FocusPane(.Down)
+        "resize-left" => .GrowPane(.Left), "resize-right" => .GrowPane(.Right), "resize-up" => .GrowPane(.Up), "resize-down" => .GrowPane(.Down)
+        "swap-left" => .SwapPane(.Left), "swap-right" => .SwapPane(.Right), "swap-up" => .SwapPane(.Up), "swap-down" => .SwapPane(.Down)
+        "zoom-pane" => .ZoomPane, "even-panes" => .EvenPanes
+        "layouts" => .Layouts, "next-layout" => .NextLayout(1), "previous-layout" => .NextLayout(-1)
         "search" => .Search, "shaders" => .Shaders, "next-shader" => .NextShader(1), "previous-shader" => .NextShader(-1)
         "backgrounds" => .Backgrounds, "next-background" => .NextBackground(1), "previous-background" => .NextBackground(-1)
         "transparent" => .Transparent, "more-opaque" => .Opacity(0.05), "less-opaque" => .Opacity(-0.05)
@@ -322,6 +362,8 @@ pub fn Config.set(mut c: Config, key: str, v: str) -> bool {
         "tabs" => if when(v) is .Some(w) { c.tabs = w; true } else { false }
         "tab-position" => { c.tabs_bottom = v == "bottom"; v == "bottom" || v == "top" }
         "tab-numbers" => { c.kanji = v == "kanji"; v == "kanji" || v == "latin" }
+        "layout" => { c.layout = v.clone(); v == "none" || preset(v) is .Some(_) }
+        "pane-gap" => if between(v, 0.0, 200.0) is .Some(n) { c.gap = n; true } else { false }
         "cursor" => { c.cursor = match v { "bar" => .Bar, "underline" => .Underline, _ => .Block }; v == "block" || v == "bar" || v == "underline" }
         "cursor-blink" => if yes_no(v) is .Some(b) { c.blink = b; true } else { false }
         "cursor-trail" => if yes_no(v) is .Some(b) { c.trail = b; true } else { false }
@@ -475,6 +517,7 @@ test "the example file has the default values" {
     assert c.padding == d.padding && c.margin == d.margin && c.balance == d.balance
     assert c.shader == d.shader && c.glow == d.glow && c.curve == d.curve && c.lines == d.lines && c.noise == d.noise && c.fps == d.fps
     assert c.theme == d.theme && c.opacity == d.opacity && c.transparent == d.transparent && c.background == d.background && c.dim == d.dim && c.blur == d.blur
+    assert c.layout == d.layout && c.gap == d.gap
     assert c.tabs_bottom == d.tabs_bottom && c.kanji == d.kanji && c.blink == d.blink && c.trail == d.trail
     assert c.scroll_speed == d.scroll_speed && c.scrollback == d.scrollback && c.copy_on_select == d.copy_on_select
     assert c.clipboard_read == d.clipboard_read && c.bell_urgent == d.bell_urgent
