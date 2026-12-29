@@ -686,16 +686,21 @@ typedef struct { int32_t fd; uint32_t want_write, ready; } KjPty;
 uint32_t kj_wait(KjPty *ptys, size_t pty_count, int32_t timeout) {
     static struct pollfd *fds;
     static size_t room;
-    size_t n = watch_count, first = 1 + pty_count;
+    size_t n = watch_count, first = 1 + pty_count * 2;
     if (room < first + n) { room = first + n + 16; fds = realloc(fds, room * sizeof *fds); }
     if (queue_at < queue_len) timeout = 0;
+    for (size_t i = 0; i < pty_count; i++) if (kj_pty_has_data(ptys[i].fd)) timeout = 0;
     if (display) {
         while (wl_display_prepare_read(display) != 0) if (wl_display_dispatch_pending(display) < 0) return 2;
         if (queue_at < queue_len) timeout = 0;
         wl_display_flush(display);
     }
     fds[0] = (struct pollfd){display ? wl_display_get_fd(display) : -1, POLLIN, 0};
-    for (size_t i = 0; i < pty_count; i++) fds[1 + i] = (struct pollfd){ptys[i].fd, POLLIN | (ptys[i].want_write ? POLLOUT : 0), 0};
+    for (size_t i = 0; i < pty_count; i++) {
+        int rfd = ptys[i].fd >= 0 ? kj_pty_read_fd(ptys[i].fd) : -1;
+        fds[1 + i * 2] = (struct pollfd){rfd, POLLIN, 0};
+        fds[1 + i * 2 + 1] = (struct pollfd){ptys[i].want_write ? ptys[i].fd : -1, POLLOUT, 0};
+    }
     Watch now[64];
     memcpy(now, watches, n * sizeof *now);
     for (size_t i = 0; i < n; i++) fds[first + i] = (struct pollfd){now[i].fd, now[i].events, 0};
@@ -706,8 +711,10 @@ uint32_t kj_wait(KjPty *ptys, size_t pty_count, int32_t timeout) {
         if (wl_display_dispatch_pending(display) < 0 || (got > 0 && fds[0].revents & (POLLHUP | POLLERR))) return 2;
     }
     for (size_t i = 0; i < pty_count; i++) {
-        short r = got > 0 ? fds[1 + i].revents : 0;
-        ptys[i].ready = (r & POLLIN ? 1 : 0) | (r & POLLOUT ? 2 : 0) | (r & (POLLHUP | POLLERR | POLLNVAL) ? 4 : 0);
+        short rr = got > 0 ? fds[1 + i * 2].revents : 0;
+        short rw = got > 0 ? fds[1 + i * 2 + 1].revents : 0;
+        bool has = kj_pty_has_data(ptys[i].fd);
+        ptys[i].ready = ((rr & POLLIN) || has ? 1 : 0) | (rw & POLLOUT ? 2 : 0) | ((rr | rw) & (POLLHUP | POLLERR | POLLNVAL) ? 4 : 0);
     }
     if (got > 0) for (size_t i = 0; i < n; i++) if (fds[first + i].revents) now[i].ready(now[i].fd, now[i].data);
     uint32_t out = child_ended ? 1 : 0;

@@ -116,6 +116,7 @@ pub shareable extern service Sys {
     fn pty_size(fd: i32, cols: u32, rows: u32, w: u32, h: u32) = "kj_pty_size"
     fn read(fd: i32, mut to: [u8]) -> i64 = "kj_read"
     fn write(fd: i32, from: [u8]) -> i64 = "kj_write"
+    fn pty_finish(fd: i32) = "kj_pty_finish"
     fn close_pty(fd: i32) = "kj_close_pty"
     fn child_status(child: i32) -> i32 = "kj_child_status"
     fn hangup(child: i32) = "kj_hangup"

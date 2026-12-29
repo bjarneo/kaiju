@@ -1119,6 +1119,7 @@ priv fn App.reap(mut a: App, mut buffer: Vec<u8>) needs { Host, std.sys.Fs } {
         if a.tabs[i].ended { i += 1; continue }
         let status = Sys.child_status(a.tabs[i].child)
         if status < 0 { i += 1; continue }
+        Sys.pty_finish(a.tabs[i].pty)
         for _ in 0..64u32 { if !a.pull(i, mut buffer) { break } }
         a.tabs[i].child = 0
         a.code = status
@@ -1221,7 +1222,7 @@ priv fn App.run(mut a: App) needs { Host, std.sys.Fs } {
                 let pulls: u32 = 0
                 while a.pull(i, mut buffer) {
                     pulls += 1
-                    if pulls & 15 == 0 && Sys.now() > end { break }
+                    if pulls & 3 == 0 && Sys.now() > end { break }
                 }
             }
         }

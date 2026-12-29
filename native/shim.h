@@ -28,3 +28,5 @@ void kj_watch_fd(int fd, void (*ready)(int fd, void *data), void *data);
 void kj_push_owned(KjEvent e, char *data);
 const void *kj_given(void);
 void kj_picture_start(void);
+int kj_pty_read_fd(int32_t fd);
+bool kj_pty_has_data(int32_t fd);
