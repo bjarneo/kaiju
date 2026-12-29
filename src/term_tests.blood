@@ -1,0 +1,243 @@
+namespace kaiju
+
+priv fn term(cols: u64, rows: u64) -> Term { Term.new(cols, rows, 100) }
+
+/// The screen as text, with `/` between the rows.
+priv fn screen(t: Term) -> str { t.screen_text().replace("\n", "/") }
+
+priv fn shows(cols: u64, rows: u64, text: str) -> str {
+    let t = term(cols, rows)
+    t.feed_str(text)
+    screen(t)
+}
+
+priv fn reply(text: str) -> str {
+    let t = term(80, 24)
+    t.feed_str(text)
+    std.text.from_utf8_lossy(t.reply)
+}
+
+test "text wraps at the last column" {
+    assert shows(5, 3, "hello") == "hello//"
+    assert shows(5, 3, "hello world") == "hello/ worl/d"
+    assert shows(5, 2, "hello\r\nab") == "hello/ab"
+    assert shows(5, 2, "\x1b[?7lhello world") == "helld/"
+}
+
+test "the cursor moves and stops at the edges" {
+    assert shows(5, 3, "\x1b[2;3Hx\x1b[Ay\x1b[9Dz\x1b[99Bw") == "z  y/  x/ w"
+    assert shows(5, 3, "\x1b[99;99Hx") == "//    x"
+    assert shows(10, 2, "a\tb\x1b[Zc") == "a       c/"
+}
+
+test "erase and edit" {
+    assert shows(6, 2, "abcdef\x1b[1;3H\x1b[K") == "ab/"
+    assert shows(6, 2, "abcdef\x1b[1;3H\x1b[1K") == "   def/"
+    assert shows(6, 2, "abcdef\x1b[1;3H\x1b[2P") == "abef/"
+    assert shows(6, 2, "abcdef\x1b[1;3H\x1b[2@") == "ab  cd/"
+    assert shows(6, 2, "abcdef\x1b[1;3H\x1b[2X") == "ab  ef/"
+    assert shows(6, 2, "abc\x1b[1;1H\x1b[4hxy") == "xyabc/"
+    assert shows(3, 4, "a\r\nb\r\nc\r\nd\x1b[2H\x1b[L") == "a//b/c"
+    assert shows(3, 4, "a\r\nb\r\nc\r\nd\x1b[2H\x1b[M") == "a/c/d/"
+}
+
+test "a region scrolls alone" {
+    assert shows(3, 4, "a\r\nb\r\nc\r\nd\x1b[2;3r\x1b[3H\n") == "a/c//d"
+    assert shows(3, 4, "a\r\nb\r\nc\r\nd\x1b[2;3r\x1b[2H\x1bM") == "a//b/d"
+    assert shows(5, 3, "abcde\r\nfghij\r\nklmno\x1b[?69h\x1b[2;4s\x1b[1;2H\x1b[M") == "aghie/flmnj/k   o"
+}
+
+test "rows go into the history" {
+    let t = term(4, 2)
+    t.feed_str("1\r\n2\r\n3\r\n4")
+    assert screen(t) == "3/4"
+    assert t.grid.history() == 2
+    t.scroll_view(9)
+    assert t.view == 2
+    assert t.all_text() == "1\n2\n3\n4"
+    t.feed_str("\r\n5")
+    assert t.view == 3
+}
+
+test "a region at the top also fills the history" {
+    let t = term(4, 3)
+    t.feed_str("1\r\n2\r\n3\x1b[1;2r\x1b[2H\nx")
+    assert screen(t) == "2/x/3"
+    assert t.all_text() == "1\n2\nx\n3"
+}
+
+test "the history has a limit" {
+    let t = Term.new(4, 2, 10)
+    for i in 0..500u64 { t.feed_str("$i\r\n") }
+    assert t.grid.count == 12
+    assert t.all_text() == "489\n490\n491\n492\n493\n494\n495\n496\n497\n498\n499"
+}
+
+test "wide characters use two cells" {
+    assert shows(4, 2, "日本語") == "日本/語"
+    assert shows(5, 2, "a日本語") == "a日本/語"
+    assert shows(4, 2, "日本\x1b[1;2Hx") == " x本/"
+    assert shows(4, 2, "日本\x1b[1;1Hx") == "x 本/"
+    assert shows(4, 1, "日本\x1b[1;3H\x1b[K") == "日"
+}
+
+test "clusters stay in one place" {
+    let t = term(11, 1)
+    t.feed_str("e\u{301}x👩\u{200d}🚀y👍🏽z🇳🇴!")
+    assert screen(t) == "e\u{301}x👩\u{200d}🚀y👍🏽z🇳🇴!"
+    assert t.cur.x == 10 && t.cur.wrap
+    let h = term(10, 1)
+    h.feed_str("❤\u{fe0f}a")
+    assert h.cur.x == 3
+}
+
+test "invalid UTF-8 becomes a replacement character" {
+    let t = term(10, 1)
+    t.feed(b"a\xffb\xe6\x97c\xf0\x9f\x98\x80")
+    assert screen(t) == "a\u{fffd}b\u{fffd}c😀"
+    let s = term(10, 1)
+    for b in std.bytes.of_str("æ日😀") { s.feed([b]) }
+    assert screen(s) == "æ日😀"
+}
+
+test "colors and styles" {
+    let t = term(20, 1)
+    t.feed_str("\x1b[1;31ma\x1b[38;2;1;2;3mb\x1b[38:2::4:5:6mc\x1b[48;5;200md\x1b[4:3;58:2::7:8:9me\x1b[me")
+    let s = [t.styles.list[cell_style(t.grid.cells[i])] for i in 0..6u64]
+    assert s[0] == Style { fg: INDEXED | 1, attr: BOLD }
+    assert s[1].fg == RGB | 0x010203
+    assert s[2].fg == RGB | 0x040506
+    assert s[3].bg == INDEXED | 200
+    assert s[4].underline() == 3 && s[4].ul == RGB | 0x070809
+    assert s[5] == Style {}
+}
+
+test "an erase uses the background color" {
+    let t = term(4, 2)
+    t.feed_str("\x1b[44m\x1b[K")
+    assert t.styles.list[cell_style(t.grid.cells[3])].bg == INDEXED | 4
+}
+
+test "the alternate screen keeps the main screen" {
+    let t = term(5, 2)
+    t.feed_str("main\x1b[?1049halt")
+    assert screen(t) == "    a/lt"
+    t.feed_str("\x1b[?1049lx")
+    assert screen(t) == "mainx/"
+}
+
+test "answers" {
+    assert reply("\x1b[c") == "\x1b[?62;4;22;52c"
+    assert reply("ab\x1b[6n") == "\x1b[1;3R"
+    assert reply("\x1b[?2026$$p") == "\x1b[?2026;2$$y"
+    assert reply("\x1b]11;?\x07") == "\x1b]11;rgb:1212/1111/1111\x1b\\"
+    assert reply("\x1b]4;1;?\x1b\\") == "\x1b]4;1;rgb:e5e5/4848/4d4d\x1b\\"
+    assert reply("\x1b[>1u\x1b[?u\x1b[<u\x1b[?u") == "\x1b[?1u\x1b[?0u"
+    assert reply("\x1b[18t") == "\x1b[8;24;80t"
+}
+
+test "OSC changes colors, titles and links" {
+    let t = term(20, 2)
+    t.feed_str("\x1b]2;hi\x07\x1b]10;#ff0000\x07\x1b]4;3;rgb:00/ff/00\x07\x1b]8;id=1;https://blood-lang.org\x07link\x1b]8;;\x07 no")
+    assert t.title == "hi" && t.colors.fg == 0xff0000 && t.colors.list[3] == 0x00ff00
+    let hit = t.link_at(Point { row: 0, col: 1 })
+    assert hit is .Some(_)
+    if hit is .Some(l) { assert l.uri == "https://blood-lang.org" && l.range.to.col == 3 }
+    assert t.link_at(Point { row: 0, col: 5 }).is_none()
+}
+
+test "a URL in the text is a link" {
+    let t = term(20, 4)
+    t.feed_str("see (https://example.com/a_(b)), or not")
+    let hit = t.link_at(Point { row: 1, col: 2 })
+    assert hit is .Some(_)
+    if hit is .Some(l) { assert l.uri == "https://example.com/a_(b)" }
+    assert t.link_at(Point { row: 0, col: 1 }).is_none()
+}
+
+test "a new width wraps the text again" {
+    let t = term(6, 3)
+    t.feed_str("abcdefghij\r\nkl")
+    t.resize(4, 3)
+    assert t.all_text() == "abcdefghij\nkl"
+    assert screen(t) == "efgh/ij/kl"
+    assert t.cur.x == 2 && t.cur.y == 2
+    t.resize(12, 3)
+    assert screen(t) == "abcdefghij/kl/"
+    assert t.cur.x == 2 && t.cur.y == 1
+}
+
+test "a new height keeps the cursor on its row" {
+    let t = term(4, 4)
+    t.feed_str("1\r\n2\r\n3\r\n4")
+    t.resize(4, 2)
+    assert screen(t) == "3/4" && t.cur.y == 1
+    t.resize(4, 4)
+    assert screen(t) == "1/2/3/4" && t.cur.y == 3
+    let u = term(4, 4)
+    u.feed_str("1\r\n2")
+    u.resize(4, 2)
+    assert screen(u) == "1/2" && u.cur.y == 1
+}
+
+test "selection" {
+    let t = term(12, 3)
+    t.feed_str("foo bar-baz\r\nqux")
+    let s = Selection { on: true, kind: .Words, from: Point { row: 0, col: 5 }, to: Point { row: 0, col: 5 } }
+    let r = t.range_of(s)
+    assert r is .Some(_)
+    if r is .Some(x) { assert t.text_of(x) == "bar-baz" }
+    let all = t.range_of(Selection { on: true, from: Point { row: 1, col: 1 }, to: Point { row: 0, col: 4 } })
+    if all is .Some(x) { assert t.text_of(x) == "bar-baz\nqu" }
+}
+
+test "search goes up and down" {
+    let t = term(10, 2)
+    t.feed_str("Foo\r\nbar\r\nfoo x foo")
+    let a = t.find("foo", Point { row: 2, col: 9 }, true)
+    assert a is .Some(_)
+    if a is .Some(r) { assert r.from == Point { row: 2, col: 6 } }
+    let b = t.find("foo", Point { row: 2, col: 0 }, true)
+    if b is .Some(r) { assert r.from == Point { row: 0, col: 0 } }
+    assert t.find("zzz", Point {}, false).is_none()
+}
+
+test "a cleanup keeps the styles that cells use" {
+    let t = Term.new(30, 3, 0)
+    t.sweep_at = 50
+    for i in 0..400u32 { t.feed_str("\x1b[38;2;${i % 256};${i / 256};7mx👍🏽\x1b[m") }
+    t.sweep()
+    assert t.styles.list.len() < 200
+    let last = t.cur
+    t.feed_str("\x1b[2J\x1b[H\x1b[38;2;9;9;9mq")
+    assert t.styles.list[cell_style(t.grid.cells[t.grid.line(0) * t.cols])].fg == RGB | 0x090909
+}
+
+/// Random input must not stop the terminal.
+test "random bytes are safe" {
+    let parts: Vec<str> = [
+        "\x1b[", "\x1b]", "\x1bP", "\x1b_G", "\x1b\\", "\x07", "\x1b", ";", ":", "?", "$$", "*", " ", "'", "1", "2", "9", "38", "48", "999", "0", "m", "H", "J", "K", "L", "M", "P", "@", "X"
+        "S", "T", "r", "s", "u", "h", "l", "b", "g", "I", "Z", "A", "B", "C", "D", "q", "v", "x", "z", "{", "}", "~", "abc", "hello world this is a long line of text", "日本語", "👩\u{200d}🚀", "\u{301}", "\u{fe0f}", "❤", "🇳", "\r", "\n"
+        "\t", "\x08", "\x1bM", "\x1bD", "\x1b7", "\x1b8", "\x1bc", "\x1b[?69h", "\x1b[?6h", "\x1b[?1049h", "\x1b[?1049l", "\x1b[4h", "\x1b[?7l", "\x1b[?7h", "\x1b[?45h", "\x1b(0", "\x1b(B", "\x1b[3;7r", "\x1b[3;9s", "é"
+    ]
+    let seed: u64 = 88172645463325252
+    let t = Term.new(17, 9, 30)
+    for step in 0..60000u64 {
+        seed ^= seed << 13
+        seed ^= seed >> 7
+        seed ^= seed << 17
+        t.feed_str(parts[(seed >> 8) % parts.len()])
+        if step % 61 == 0 { t.resize(1 + (seed >> 20) % 40, 1 + (seed >> 30) % 20) }
+        if step % 37 == 0 { t.feed(b"\xe6") }
+        if step % 997 == 0 { t.sweep() }
+        if step % 50 == 0 {
+            t.reply.clear()
+            t.events.clear()
+            t.scroll_view((seed % 21).to_i64() - 10)
+            let _ = t.screen_text()
+            let _ = t.link_at(Point { row: t.shown_top(), col: seed % t.cols })
+            let _ = t.range_of(Selection { on: true, kind: .Words, from: Point { row: seed % 50, col: seed % 9 }, to: Point { row: t.shown_top(), col: 3 } })
+        }
+        assert t.cur.x < t.cols && t.cur.y < t.rows
+    }
+}

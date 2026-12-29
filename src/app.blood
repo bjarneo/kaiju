@@ -1,0 +1,1363 @@
+/// The window: its tabs, the input, the menus and the main loop.
+namespace kaiju
+
+priv const EV_CLOSE: u32 = 1
+priv const EV_RESIZE: u32 = 2
+priv const EV_FOCUS: u32 = 3
+priv const EV_KEY: u32 = 4
+priv const EV_MOTION: u32 = 5
+priv const EV_BUTTON: u32 = 6
+priv const EV_SCROLL: u32 = 7
+priv const EV_LEAVE: u32 = 8
+priv const EV_PASTE: u32 = 9
+priv const EV_PREEDIT: u32 = 10
+priv const EV_COMMIT: u32 = 11
+priv const EV_CHANGED: u32 = 12
+priv const EV_DROP: u32 = 13
+priv const EV_RELOAD: u32 = 14
+priv const EV_PICTURE: u32 = 15
+
+pub struct Tab {
+    pub term: Term
+    pub pty: i32
+    pub child: i32
+    /// The bytes that the program did not read yet.
+    pub out: std.bytes.Bytes
+    pub select: Selection = Selection {}
+    pub started: f64 = 0.0
+    /// When the program asked to hold the picture (mode 2026).
+    pub synced: f64 = 0.0
+    pub bell: bool = false
+    pub ended: bool = false
+    pub status: i32 = -1
+}
+
+/// What the command line asks for.
+pub struct Start {
+    /// The program and its arguments, each with a NUL at the end.
+    pub args: std.bytes.Bytes
+    pub title: str = ""
+    pub app_id: str = "org.omarchy.kaiju"
+    pub folder: str = ""
+    pub hold: bool = false
+    pub settings: Vec<(str, str)>
+    pub config: str = ""
+}
+
+@derive(Copy, Eq)
+priv enum Menu { None, Search, Shaders, Backgrounds, Help }
+
+priv struct Item { label: str, note: str, value: str }
+
+pub struct App {
+    start: Start
+    cfg: Config
+    theme: Colors
+    paths: Paths
+    r: Renderer
+    tabs: Vec<Tab>
+    at: u64 = 0
+    w: u64 = 0
+    h: u64 = 0
+    scale: f32 = 1.0
+    l: Layout = Layout {}
+    zoom: f32 = 0.0
+    focus: bool = false
+    fullscreen: bool = false
+    see_through: bool = false
+    preedit: str = ""
+    dirty: bool = true
+    blink_dirty: bool = false
+    blink_on: bool = true
+    /// The next frame changes, but the text stays the same.
+    animate: bool = true
+    began: f64 = 0.0
+    last_frame: f64 = 0.0
+    last_change: f64 = 0.0
+    reload_at: f64 = 0.0
+    // The mouse.
+    mx: f32 = 0.0
+    my: f32 = 0.0
+    held: u32 = 3
+    drag: bool = false
+    clicks: u32 = 0
+    click_time: u32 = 0
+    click_at: [f32; 2] = [0.0, 0.0]
+    drag_scroll: i64 = 0
+    drag_at: f64 = 0.0
+    last_cell: [u64; 2] = [0, 0]
+    wheel: f32 = 0.0
+    wheel_x: f32 = 0.0
+    hover: Option<Range> = .None
+    link: str = ""
+    shape: str = ""
+    swallow: Vec<u32>
+    asked: bool = false
+    // The menus.
+    menu: Menu = .None
+    items: Vec<Item>
+    query: str = ""
+    picked: u64 = 0
+    before: str = ""
+    toast: str = ""
+    toast_until: f64 = 0.0
+    background_path: str = ""
+    picture_tag: u32 = 0
+    quit: bool = false
+    /// The compositor closed the connection.
+    lost: bool = false
+    code: i32 = 0
+}
+
+/// The folders that Kaiju reads.
+pub struct Paths { pub home: str, pub config_dir: str, pub config: str, pub omarchy: str }
+
+pub fn Paths.new(config: str) -> Paths needs { std.sys.Env } {
+    let home = std.sys.Env.var_non_empty("HOME") ?? "/"
+    let config_home = std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? "$home/.config"
+    let state = std.sys.Env.var_non_empty("XDG_STATE_HOME") ?? "$home/.local/state"
+    let dir = "$config_home/kaiju"
+    Paths { config: if config.is_empty() { "$dir/config" } else { config.clone() }, home, config_dir: dir, omarchy: "$state/omarchy/current" }
+}
+
+pub fn read_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.text.from_utf8_lossy(std.sys.Fs.read(path)?)) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// The settings of the user, and the settings of the command line after them.
+pub fn load_config(p: Paths, s: Start) -> Config needs { std.sys.Fs } {
+    let c = Config.new()
+    if read_file(p.config) is .Some(text) { c.read(text) }
+    for (key, value) in s.settings { if !c.set(key, value) { c.problems.push("`--$key=$value` is not valid") } }
+    c
+}
+
+/// The colors of the theme, with the colors that the user fixed.
+pub fn load_theme(p: Paths, c: Config) -> Colors needs { std.sys.Fs } {
+    let colors = Colors.new()
+    if c.theme == "omarchy" {
+        if read_file("${p.omarchy}/theme/ghostty.conf") is .Some(text) {
+            colors = read_theme(text)
+            colors.accent = colors.list[1]
+            if read_file("${p.omarchy}/theme/colors.toml") is .Some(toml) {
+                for line in toml.split("\n") {
+                    if !line.starts_with("accent") { continue }
+                    let at = line.find("\"") ?? continue
+                    let value = line[at + 1..].trim()
+                    if value.len() > 1 { if parse_color(value[..value.len() - 1]) is .Some(rgb) { colors.accent = rgb } }
+                }
+            }
+        }
+    } else if c.theme != "kaiju" {
+        if read_file(expand(p, c.theme)) is .Some(text) { colors = read_theme(text); colors.accent = colors.list[1] }
+    }
+    for (key, rgb) in c.fixed { colors.set(key, rgb) }
+    colors
+}
+
+priv fn expand(p: Paths, path: str) -> str { if path.starts_with("~/") { "${p.home}${path[1..]}" } else { path.clone() } }
+
+/// The built-in shaders, and the files in `~/.config/kaiju/shaders`.
+pub fn load_looks(p: Paths, c: Config) -> Vec<Look> needs { std.sys.Fs } {
+    let all = looks()
+    for path in files_in("${p.config_dir}/shaders", [".glsl", ".frag"]) {
+        if read_file(path) is .Some(code) { all.push(file_look(path, code)) }
+    }
+    if c.shader.contains("/") {
+        let path = expand(p, c.shader)
+        if read_file(path) is .Some(code) { let look = file_look(path, code); look.name = c.shader.clone(); all.push(look) }
+    }
+    all
+}
+
+priv fn file_look(path: str, code: str) -> Look {
+    let slash = path.rfind("/") ?? 0
+    let name = path[slash + 1..].clone()
+    let end = name.rfind(".") ?? name.len()
+    Look { name: name[..end].clone(), note: "From your folder", glow: true, wide: true, fps: 60.0, code: code.clone() }
+}
+
+priv fn files_in(dir: str, ends: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let list = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return out }
+    for entry in list {
+        let name = entry.name.lower()
+        for end in ends { if name.ends_with(end) { out.push("$dir/${entry.name}"); break } }
+    }
+    out.sort()
+    out
+}
+
+// ---- Layout ----
+
+/// Find the place of each part of the window.
+pub fn place(cfg: Config, cell: Cell, w: u64, h: u64, scale: f32, bar: bool) -> Layout {
+    let px = Vec.from_fn(8) { i => std.f32.round((if i < 4 { cfg.margin[i] } else { cfg.padding[i - 4] }) * scale).to_u64() }
+    let sx = std.num.min(px[3], w.saturating_sub(1))
+    let sy = std.num.min(px[0], h.saturating_sub(1))
+    let sw = std.num.max(w.saturating_sub(px[1] + px[3]), std.num.min(cell.w * 2, w))
+    let sh = std.num.max(h.saturating_sub(px[0] + px[2]), std.num.min(cell.h, h))
+    if sx + sw > w { sx = w.saturating_sub(sw) }
+    if sy + sh > h { sy = h.saturating_sub(sh) }
+    let bar_h = if bar { cell.h + std.f32.round(12.0 * scale).to_u64() } else { 0 }
+    let room_w = sw.saturating_sub(px[5] + px[7])
+    let room_h = sh.saturating_sub(px[4] + px[6] + bar_h)
+    let cols = std.num.clamp(room_w / cell.w, 2, 2000)
+    let rows = std.num.clamp(room_h / cell.h, 1, 1000)
+    let left_x = if cfg.balance { room_w.saturating_sub(cols * cell.w) / 2 } else { 0 }
+    let left_y = if cfg.balance { room_h.saturating_sub(rows * cell.h) / 2 } else { 0 }
+    Layout {
+        w, h, sx, sy, sw: std.num.max(sw, 1), sh: std.num.max(sh, 1)
+        x: px[7] + left_x
+        y: px[4] + left_y + (if cfg.tabs_bottom { 0 } else { bar_h })
+        cols, rows, bar_h
+        bar_y: if cfg.tabs_bottom { sh.saturating_sub(px[6] + bar_h) } else { px[4] }
+    }
+}
+
+/// A number in Japanese: 一, 二, 三. The numbers go up to 99.
+pub fn kanji(n: u64) -> str {
+    let digits = ["", "一", "二", "三", "四", "五", "六", "七", "八", "九"]
+    if n == 0 || n > 99 { return "$n" }
+    let tens = n / 10
+    let ten = if tens == 0 { "" } else if tens == 1 { "十" } else { "${digits[tens]}十" }
+    "$ten${digits[n % 10]}"
+}
+
+priv fn App.has_bar(a: App) -> bool { match a.cfg.tabs { .Always => true, .Never => false, .Auto => a.tabs.len() > 1 } }
+
+priv fn App.arrange(mut a: App) needs { Host } {
+    a.l = place(a.cfg, a.r.fonts.cell, a.w, a.h, a.scale, a.has_bar())
+    let c = a.r.fonts.cell
+    for i in 0..a.tabs.len() {
+        a.tabs[i].term.cell_w = c.w
+        a.tabs[i].term.cell_h = c.h
+        if a.tabs[i].term.cols != a.l.cols || a.tabs[i].term.rows != a.l.rows {
+            a.tabs[i].term.resize(a.l.cols, a.l.rows)
+            Sys.pty_size(a.tabs[i].pty, a.l.cols.to_u32(), a.l.rows.to_u32(), (a.l.cols * c.w).to_u32(), (a.l.rows * c.h).to_u32())
+        }
+    }
+    a.dirty = true
+}
+
+priv fn App.opacity(a: App) -> f32 { if a.see_through { if a.cfg.opacity < 1.0 { 1.0 } else { a.cfg.transparent } } else { a.cfg.opacity } }
+
+priv fn App.show_opacity(mut a: App) needs { Host } {
+    Sys.opaque(a.opacity() >= 1.0)
+    a.r.new_back()
+    a.dirty = true
+}
+
+// ---- Tabs ----
+
+priv fn App.open_tab(mut a: App, folder: str, first: bool) -> bool needs { Host } {
+    let c = a.r.fonts.cell
+    let args = std.bytes.Bytes.new()
+    if first { args.push_bytes(a.start.args) }
+    if args.is_empty() && !a.cfg.command.is_empty() { args.push_str("/bin/sh\0-c\0${a.cfg.command}\0") }
+    let term = Term.new(a.l.cols, a.l.rows, a.cfg.scrollback)
+    term.cell_w = c.w
+    term.cell_h = c.h
+    term.shape = a.cfg.cursor
+    term.shape_default = a.cfg.cursor
+    term.blink = a.cfg.blink
+    term.blink_default = a.cfg.blink
+    term.set_theme(a.theme)
+    if first { term.title = a.start.title.clone() }
+    let child: i32 = 0
+    let pty = Sys.spawn(args, folder, VERSION, a.l.cols.to_u32(), a.l.rows.to_u32(), (a.l.cols * c.w).to_u32(), (a.l.rows * c.h).to_u32(), mut child)
+    if pty < 0 { return false }
+    let at = if a.tabs.is_empty() { 0 } else { a.at + 1 }
+    let tab = Tab { term, pty, child, out: std.bytes.Bytes.new(), started: Sys.now() }
+    a.tabs.insert(at, move tab) ?? ()
+    a.at = at
+    a.tab_changed()
+    a.arrange()
+    true
+}
+
+/// Show a different tab: the title, the menus and the selection belong to one tab.
+priv fn App.tab_changed(mut a: App) needs { Host } {
+    a.hover = .None
+    a.held = 3
+    a.drag = false
+    a.tabs[a.at].bell = false
+    a.r.cursor = [0.0; 4]
+    a.r.new_back()
+    a.show_title()
+    a.dirty = true
+}
+
+priv fn App.go_tab(mut a: App, i: u64) needs { Host } {
+    if i >= a.tabs.len() || i == a.at { return }
+    a.tell_focus(false)
+    a.at = i
+    a.tell_focus(a.focus)
+    a.tab_changed()
+}
+
+priv fn App.drop_tab(mut a: App, i: u64) needs { Host } {
+    Sys.hangup(a.tabs[i].child)
+    Sys.close_pty(a.tabs[i].pty)
+    let gone = a.tabs.remove(i) ?? return
+    a.r.free_pictures(gone.term)
+    if a.tabs.is_empty() { a.quit = true; return }
+    if a.at > i || a.at == a.tabs.len() { a.at -= 1 }
+    a.tab_changed()
+    a.arrange()
+}
+
+priv fn App.title_of(a: App, i: u64) -> str {
+    let t = a.tabs[i].term
+    if !t.title.is_empty() { return short_title(t.title) }
+    if !t.folder.is_empty() { return short_path(a.paths, t.folder) }
+    "kaiju"
+}
+
+/// Remove `user@host:` from a title, because the tabs have little space.
+priv fn short_title(title: str) -> str {
+    let colon = title.find(":") ?? return title.clone()
+    let at = title.find("@") ?? return title.clone()
+    let space = title.find(" ") ?? title.len()
+    if at < colon && colon < space && colon + 1 < title.len() { title[colon + 1..].trim() } else { title.clone() }
+}
+
+priv fn short_path(p: Paths, path: str) -> str { if p.home.len() > 1 && path.starts_with(p.home) { "~${path[p.home.len()..]}" } else { path.clone() } }
+
+priv fn App.show_title(a: App) needs { Host } { if a.start.title.is_empty() { Sys.title(a.title_of(a.at)) } else { Sys.title(a.start.title) } }
+
+priv fn App.folder(a: App) -> str needs { Host } {
+    let tab = a.tabs[a.at]
+    let to: Vec<u8> = Vec.filled(4096, 0u8)
+    let n = Sys.folder(tab.pty, tab.child, mut to)
+    if n > 0 { return std.text.from_utf8_lossy(to[..n]) }
+    tab.term.folder.clone()
+}
+
+priv fn App.send(mut a: App, bytes: [u8]) needs { Host } {
+    if bytes.is_empty() { return }
+    a.tabs[a.at].out.push_bytes(bytes)
+    a.flush(a.at)
+}
+
+priv fn App.flush(mut a: App, i: u64) needs { Host } {
+    while !a.tabs[i].out.is_empty() {
+        let n = Sys.write(a.tabs[i].pty, a.tabs[i].out)
+        if n < 0 { a.tabs[i].out.clear() }
+        if n <= 0 { return }
+        a.tabs[i].out.consume(n.to_u64())
+    }
+}
+
+/// The user typed something: go to the end of the text and remove the selection.
+priv fn App.typed(mut a: App) {
+    let i = a.at
+    if a.tabs[i].term.view != 0 { a.tabs[i].term.view = 0; a.dirty = true }
+    if a.tabs[i].select.on { a.tabs[i].select.on = false; a.dirty = true }
+}
+
+priv fn App.tell_focus(mut a: App, on: bool) needs { Host } { if a.tabs[a.at].term.modes.focus { a.send(if on { "\x1b[I" } else { "\x1b[O" }) } }
+
+// ---- The clipboard ----
+
+priv fn App.selected(a: App) -> Option<str> {
+    let tab = a.tabs[a.at]
+    if tab.term.range_of(tab.select) is .Some(range) { return .Some(tab.term.text_of(range)) }
+    .None
+}
+
+/// Give text to the program as a paste. Control characters cannot leave the paste.
+priv fn App.paste(mut a: App, text: [u8]) needs { Host } {
+    let quoted = a.tabs[a.at].term.modes.paste
+    let out = std.bytes.Bytes.new()
+    if quoted { out.push_str("\x1b[200~") }
+    let last: u8 = 0
+    for b in text {
+        if b == 10 && !quoted { if last != 13 { out.push_byte(13) } }
+        else if b >= 32 && b != 127 || b == 9 || b == 10 || b == 13 { out.push_byte(b) }
+        last = b
+    }
+    if quoted { out.push_str("\x1b[201~") }
+    a.typed()
+    a.send(out)
+}
+
+/// Turn the files of a drop into words for the shell.
+priv fn shell_words(list: str) -> str {
+    let out: Vec<str> = []
+    for line in list.split("\n") {
+        let line = line.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let path = if line.starts_with("file://") { percent_decode(line[7..]) } else { line.clone() }
+        let safe = path.replace("'", "'\\''")
+        out.push("'$safe'")
+    }
+    std.text.join(out, " ")
+}
+
+// ---- Actions ----
+
+priv fn App.act(mut a: App, action: Action) needs { Host, std.sys.Fs } {
+    let i = a.at
+    let rows = a.tabs[i].term.rows.to_i64()
+    match action {
+        .None => {}
+        .Copy => if a.selected() is .Some(text) { Sys.copy(text, false); a.say("copied") }
+        .Paste => { let _ = Sys.paste(false) }
+        .PastePrimary => { let _ = Sys.paste(true) }
+        .NewTab => { let folder = a.folder(); if !a.open_tab(folder, false) { a.say("The system has no free PTY") } }
+        .CloseTab => a.drop_tab(i)
+        .NextTab => { let n = a.tabs.len(); a.go_tab((i + 1) % n) }
+        .PreviousTab => { let n = a.tabs.len(); a.go_tab((i + n - 1) % n) }
+        .MoveTab(by) => {
+            let to = std.num.clamp(i.to_i64() + by, 0, a.tabs.len().to_i64() - 1).to_u64()
+            a.tabs.swap(i, to)
+            a.at = to
+            a.dirty = true
+        }
+        .Tab(n) => a.go_tab(n)
+        .NewWindow => { let _ = Sys.launch("/proc/self/exe\0", a.folder()) }
+        .Search => a.open_menu(.Search)
+        .Shaders => a.open_menu(.Shaders)
+        .Backgrounds => a.open_menu(.Backgrounds)
+        .Help => a.open_menu(.Help)
+        .NextShader(by) => {
+            let n = a.r.looks.len().to_i64()
+            let next = ((a.r.look.to_i64() + by + n) % n).to_u64()
+            let name = a.r.looks[next].name.clone()
+            if a.use_shader(name) { a.save("shader", name); a.say(name) }
+        }
+        .NextBackground(by) => {
+            let list = a.backgrounds()
+            let now: u64 = 0
+            for k in 0..list.len() { if list[k].value == a.cfg.background { now = k } }
+            let n = list.len().to_i64()
+            let next = ((now.to_i64() + by + n) % n).to_u64()
+            let value = list[next].value.clone()
+            a.use_background(value)
+            a.save("background-image", value)
+            a.say(list[next].label)
+        }
+        .Transparent => { a.see_through = !a.see_through; a.show_opacity(); a.say(if a.opacity() < 1.0 { "transparent" } else { "opaque" }) }
+        .Opacity(by) => { a.cfg.opacity = std.f32.clamp(a.opacity() + by, 0.0, 1.0); a.see_through = false; a.show_opacity() }
+        .Zoom(by) => { a.zoom = std.f32.clamp(a.zoom + by, 2.0 - a.cfg.size, 100.0); a.new_font(false) }
+        .ZoomReset => { a.zoom = 0.0; a.new_font(false) }
+        .Fullscreen => { a.fullscreen = !a.fullscreen; Sys.fullscreen(a.fullscreen) }
+        .Scroll(by) => { a.tabs[i].term.scroll_view(by); a.dirty = true }
+        .ScrollPage(by) => { a.tabs[i].term.scroll_view(by * std.num.max(rows - 1, 1)); a.dirty = true }
+        .ScrollTop => { a.tabs[i].term.scroll_view(1_000_000_000); a.dirty = true }
+        .ScrollBottom => { a.tabs[i].term.view = 0; a.dirty = true }
+        .Prompt(back) => { a.tabs[i].term.jump_prompt(back); a.dirty = true }
+        .Clear => { a.tabs[i].term.grid.clear_history(); a.tabs[i].term.view = 0; a.tabs[i].select.on = false; a.send("\x0c"); a.dirty = true }
+        .Text(text) => a.send(text)
+    }
+}
+
+/// Show a short message.
+priv fn App.say(mut a: App, text: str) needs { Host } {
+    a.toast = text.clone()
+    a.toast_until = Sys.now() + 1.6
+    a.dirty = true
+}
+
+/// Write one setting into the file of the user. All windows read it again.
+priv fn App.save(mut a: App, key: str, value: str) needs { Host, std.sys.Fs } {
+    let _ = a.cfg.set(key, value)
+    if !save_setting(a.paths, key, value) { a.say("Kaiju cannot write ${a.paths.config}") }
+}
+
+pub fn save_setting(p: Paths, key: str, value: str) -> bool needs { std.sys.Fs } {
+    write_config(p, with_setting(read_file(p.config) ?? "", key, value))
+}
+
+/// The folder of the settings file.
+priv fn config_folder(p: Paths) -> str { p.config[..p.config.rfind("/") ?? 0].clone() }
+
+priv fn write_config(p: Paths, text: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(config_folder(p))?
+        let bytes: [u8] = text
+        std.sys.Fs.write(p.config, bytes.to_vec())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn App.new_font(mut a: App, fresh: bool) needs { Host } {
+    if !a.r.set_font(a.cfg.font, font_pixels(a.cfg.size + a.zoom, a.scale), a.cfg.line_height, fresh) { a.say("There is no font `${a.cfg.font}`") }
+    a.arrange()
+}
+
+/// The height of a font in pixels. One point is 1/72 of an inch, and the screen has 96 dots for each inch.
+pub fn font_pixels(points: f32, scale: f32) -> f32 { points * 96.0 / 72.0 * scale }
+
+priv fn App.use_shader(mut a: App, name: str) -> bool needs { Host } {
+    for i in 0..a.r.looks.len() {
+        if a.r.looks[i].name != name { continue }
+        let problem = a.r.set_look(i, a.cfg.trail)
+        a.dirty = true
+        if !problem.is_empty() {
+            let line = problem.find("\n") ?? problem.len()
+            a.say("$name: ${problem[..line]}")
+            return false
+        }
+        a.began = Sys.now()
+        a.last_change = a.began
+        return true
+    }
+    a.say("There is no shader `$name`")
+    false
+}
+
+/// The pictures that the user can choose.
+priv fn App.backgrounds(a: App) -> Vec<Item> needs { std.sys.Fs } { list_backgrounds(a.paths) }
+
+pub fn list_backgrounds(p: Paths) -> Vec<Item> needs { std.sys.Fs } {
+    let out: Vec<Item> = [
+        Item { label: "none", note: "Only the background color", value: "none" }
+        Item { label: "omarchy", note: "The wallpaper of the desktop", value: "omarchy" }
+    ]
+    let theme = (read_file("${p.omarchy}/theme.name") ?? "").trim()
+    let kinds = [".png", ".jpg", ".jpeg", ".webp"]
+    for (dir, note) in [("${p.config_dir}/backgrounds", "Your folder"), ("${p.omarchy}/theme/backgrounds", "The theme"), ("${p.home}/.config/omarchy/backgrounds/$theme", "Your theme folder")] {
+        for path in files_in(dir, kinds) {
+            let slash = path.rfind("/") ?? 0
+            let name = path[slash + 1..].clone()
+            let end = name.rfind(".") ?? name.len()
+            out.push(Item { label: name[..end].clone(), note: note.clone(), value: path.clone() })
+        }
+    }
+    out
+}
+
+priv fn App.use_background(mut a: App, value: str) needs { Host, std.sys.Fs } {
+    a.cfg.background = value.clone()
+    let path = if value == "none" || value.is_empty() { "" } else if value == "omarchy" { "${a.paths.omarchy}/background" } else { expand(a.paths, value) }
+    // A link can point to a new picture, so the real path decides.
+    if !path.is_empty() { path = try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => path } }
+    if path == a.background_path { return }
+    a.background_path = path.clone()
+    a.picture_tag += 1
+    if path.is_empty() { a.r.picture_w = 0; a.r.new_back(); a.dirty = true } else { Sys.picture(path, a.picture_tag) }
+}
+
+// ---- Menus ----
+
+priv fn App.open_menu(mut a: App, m: Menu) needs { Host, std.sys.Fs } {
+    if a.menu == m { a.close_menu(false); return }
+    if a.menu != .None { a.close_menu(false) }
+    a.menu = m
+    a.query = ""
+    a.picked = 0
+    a.items.clear()
+    match m {
+        .Shaders => {
+            for look in a.r.looks { a.items.push(Item { label: look.name.clone(), note: look.note.clone(), value: look.name.clone() }) }
+            a.picked = a.r.look
+            a.before = a.r.looks[a.r.look].name.clone()
+        }
+        .Backgrounds => {
+            a.items = a.backgrounds()
+            a.before = a.cfg.background.clone()
+            for i in 0..a.items.len() { if a.items[i].value == a.before { a.picked = i } }
+        }
+        .Help => { a.items = key_list(a.cfg.keys) }
+        _ => {}
+    }
+    a.dirty = true
+}
+
+/// The keys for the help. Keys with the same action share a row, and so do the tabs.
+priv fn key_list(keys: Vec<Binding>) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for b in keys {
+        if b.name.starts_with("tab-") && b.name != "tab-1" { continue }
+        let label = if b.name == "tab-1" { "${key_name(b)} to 9" } else { key_name(b) }
+        let note = if b.name == "tab-1" { "tab-1 to tab-9" } else { b.name.clone() }
+        let found = false
+        for i in 0..out.len() { if out[i].note == note { let both = "${out[i].label}, $label"; out[i].label = both; found = true } }
+        if !found { out.push(Item { label, note, value: "" }) }
+    }
+    out
+}
+
+priv fn key_name(b: Binding) -> str {
+    let out = ""
+    if b.mods & CTRL != 0 { out.push("ctrl+") }
+    if b.mods & SHIFT != 0 { out.push("shift+") }
+    if b.mods & ALT != 0 { out.push("alt+") }
+    if b.mods & SUPER != 0 { out.push("super+") }
+    if sym_char(b.sym) != 0 { out.push_scalar(sym_char(b.sym)); return out }
+    if b.sym >= 0xffbe && b.sym <= 0xffd5 { return "${out}f${b.sym - 0xffbd}" }
+    "$out${match b.sym { 0xff0d => "enter", 0xff09 => "tab", 0xff63 => "insert", 0xffff => "delete", 0xff50 => "home", 0xff57 => "end", 0xff55 => "page_up", 0xff56 => "page_down", 0xff52 => "up", 0xff54 => "down", 0xff51 => "left", 0xff53 => "right", _ => "?" }}"
+}
+
+/// The items that contain the text of the search field.
+priv fn App.matches(a: App) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let want = a.query.lower()
+    for i in 0..a.items.len() { if want.is_empty() || a.items[i].label.lower().contains(want) || a.items[i].note.lower().contains(want) { out.push(i) } }
+    out
+}
+
+priv fn App.preview(mut a: App) needs { Host, std.sys.Fs } {
+    if a.picked >= a.items.len() { return }
+    let value = a.items[a.picked].value.clone()
+    if a.menu == .Shaders { let _ = a.use_shader(value) } else if a.menu == .Backgrounds { a.use_background(value) }
+}
+
+priv fn App.close_menu(mut a: App, keep: bool) needs { Host, std.sys.Fs } {
+    let menu = a.menu
+    let before = a.before.clone()
+    let value = if a.picked < a.items.len() { a.items[a.picked].value.clone() } else { before.clone() }
+    if menu == .Shaders { if keep { a.save("shader", value) } else if a.r.looks[a.r.look].name != before { let _ = a.use_shader(before) } }
+    if menu == .Backgrounds { if keep { a.save("background-image", value) } else { a.use_background(before) } }
+    a.menu = .None
+    a.dirty = true
+}
+
+priv fn App.menu_key(mut a: App, k: Key) needs { Host, std.sys.Fs } {
+    if k.action == 0 { return }
+    let ctrl = k.mods & CTRL != 0
+    let c = latin(k)
+    if k.sym == 0xff1b || (ctrl && (c == 'c' || c == 'g')) { a.close_menu(false); return }
+    if a.menu == .Search {
+        if k.sym == 0xff0d || k.sym == 0xff8d || k.sym == 0xff52 || k.sym == 0xff54 { a.find(k.sym == 0xff54 || k.mods & SHIFT != 0); return }
+    } else {
+        if k.sym == 0xff0d || k.sym == 0xff8d { a.close_menu(true); return }
+        let list = a.matches()
+        let by: i64 = if k.sym == 0xff52 || (ctrl && (c == 'p' || c == 'k')) || k.sym == 0xfe20 { -1 } else if k.sym == 0xff54 || (ctrl && (c == 'n' || c == 'j')) || k.sym == 0xff09 { 1 } else { 0 }
+        if by != 0 && !list.is_empty() {
+            let now: u64 = 0
+            for i in 0..list.len() { if list[i] == a.picked { now = i } }
+            let n = list.len().to_i64()
+            a.picked = list[((now.to_i64() + by + n) % n).to_u64()]
+            a.preview()
+            a.dirty = true
+            return
+        }
+    }
+    if k.sym == 0xff08 {
+        if ctrl { a.query = "" } else if !a.query.is_empty() { let at = a.query.prev_grapheme(a.query.len()); a.query = a.query[..at].clone() }
+    } else if !ctrl && k.mods & (ALT | SUPER) == 0 && !k.text.is_empty() && k.text.byte(0) >= 32 && k.text.byte(0) != 127 { a.query.push(k.text) }
+    else { return }
+    a.query_changed()
+}
+
+priv fn App.query_changed(mut a: App) needs { Host, std.sys.Fs } {
+    a.dirty = true
+    if a.menu == .Search { a.tabs[a.at].select.on = false; a.find(false); return }
+    let list = a.matches()
+    if list.is_empty() { return }
+    for i in list { if i == a.picked { return } }
+    a.picked = list[0]
+    a.preview()
+}
+
+/// Go to the match before or after the last one, and show it.
+priv fn App.find(mut a: App, down: bool) needs { Host } {
+    a.dirty = true
+    let i = a.at
+    if a.query.is_empty() { a.tabs[i].select.on = false; return }
+    let from = if a.tabs[i].select.on { a.tabs[i].select.from } else { Point { row: a.tabs[i].term.shown_top() + a.tabs[i].term.rows - 1, col: a.tabs[i].term.cols } }
+    if a.tabs[i].term.find(a.query, from, !down) is .Some(range) {
+        a.tabs[i].select = Selection { on: true, kind: .Cells, from: range.from, to: range.to }
+        let top = a.tabs[i].term.shown_top()
+        let rows = a.tabs[i].term.rows
+        if range.from.row < top || range.from.row >= top + rows {
+            let end = a.tabs[i].term.grid.dropped + a.tabs[i].term.grid.count
+            let below = end - range.from.row
+            a.tabs[i].term.view = 0
+            a.tabs[i].term.scroll_view(below.to_i64() - (rows / 2).to_i64() - 1)
+        }
+    } else { a.tabs[i].select.on = false }
+}
+
+// ---- Drawing of the bar and the menus ----
+
+priv fn App.draw_ui(mut a: App) needs { Host } {
+    a.r.ui.clear()
+    let l = a.l
+    let c = a.r.fonts.cell
+    let colors = a.tabs[a.at].term.colors.copy_of()
+    let line = std.num.max(std.f32.round(a.scale * 1.5).to_u64(), 1)
+    if l.bar_h > 0 {
+        let y = l.bar_y.to_i64()
+        for i in 0..a.tabs.len() {
+            let (x, cells) = a.tab_box(i)
+            let on = i == a.at
+            let number = if a.cfg.kanji { kanji(i + 1) } else { "${i + 1}" }
+            let mark = if a.tabs[i].bell { colors.list[3] } else if on { colors.accent } else { colors.list[8] }
+            let px = (l.x + x * c.w).to_i64()
+            if on {
+                a.r.box(px, y, cells * c.w, l.bar_h - line, mix_rgb(colors.bg, colors.fg, 0.07), 255)
+                a.r.box(px, y + (l.bar_h - line).to_i64(), cells * c.w, line, colors.accent, 255)
+            }
+            let text_y = y + ((l.bar_h - line - c.h) / 2).to_i64()
+            let n = a.r.label(px + c.w.to_i64(), text_y, number, mark, true, 6)
+            let title = a.title_of(i)
+            let _ = a.r.label(px + ((n + 2) * c.w).to_i64(), text_y, title, if on { colors.fg } else { mix_rgb(colors.bg, colors.fg, 0.55) }, false, cells.saturating_sub(n + 3))
+        }
+    }
+    if a.menu == .Search {
+        let text = if a.query.is_empty() { "search" } else { a.query.clone() }
+        let found = a.tabs[a.at].select.on || a.query.is_empty()
+        let width = std.num.min(std.num.max(text_cells(text) + 4, 26), l.cols)
+        a.panel(l.cols - width, 0, width, 1, colors)
+        let at = a.panel_at(l.cols - width, 0)
+        let ink = if a.query.is_empty() { colors.list[8] } else if found { colors.fg } else { colors.list[1] }
+        let _ = a.r.label(at.0, at.1, text, ink, false, width - 2)
+        a.r.box(at.0 + ((if a.query.is_empty() { 0 } else { text_cells(text) }) * c.w).to_i64(), at.1, line * 2, c.h, colors.accent, 255)
+    } else if a.menu != .None { a.draw_list(colors) }
+    if a.toast_until > 0.0 {
+        let width = std.num.min(text_cells(a.toast) + 2, l.cols)
+        let x = l.cols - width
+        let y = l.rows - 1
+        a.panel(x, y, width, 1, colors)
+        let at = a.panel_at(x, y)
+        let _ = a.r.label(at.0, at.1, a.toast, colors.fg, false, width - 1)
+    }
+}
+
+/// The first cell of the text in a panel.
+priv fn App.panel_at(a: App, col: u64, row: u64) -> (i64, i64) {
+    let c = a.r.fonts.cell
+    ((a.l.x + col * c.w + c.w).to_i64(), (a.l.y + row * c.h).to_i64())
+}
+
+/// Draw a box with a border around some cells.
+priv fn App.panel(mut a: App, col: u64, row: u64, cols: u64, rows: u64, colors: Colors) {
+    let c = a.r.fonts.cell
+    let line = std.num.max(std.f32.round(a.scale * 1.5).to_i64(), 1)
+    let air = (c.h / 4).to_i64()
+    let x = (a.l.x + col * c.w).to_i64()
+    let y = (a.l.y + row * c.h).to_i64()
+    // The box moves into the screen at the edges.
+    let w = cols * c.w
+    let h = rows * c.h + 2 * air.to_u64()
+    a.r.box(x - line, y - air - line, w + 2 * line.to_u64(), h + 2 * line.to_u64(), colors.accent, 255)
+    a.r.box(x, y - air, w, h, colors.bg, 255)
+}
+
+priv fn App.draw_list(mut a: App, colors: Colors) needs { Host } {
+    let l = a.l
+    let c = a.r.fonts.cell
+    let list = a.matches()
+    let label_w: u64 = 0
+    let note_w: u64 = 0
+    for item in a.items { label_w = std.num.max(label_w, text_cells(item.label)); note_w = std.num.max(note_w, text_cells(item.note)) }
+    label_w = std.num.min(label_w, 36)
+    let width = std.num.min(label_w + note_w + 5, l.cols.saturating_sub(2))
+    if width < 12 || l.rows < 5 { return }
+    let shown = std.num.min(std.num.max(list.len(), 1), l.rows.saturating_sub(4))
+    let col = (l.cols - width) / 2
+    let row = (l.rows - shown - 2) / 2
+    a.panel(col, row, width, shown + 2, colors)
+    let at = a.panel_at(col, row)
+    let muted = mix_rgb(colors.bg, colors.fg, 0.50)
+    let title = match a.menu { .Shaders => "Shader", .Backgrounds => "Background", _ => "Keys" }
+    let head = if a.query.is_empty() { title.clone() } else { a.query.clone() }
+    let _ = a.r.label(at.0, at.1, head, if a.query.is_empty() { colors.accent } else { colors.fg }, true, width - 2)
+    if !a.query.is_empty() { a.r.box(at.0 + (text_cells(head) * c.w).to_i64(), at.1, std.num.max(c.w / 6, 1), c.h, colors.accent, 255) }
+    let now: u64 = 0
+    for i in 0..list.len() { if list[i] == a.picked { now = i } }
+    let first = if now >= shown { now + 1 - shown } else { 0 }
+    for k in 0..std.num.min(shown, list.len()) {
+        let i = list[first + k]
+        let y = at.1 + ((k + 2) * c.h).to_i64()
+        let on = i == a.picked && a.menu != .Help
+        if on { a.r.box(at.0 - c.w.to_i64(), y, width * c.w, c.h, colors.select_bg, 255) }
+        let item = Item { label: a.items[i].label.clone(), note: a.items[i].note.clone(), value: "" }
+        let _ = a.r.label(at.0, y, item.label, if on { colors.accent } else { colors.fg }, on, label_w)
+        let _ = a.r.label(at.0 + ((label_w + 2) * c.w).to_i64(), y, item.note, if on { colors.select_fg } else { muted }, false, width.saturating_sub(label_w + 4))
+    }
+}
+
+/// The first column and the width of a tab in the bar.
+priv fn App.tab_box(a: App, i: u64) -> (u64, u64) {
+    let n = a.tabs.len()
+    let most = std.num.clamp(a.l.cols / std.num.max(n, 1), 5, 30)
+    let x: u64 = 0
+    for k in 0..i + 1 {
+        let number = if a.cfg.kanji { text_cells(kanji(k + 1)) } else { text_cells("${k + 1}") }
+        let w = std.num.min(number + 3 + std.num.max(text_cells(a.title_of(k)), 1), most)
+        if k == i { return (x, w) }
+        x += w
+    }
+    (x, 1)
+}
+
+// ---- The mouse ----
+
+/// The place of the pointer: the column, the row, and the pixel in the text. Each value is inside the text.
+priv fn App.cell_under(a: App) -> (u64, u64, u64, u64) {
+    let (x, y) = a.r.unbend(a.l, a.cfg.curve, a.mx - a.l.sx.to_f32(), a.my - a.l.sy.to_f32())
+    let c = a.r.fonts.cell
+    let px = std.f32.clamp(x - a.l.x.to_f32(), 0.0, (a.l.cols * c.w).to_f32() - 1.0).to_u64()
+    let py = std.f32.clamp(y - a.l.y.to_f32(), 0.0, (a.l.rows * c.h).to_f32() - 1.0).to_u64()
+    (px / c.w, py / c.h, px, py)
+}
+
+/// The tab under the pointer.
+priv fn App.tab_under(a: App) -> Option<u64> {
+    if a.l.bar_h == 0 { return .None }
+    let (x, y) = a.r.unbend(a.l, a.cfg.curve, a.mx - a.l.sx.to_f32(), a.my - a.l.sy.to_f32())
+    if y < a.l.bar_y.to_f32() || y >= (a.l.bar_y + a.l.bar_h).to_f32() { return .None }
+    let col = std.f32.max(x - a.l.x.to_f32(), 0.0).to_u64() / a.r.fonts.cell.w
+    for i in 0..a.tabs.len() { let (from, w) = a.tab_box(i); if col >= from && col < from + w { return .Some(i) } }
+    .Some(a.tabs.len())
+}
+
+priv fn App.point(a: App) -> Point {
+    let (col, row, _, _) = a.cell_under()
+    Point { row: a.tabs[a.at].term.shown_top() + row, col }
+}
+
+priv fn App.report(mut a: App, button: u32, press: bool, moved: bool, mods: u32) -> bool needs { Host } {
+    let (x, y, px, py) = a.cell_under()
+    let out = std.bytes.Bytes.new()
+    let done = encode_mouse(Mouse { button, press, motion: moved, mods, x, y, px, py }, a.tabs[a.at].term.modes, mut out)
+    a.send(out)
+    done
+}
+
+priv fn App.motion(mut a: App, e: Event) needs { Host } {
+    a.mx = e.x
+    a.my = e.y
+    let (col, row, _, _) = a.cell_under()
+    let same = a.last_cell[0] == col && a.last_cell[1] == row
+    a.last_cell = [col, row]
+    let i = a.at
+    if a.drag {
+        let x0 = a.click_at[0]
+        let y0 = a.click_at[1]
+        let far = std.f32.abs(e.x - x0) + std.f32.abs(e.y - y0) > a.r.fonts.cell.w.to_f32() * 0.5
+        if a.tabs[i].select.on || far { a.tabs[i].select.on = true; a.tabs[i].select.to = a.point(); a.dirty = true }
+        // The text scrolls while the pointer is above or below it.
+        let y = a.my - a.l.sy.to_f32() - a.l.y.to_f32()
+        a.drag_scroll = if y < 0.0 { 1 } else if y > (a.l.rows * a.r.fonts.cell.h).to_f32() { -1 } else { 0 }
+        return
+    }
+    let modes = a.tabs[i].term.modes
+    if modes.mouse >= 1002 && e.mods & SHIFT == 0 && a.tab_under() is .None {
+        if !same || modes.mouse_format == 1016 { let _ = a.report(a.held, true, true, e.mods) }
+    }
+    a.look_at_link(e.mods)
+    a.set_pointer()
+}
+
+/// With Ctrl, underline the link below the pointer.
+priv fn App.look_at_link(mut a: App, mods: u32) {
+    let had = a.hover is .Some(_)
+    a.link = ""
+    a.hover = .None
+    if mods & CTRL != 0 && a.tab_under() is .None {
+        if a.tabs[a.at].term.link_at(a.point()) is .Some(hit) { a.link = hit.uri.clone(); a.hover = .Some(hit.range); a.dirty = true }
+    }
+    if had { a.dirty = true }
+}
+
+priv fn App.set_pointer(a: App) needs { Host } {
+    let names = ["", "default", "context-menu", "help", "pointer", "progress", "wait", "cell", "crosshair", "text", "vertical-text", "alias", "copy", "move", "no-drop", "not-allowed", "grab", "grabbing", "e-resize", "n-resize", "ne-resize", "nw-resize", "s-resize", "se-resize", "sw-resize", "w-resize", "ew-resize", "ns-resize", "nesw-resize", "nwse-resize", "col-resize", "row-resize", "all-scroll", "zoom-in", "zoom-out"]
+    let shape: u32 = if a.tabs[a.at].term.modes.mouse != 0 { 1 } else { 9 }
+    if !a.shape.is_empty() { for i in 1..names.len() { if names[i] == a.shape { shape = i.to_u32() } } }
+    if a.tab_under() is .Some(_) { shape = 1 }
+    if !a.link.is_empty() { shape = 4 }
+    Sys.pointer(shape)
+}
+
+priv fn App.button(mut a: App, e: Event) needs { Host, std.sys.Fs } {
+    a.mx = e.x
+    a.my = e.y
+    let press = e.b == 1
+    let i = a.at
+    if press && a.menu != .None && a.menu != .Search { a.close_menu(true); return }
+    if press { if a.tab_under() is .Some(n) {
+        if e.a == 0 { if n < a.tabs.len() { a.go_tab(n) } else { a.act(.NewTab) } }
+        else if e.a == 1 && n < a.tabs.len() { a.drop_tab(n) }
+        return
+    } }
+    let mouse = a.tabs[i].term.modes.mouse
+    if mouse != 0 && e.mods & SHIFT == 0 && !a.drag && !(e.mods & CTRL != 0 && !a.link.is_empty()) {
+        a.held = if press { e.a } else { 3 }
+        let _ = a.report(e.a, press, false, e.mods)
+        return
+    }
+    if e.a == 0 && press {
+        if e.mods & CTRL != 0 && !a.link.is_empty() { a.open_link(); return }
+        let x0 = a.click_at[0]
+        let y0 = a.click_at[1]
+        let near = std.f32.abs(e.x - x0) + std.f32.abs(e.y - y0) < a.r.fonts.cell.h.to_f32()
+        a.clicks = if near && e.c.wrapping_sub(a.click_time) < 400 { a.clicks % 3 + 1 } else { 1 }
+        a.click_at = [e.x, e.y]
+        a.click_time = e.c
+        a.drag = true
+        let point = a.point()
+        if e.mods & SHIFT != 0 && a.tabs[i].select.on && a.clicks == 1 { a.tabs[i].select.to = point }
+        else {
+            let kind: SelectKind = if a.clicks == 2 { .Words } else if a.clicks == 3 { .Rows } else if e.mods & (CTRL | ALT) != 0 { .Box } else { .Cells }
+            a.tabs[i].select = Selection { on: a.clicks > 1, kind, from: point, to: point }
+        }
+        a.dirty = true
+    } else if e.a == 0 {
+        a.drag = false
+        a.drag_scroll = 0
+        if a.selected() is .Some(text) { if !text.is_empty() { Sys.copy(text, true); if a.cfg.copy_on_select { Sys.copy(text, false) } } }
+    } else if e.a == 1 && press { let _ = Sys.paste(true) }
+}
+
+priv fn App.open_link(mut a: App) needs { Host } {
+    // Only a link with a known kind goes to the desktop.
+    for kind in ["http://", "https://", "file://", "ftp://", "mailto:", "ssh://", "git://", "gemini://", "magnet:", "tel:"] {
+        if a.link.starts_with(kind) { let _ = Sys.launch("xdg-open\0${a.link}\0", ""); return }
+    }
+    a.say("Kaiju does not open this kind of link")
+}
+
+priv fn App.scroll(mut a: App, e: Event) needs { Host } {
+    let i = a.at
+    let cell = a.r.fonts.cell.h.to_f32()
+    let by = if e.a == 1 { 3.0 * a.cfg.scroll_speed } else { a.cfg.scroll_speed / cell }
+    if a.tab_under() is .Some(_) {
+        if e.a == 1 { let n = a.tabs.len(); a.go_tab(if e.y > 0.0 { (i + 1) % n } else { (i + n - 1) % n }) }
+        return
+    }
+    a.wheel += e.y * by
+    a.wheel_x += e.x * by
+    let lines = std.f32.trunc(a.wheel).to_i64()
+    let side = std.f32.trunc(a.wheel_x).to_i64()
+    a.wheel -= lines.to_f32()
+    a.wheel_x -= side.to_f32()
+    let modes = a.tabs[i].term.modes
+    let n = std.num.min((if lines < 0 { -lines } else { lines }), 60)
+    if modes.mouse != 0 && e.mods & SHIFT == 0 {
+        // A program gets one event for each step of the wheel.
+        let events = if e.a == 1 { std.num.max(std.f32.round(std.f32.abs(e.y)).to_i64(), if e.y != 0.0 { 1 } else { 0 }) } else { n }
+        for _ in 0..events { let _ = a.report(if e.y < 0.0 { 64 } else { 65 }, true, false, e.mods) }
+        for _ in 0..std.num.min(if side < 0 { -side } else { side }, 20) { let _ = a.report(if side < 0 { 66 } else { 67 }, true, false, e.mods) }
+        return
+    }
+    if lines == 0 { return }
+    if a.tabs[i].term.on_alt {
+        if !modes.alt_scroll { return }
+        let key = Key { sym: if lines < 0 { 0xff52 } else { 0xff54 } }
+        let out = std.bytes.Bytes.new()
+        for _ in 0..n { encode_key(key, modes, 0, mut out) }
+        a.send(out)
+        return
+    }
+    a.tabs[i].term.scroll_view(-lines)
+    a.dirty = true
+}
+
+// ---- Events ----
+
+priv fn App.key(mut a: App, k: Key, code: u32) needs { Host, std.sys.Fs } {
+    if k.action == 0 {
+        for i in 0..a.swallow.len() { if a.swallow[i] == code { let _ = a.swallow.swap_remove(i) ?? 0; return } }
+    }
+    let mods = k.mods & (SHIFT | ALT | CTRL | SUPER)
+    if k.action != 0 {
+        let us = if sym_char(k.plain) >= 128 { k.us } else { 0 }
+        let found: Option<u64> = .None
+        for i in 0..a.cfg.keys.len() {
+            let b = a.cfg.keys[i].sym
+            if a.cfg.keys[i].mods == mods && (b == k.plain || b == k.sym || (us != 0 && b == us)) { found = .Some(i) }
+        }
+        if found is .Some(i) {
+            let menu_only = a.menu != .None && !(a.cfg.keys[i].name == "shaders" || a.cfg.keys[i].name == "backgrounds" || a.cfg.keys[i].name == "search" || a.cfg.keys[i].name == "help")
+            if !menu_only {
+                if k.action == 1 { a.swallow.push(code) }
+                if a.cfg.keys[i].action is .Copy && !a.tabs[a.at].select.on { return }
+                let action = a.cfg.keys[i].action.clone()
+                a.act(action)
+                return
+            }
+        }
+    }
+    if a.menu != .None {
+        if k.action == 1 { a.swallow.push(code) }
+        a.menu_key(k)
+        return
+    }
+    let i = a.at
+    if a.tabs[i].ended { if k.action == 1 && (k.sym == 0xff0d || k.sym == 0xff1b) { a.drop_tab(i) }; return }
+    let out = std.bytes.Bytes.new()
+    encode_key(k, a.tabs[i].term.modes, a.tabs[i].term.kitty.now(), mut out)
+    if out.is_empty() { return }
+    if k.action != 0 && !is_modifier(k.sym) { a.typed() }
+    a.send(out)
+}
+
+priv fn App.event(mut a: App, e: Event) needs { Host, std.sys.Fs } {
+    let text: Vec<u8> = []
+    if e.text_len > 0 && e.kind != EV_PICTURE { text = Vec.filled(e.text_len.to_u64(), 0u8); Sys.text(mut text) }
+    match e.kind {
+        EV_CLOSE => { a.quit = true }
+        EV_RESIZE => {
+            a.w = std.num.max(e.a.to_u64(), 1)
+            a.h = std.num.max(e.b.to_u64(), 1)
+            a.fullscreen = e.d != 0
+            let scale = e.c.to_f32() / 120.0
+            if scale != a.scale { a.scale = scale; a.new_font(false) } else { a.arrange() }
+        }
+        EV_FOCUS => {
+            a.focus = e.a == 1
+            if !a.focus { a.swallow.clear() }
+            a.tell_focus(a.focus)
+            a.dirty = true
+        }
+        EV_KEY => a.key(Key { sym: e.b, plain: e.c, us: e.d, mods: e.mods, action: e.a, text: std.text.from_utf8_lossy(text) }, e.extra)
+        EV_MOTION => a.motion(e)
+        EV_BUTTON => a.button(e)
+        EV_SCROLL => a.scroll(e)
+        EV_LEAVE => { a.look_at_link(0) }
+        EV_PASTE => {
+            if a.asked {
+                a.asked = false
+                a.send("\x1b]52;c;${base64_encode(text)}\x1b\\")
+            } else if a.menu != .None { a.query.push(std.text.from_utf8_lossy(text).replace("\n", " ")); a.query_changed() }
+            else { a.paste(text) }
+        }
+        EV_PREEDIT => { let now = std.text.from_utf8_lossy(text); if now != a.preedit { a.preedit = now; a.dirty = true } }
+        EV_COMMIT => { if a.menu != .None { a.query.push(std.text.from_utf8_lossy(text)); a.query_changed() } else { a.typed(); a.send(text) } }
+        EV_DROP => { let words = shell_words(std.text.from_utf8_lossy(text)); a.paste(words) }
+        EV_CHANGED | EV_RELOAD => { a.reload_at = Sys.now() + 0.08 }
+        EV_PICTURE => {
+            if e.c == a.picture_tag {
+                if e.d == 1 {
+                    if a.r.picture == 0 { Gl.new_textures(1, mut a.r.picture) }
+                    Sys.picture_texture(a.r.picture, e.a, e.b)
+                    a.r.picture_w = e.a.to_u64()
+                    a.r.picture_h = e.b.to_u64()
+                } else { a.r.picture_w = 0; a.say("Kaiju cannot read ${a.background_path}") }
+                a.r.new_back()
+                a.dirty = true
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Read the settings and the theme again, and change only what is different.
+priv fn App.reload(mut a: App) needs { Host, std.sys.Fs } {
+    let old = std.mem.replace(mut a.cfg, load_config(a.paths, a.start))
+    if a.menu == .Shaders || a.menu == .Backgrounds { a.menu = .None }
+    a.theme = load_theme(a.paths, a.cfg)
+    for i in 0..a.tabs.len() {
+        a.tabs[i].term.set_theme(a.theme)
+        if a.tabs[i].term.modes.scheme { a.tabs[i].term.report_scheme() }
+        a.tabs[i].term.shape_default = a.cfg.cursor
+        a.tabs[i].term.blink_default = a.cfg.blink
+    }
+    a.r.looks = load_looks(a.paths, a.cfg)
+    let name = a.cfg.shader.clone()
+    let same = a.r.look < a.r.looks.len() && a.r.looks[a.r.look].name == name
+    if !same || old.trail != a.cfg.trail || !is_built_in(name) { if !a.use_shader(name) { if a.r.look >= a.r.looks.len() { let _ = a.use_shader("kaiju") } } }
+    if a.cfg.opacity != old.opacity { a.see_through = false }
+    let background = a.cfg.background.clone()
+    a.use_background(background)
+    a.new_font(true)
+    a.show_opacity()
+    if !a.cfg.problems.is_empty() { a.say(a.cfg.problems[0]) }
+}
+
+priv fn is_built_in(name: str) -> bool {
+    for look in looks() { if look.name == name { return true } }
+    false
+}
+
+/// Do what the program of a tab asked for.
+priv fn App.answer(mut a: App, i: u64) needs { Host } {
+    let events = std.mem.take(mut a.tabs[i].term.events)
+    for event in events {
+        match event {
+            .Title(_) => { if i == a.at { a.show_title() }; if a.l.bar_h > 0 { a.dirty = true } }
+            .Folder(_) => { if a.l.bar_h > 0 { a.dirty = true } }
+            .Bell => {
+                if i != a.at { a.tabs[i].bell = true; a.dirty = true }
+                if !a.focus && a.cfg.bell_urgent { Sys.urgent() }
+            }
+            .Copy { text, primary } => Sys.copy(text, primary)
+            .AskPaste { .. } => { if a.cfg.clipboard_read && i == a.at { a.asked = Sys.paste(false) } }
+            .Notify { title, body } => { let _ = Sys.launch("notify-send\0--app-name=kaiju\0--\0${if title.is_empty() { "kaiju" } else { title.clone() }}\0$body\0", "") }
+            .Pointer(name) => { a.shape = name.clone(); if i == a.at { a.set_pointer() } }
+            .Colors => { a.r.new_back(); a.dirty = true }
+            .Size { .. } => {}
+        }
+    }
+    if !a.tabs[i].term.reply.is_empty() {
+        let reply = std.mem.take(mut a.tabs[i].term.reply)
+        a.tabs[i].out.push_bytes(reply)
+        a.flush(i)
+    }
+}
+
+/// Read the output of a program. Return true when there can be more.
+priv fn App.pull(mut a: App, i: u64, mut buffer: Vec<u8>) -> bool needs { Host, std.sys.Fs } {
+    let n = Sys.read(a.tabs[i].pty, mut buffer)
+    if n <= 0 { return false }
+    let n = n.to_u64()
+    let was = a.tabs[i].term.modes.sync
+    let top = a.tabs[i].term.shown_top()
+    let view = a.tabs[i].term.view
+    feed_all(mut a.tabs[i].term, buffer[..n])
+    // The text that the user reads does not move while new text comes.
+    if view > 0 && a.tabs[i].term.view > 0 {
+        let now = a.tabs[i].term.shown_top()
+        if now > top { a.tabs[i].term.scroll_view((now - top).to_i64()) }
+    }
+    if a.tabs[i].term.modes.sync && !was { a.tabs[i].synced = Sys.now() }
+    a.answer(i)
+    if i == a.at { a.dirty = true }
+    n == buffer.len()
+}
+
+/// Close the tabs of the programs that ended.
+priv fn App.reap(mut a: App, mut buffer: Vec<u8>) needs { Host, std.sys.Fs } {
+    let i: u64 = 0
+    while i < a.tabs.len() {
+        if a.tabs[i].ended { i += 1; continue }
+        let status = Sys.child_status(a.tabs[i].child)
+        if status < 0 { i += 1; continue }
+        for _ in 0..64u32 { if !a.pull(i, mut buffer) { break } }
+        a.tabs[i].child = 0
+        a.code = status
+        let short = status == 127 && Sys.now() - a.tabs[i].started < 2.0
+        if a.start.hold || short {
+            a.tabs[i].ended = true
+            a.tabs[i].term.feed_str("\r\n\x1b[2mThe program ended with status $status. Press Enter to close.\x1b[0m")
+            a.dirty = true
+            i += 1
+        } else { a.drop_tab(i) }
+        if a.quit { return }
+    }
+}
+
+// ---- The loop ----
+
+/// The time of the next frame of the animation, or 0 when the picture stands still.
+priv fn App.next_frame(a: App, now: f64) -> f64 {
+    let look = a.r.looks[a.r.look]
+    let opening = now - a.began < 1.5 && look.fps > 0.0
+    let moving = a.cfg.trail && now - a.last_change < 0.3
+    let fading = look.fade && now - a.last_change < 1.2
+    if opening || moving || fading { return a.last_frame + 1.0 / 120.0 }
+    let on = match a.cfg.animation { .Always => true, .Auto => a.focus, .Never => false }
+    if !on || look.fps <= 0.0 { return 0.0 }
+    a.last_frame + 1.0 / std.f32.min(look.fps, a.cfg.fps).to_f64()
+}
+
+priv fn App.cursor_shown(a: App, now: f64) -> bool {
+    !(a.tabs[a.at].term.blink && a.focus && (now * 1.66).to_u64() % 2 == 1 && now - a.last_change > 0.5)
+}
+
+priv fn App.scene(a: App, now: f64) -> Scene {
+    let tab = a.tabs[a.at]
+    Scene {
+        focus: a.focus
+        select: tab.term.range_of(tab.select)
+        hover: a.hover
+        preedit: a.preedit.clone()
+        cursor_on: a.cursor_shown(now)
+        time: (now - a.began).to_f32()
+        open: (now - a.began).to_f32()
+        delta: (now - a.last_frame).to_f32()
+    }
+}
+
+priv fn App.draw(mut a: App, now: f64) needs { Host } {
+    let i = a.at
+    let scene = a.scene(now)
+    let opacity = a.opacity()
+    if a.dirty || a.blink_dirty {
+        a.draw_ui()
+        a.r.content(mut a.tabs[i].term, scene, a.l, a.cfg, opacity)
+        if a.dirty { a.last_change = now }
+        a.blink_on = scene.cursor_on
+        a.dirty = false
+        a.blink_dirty = false
+        let c = a.r.cursor
+        Sys.input_at((a.l.sx.to_f32() + c[0]).to_i32(), (a.l.sy.to_f32() + a.l.sh.to_f32() - c[1] - c[3]).to_i32(), c[2].to_i32(), c[3].to_i32())
+    }
+    a.r.fade_step(a.tabs[i].term, a.l, std.f32.min(scene.delta, 0.1))
+    a.r.present(a.tabs[i].term, scene, a.l, a.cfg, opacity, 0)
+    a.last_frame = now
+}
+
+priv fn App.run(mut a: App) needs { Host, std.sys.Fs } {
+    let buffer: Vec<u8> = Vec.filled(1 << 20, 0u8)
+    let event = Event {}
+    while !a.quit {
+        let now = Sys.now()
+        // A program can hold the picture for a short time while it draws.
+        let held = a.tabs[a.at].term.modes.sync && now - a.tabs[a.at].synced < 0.15
+        let next = a.next_frame(now)
+        let due = ((a.dirty || a.blink_dirty) && !held) || (next > 0.0 && now >= next)
+        if due && Sys.frame_ready() { a.draw(now); Sys.swap() }
+
+        let wake: f64 = 1.0e18
+        if held && a.dirty { wake = a.tabs[a.at].synced + 0.15 }
+        let next = a.next_frame(now)
+        if next > 0.0 && Sys.frame_ready() { wake = std.f64.min(wake, next) }
+        if a.toast_until > 0.0 { wake = std.f64.min(wake, a.toast_until) }
+        if a.reload_at > 0.0 { wake = std.f64.min(wake, a.reload_at) }
+        if a.drag_scroll != 0 { wake = std.f64.min(wake, a.drag_at) }
+        if a.tabs[a.at].term.blink && a.focus { wake = std.f64.min(wake, now + 0.3) }
+        let timeout: i32 = if wake > 1.0e17 { -1 } else { std.f64.ceil(std.f64.clamp((wake - now) * 1000.0, 0.0, 60000.0)).to_i32() }
+
+        let ptys = Vec.from_fn(a.tabs.len()) { i => Pty { fd: if a.tabs[i].ended { -1 } else { a.tabs[i].pty }, want_write: if a.tabs[i].out.is_empty() { 0 } else { 1 } } }
+        let bits = Sys.wait(mut ptys, timeout)
+        if bits & 2 != 0 { a.lost = true; return }
+        // Read before the keys, because a key can close a tab and move the others.
+        for i in 0..ptys.len() {
+            if ptys[i].ready & 2 != 0 { a.flush(i) }
+            if ptys[i].ready & 5 != 0 {
+                // Collect what comes now, but let the window draw between long outputs.
+                let end = Sys.now() + 0.005
+                while a.pull(i, mut buffer) { if Sys.now() > end { break } }
+            }
+        }
+        while Sys.next(mut event) { a.event(event); if a.quit { return } }
+        if bits & 1 != 0 { a.reap(mut buffer) }
+        if a.quit { return }
+        let now = Sys.now()
+        if a.toast_until > 0.0 && now >= a.toast_until { a.toast_until = 0.0; a.dirty = true }
+        if a.reload_at > 0.0 && now >= a.reload_at { a.reload_at = 0.0; a.reload() }
+        if a.tabs[a.at].term.blink && a.focus && a.cursor_shown(now) != a.blink_on { a.blink_dirty = true }
+        if a.drag_scroll != 0 && now >= a.drag_at {
+            a.tabs[a.at].term.scroll_view(a.drag_scroll)
+            a.tabs[a.at].select.to = a.point()
+            a.drag_at = now + 0.03
+            a.dirty = true
+        }
+    }
+}
+
+/// Open the window and run until all tabs are closed. Return the exit status, or a message.
+pub fn start_app(move start: Start, shot: Option<Shot>) -> Result<u8, str> needs { Host, std.sys.Fs, std.sys.Env } {
+    Sys.start()
+    let paths = Paths.new(start.config)
+    let cfg = load_config(paths, start)
+    let theme = load_theme(paths, cfg)
+    let title = if start.title.is_empty() { "kaiju" } else { start.title.clone() }
+    let (w, h, units): (i32, i32, u32) = (0, 0, 120)
+    let problem = if shot is .Some(s) { Sys.open_offscreen(s.w, s.h, s.scale) } else {
+        if !Sys.connect() { return .Err("Kaiju cannot connect to a Wayland compositor. It does not run on X11.") }
+        Sys.open(title, start.app_id, 0, 0)
+    }
+    if problem != 0 { return .Err("Kaiju cannot open a window with OpenGL 3.3. Step $problem failed.") }
+    Sys.size(mut w, mut h, mut units)
+    let scale = units.to_f32() / 120.0
+    let fonts = Fonts.new(cfg.font, font_pixels(cfg.size, scale), cfg.line_height, false)
+    if fonts is .None { return .Err("The system has no font `${cfg.font}`.") }
+    let .Some(fonts) = move fonts else { return .Err("The system has no font.") }
+    let list = load_looks(paths, cfg)
+    let renderer = match Renderer.new(move fonts, move list) { .Ok(r) => r, .Err(log) => return .Err("The graphics driver does not accept a shader: $log") }
+    let a = App {
+        start, cfg, theme, paths, r: renderer, tabs: [], swallow: [], items: []
+        w: w.to_u64(), h: h.to_u64(), scale, focus: shot is .Some(_), began: Sys.now()
+    }
+    a.l = place(a.cfg, a.r.fonts.cell, a.w, a.h, a.scale, a.has_bar())
+    let folder = expand(a.paths, a.start.folder)
+    if !a.open_tab(folder, true) { return .Err("The system has no free PTY.") }
+    let name = a.cfg.shader.clone()
+    if !a.use_shader(name) { let _ = a.use_shader("kaiju") }
+    let background = a.cfg.background.clone()
+    a.use_background(background)
+    a.show_opacity()
+    if !a.cfg.problems.is_empty() { a.say(a.cfg.problems[0]); a.toast_until += 4.0 }
+    if shot is .Some(s) { return a.take(s) }
+    // The first start writes a file with all settings and their default values.
+    if a.start.config.is_empty() && read_file(a.paths.config) is .None { let _ = write_config(a.paths, EXAMPLE) }
+    for dir in [config_folder(a.paths), "${a.paths.config_dir}/shaders", a.paths.omarchy.clone(), "${a.paths.home}/.config/fontconfig"] { Sys.watch(dir) }
+    a.run()
+    for tab in a.tabs { Sys.hangup(tab.child) }
+    if a.lost { return .Err("The connection to the compositor ended.") }
+    Sys.close()
+    .Ok((a.code & 255).to_u8())
+}
+
+/// A picture without a window: what to type, how long to wait and where to write the PNG file.
+pub struct Shot { pub path: str, pub w: i32 = 1440, pub h: i32 = 900, pub scale: u32 = 240, pub wait: f64 = 1.0, pub time: f64 = 3.0, pub keys: Vec<str>, pub text: bool = false }
+
+priv fn App.take(mut a: App, s: Shot) -> Result<u8, str> needs { Host, std.sys.Fs } {
+    let buffer: Vec<u8> = Vec.filled(1 << 20, 0u8)
+    let event = Event {}
+    let start = Sys.now()
+    let sent: u64 = 0
+    while Sys.now() - start < s.wait && !a.quit {
+        let ptys = Vec.from_fn(a.tabs.len()) { i => Pty { fd: if a.tabs[i].ended { -1 } else { a.tabs[i].pty } } }
+        let bits = Sys.wait(mut ptys, 10)
+        for i in 0..ptys.len() { if ptys[i].ready & 1 != 0 { while a.pull(i, mut buffer) {} } }
+        while Sys.next(mut event) { a.event(event) }
+        if bits & 1 != 0 { a.start.hold = true; a.reap(mut buffer) }
+        // The keys come at equal times in the first 60% of the wait.
+        if sent < s.keys.len() && Sys.now() - start > s.wait * 0.6 * (sent + 1).to_f64() / (s.keys.len() + 1).to_f64() {
+            let key = s.keys[sent].clone()
+            sent += 1
+            if key.starts_with("@") { if parse_action(key[1..]) is .Some(action) { a.act(action) } }
+            else if key.starts_with("menu:") { a.query = key[5..].clone(); a.query_changed() }
+            else { a.send(unescape(key)) }
+        }
+    }
+    if s.text { return .Err(a.tabs[a.at].term.screen_text()) }
+    let target = Target {}
+    let _ = target.fit(a.w, a.h, 0x8058, false)
+    a.dirty = true
+    a.toast_until = if a.toast_until > Sys.now() { a.toast_until } else { 0.0 }
+    let now = a.began + s.time
+    a.last_frame = now - 0.033
+    let i = a.at
+    let scene = a.scene(now)
+    a.draw_ui()
+    let opacity = a.opacity()
+    a.r.content(mut a.tabs[i].term, scene, a.l, a.cfg, opacity)
+    a.r.fade_step(a.tabs[i].term, a.l, 0.03)
+    a.r.present(a.tabs[i].term, scene, a.l, a.cfg, opacity, target.frame)
+    let pixels: Vec<u8> = Vec.filled(a.w * a.h * 4, 0u8)
+    Gl.read(0, 0, a.w.to_i32(), a.h.to_i32(), 0x1908, 0x1401, mut pixels)
+    for tab in a.tabs { Sys.hangup(tab.child) }
+    if !Sys.save_png(s.path, a.w.to_u32(), a.h.to_u32(), pixels) { return .Err("Kaiju cannot write ${s.path}") }
+    .Ok(0)
+}
+
+test "the numbers of the tabs" {
+    assert kanji(1) == "一" && kanji(9) == "九" && kanji(10) == "十" && kanji(11) == "十一" && kanji(20) == "二十" && kanji(42) == "四十二"
+}
+
+test "the parts of the window" {
+    let c = Config.new()
+    let cell = Cell { w: 10, h: 20 }
+    let l = place(c, cell, 1000, 600, 1.0, false)
+    assert l.cols == 97 && l.rows == 28 && l.x == 15 && l.y == 20
+    c.margin = [10.0, 20.0, 30.0, 40.0]
+    c.padding = [0.0; 4]
+    let l = place(c, cell, 1000, 600, 1.0, true)
+    assert l.sx == 40 && l.sy == 10 && l.sw == 940 && l.sh == 560
+    assert l.cols == 94 && l.bar_h == 32 && l.rows == 26 && l.y == 36
+    let l = place(c, cell, 1, 1, 2.0, true)
+    assert l.cols == 2 && l.rows == 1
+}
+
+test "dropped files become words for the shell" {
+    assert shell_words("file:///tmp/a%20b\r\nfile:///tmp/it's\r\n") == "'/tmp/a b' '/tmp/it'\\''s'"
+}
+
+test "a tab shows the folder of a shell title" {
+    assert short_title("me@host:~/Code") == "~/Code"
+    assert short_title("me@host: ~/Code") == "~/Code"
+    assert short_title("nvim a@b.c") == "nvim a@b.c"
+    assert short_title("vim: a@b:c") == "vim: a@b:c"
+    assert short_title("btop") == "btop"
+}
+
+test "the help puts keys with the same action on one row" {
+    let list = key_list(Config.new().keys)
+    let copy = false
+    let tabs: u64 = 0
+    for item in list {
+        if item.note == "copy" { copy = item.label == "ctrl+shift+c, ctrl+insert" }
+        if item.note.starts_with("tab-") { tabs += 1 }
+    }
+    assert copy && tabs == 1
+}

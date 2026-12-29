@@ -1,0 +1,481 @@
+/// The settings of the user, from `~/.config/kaiju/config`. Each line is `key = value`, and `#` starts a comment.
+namespace kaiju
+
+@derive(Copy, Eq)
+pub enum When { Always, Auto, Never }
+
+/// What a key can do.
+pub enum Action {
+    None
+    Copy
+    Paste
+    PastePrimary
+    NewTab
+    CloseTab
+    NextTab
+    PreviousTab
+    MoveTab(i64)
+    Tab(u64)
+    NewWindow
+    Search
+    Shaders
+    NextShader(i64)
+    Backgrounds
+    NextBackground(i64)
+    Transparent
+    Opacity(f32)
+    Zoom(f32)
+    ZoomReset
+    Fullscreen
+    Scroll(i64)
+    ScrollPage(i64)
+    ScrollTop
+    ScrollBottom
+    Prompt(bool)
+    Clear
+    Help
+    Text(str)
+}
+
+pub struct Binding { pub mods: u32, pub sym: u32, pub action: Action, pub name: str }
+
+pub struct Config {
+    pub font: str = "monospace"
+    /// The size of the font in points.
+    pub size: f32 = 9.0
+    pub line_height: f32 = 1.0
+    pub ligatures: bool = true
+    /// The space between the edge of the screen and the text: top, right, bottom and left.
+    pub padding: [f32; 4] = [14.0; 4]
+    /// The space between the edge of the window and the screen: top, right, bottom and left.
+    pub margin: [f32; 4] = [0.0; 4]
+    /// Put the space that is left over on all sides of the text.
+    pub balance: bool = true
+    pub scrollback: u64 = 10000
+    pub theme: str = "omarchy"
+    pub shader: str = "kaiju"
+    pub glow: f32 = 1.0
+    pub curve: f32 = 1.0
+    pub lines: f32 = 1.0
+    pub noise: f32 = 1.0
+    pub animation: When = .Auto
+    pub fps: f32 = 30.0
+    pub opacity: f32 = 1.0
+    /// The opacity that the key for the transparent mode sets.
+    pub transparent: f32 = 0.82
+    pub background: str = "none"
+    /// How much the background color covers the picture, from 0 to 1.
+    pub dim: f32 = 0.72
+    pub blur: f32 = 0.0
+    pub tabs: When = .Auto
+    pub tabs_bottom: bool = false
+    pub kanji: bool = true
+    pub cursor: CursorShape = .Block
+    pub blink: bool = false
+    pub trail: bool = false
+    pub copy_on_select: bool = false
+    pub clipboard_read: bool = false
+    pub bell_urgent: bool = true
+    pub scroll_speed: f32 = 0.95
+    pub command: str = ""
+    /// Colors that replace the colors of the theme.
+    pub fixed: Vec<(str, u32)>
+    pub keys: Vec<Binding>
+    /// What is wrong in the file, one message for each line.
+    pub problems: Vec<str>
+}
+
+/// The keys that work without a file.
+priv const KEYS: str = "ctrl+shift+c=copy
+ctrl+insert=copy
+ctrl+shift+v=paste
+shift+insert=paste
+ctrl+shift+t=new-tab
+ctrl+shift+w=close-tab
+ctrl+tab=next-tab
+ctrl+shift+tab=previous-tab
+ctrl+page_down=next-tab
+ctrl+page_up=previous-tab
+ctrl+shift+page_down=move-tab-right
+ctrl+shift+page_up=move-tab-left
+ctrl+1=tab-1
+ctrl+2=tab-2
+ctrl+3=tab-3
+ctrl+4=tab-4
+ctrl+5=tab-5
+ctrl+6=tab-6
+ctrl+7=tab-7
+ctrl+8=tab-8
+ctrl+9=tab-9
+ctrl+shift+n=new-window
+ctrl+shift+f=search
+ctrl+shift+s=shaders
+ctrl+shift+period=next-shader
+ctrl+shift+comma=previous-shader
+ctrl+shift+b=backgrounds
+ctrl+shift+g=next-background
+ctrl+shift+o=transparent
+ctrl+shift+equal=font-larger
+ctrl+equal=font-larger
+ctrl+plus=font-larger
+ctrl+minus=font-smaller
+ctrl+0=font-reset
+f11=fullscreen
+shift+page_up=scroll-page-up
+shift+page_down=scroll-page-down
+shift+home=scroll-top
+shift+end=scroll-bottom
+ctrl+shift+up=previous-prompt
+ctrl+shift+down=next-prompt
+ctrl+shift+k=clear
+ctrl+shift+f1=help"
+
+/// The file that the first start writes. Each setting has its default value.
+pub const EXAMPLE: str = "# Settings of Kaiju. Remove the # in front of a line to change it.
+# Open windows follow when you save this file.
+
+# ---- Text ----
+# font = monospace
+# font-size = 9
+# line-height = 1
+# ligatures = true
+
+# ---- Space ----
+# One value for all sides, two for vertical and horizontal, or four for top, right, bottom and left.
+# `padding` is inside the glass. `margin` is around the glass.
+# padding = 14
+# margin = 0
+# padding-balance = true
+
+# ---- Shader ----
+# kaiju, phosphor, matrix, trinitron, plasma, vhs, hologram, neon, aurora, rain, paper or none.
+# A file from ~/.config/kaiju/shaders also works. Use its name without the extension.
+# shader = kaiju
+# shader-glow = 1
+# shader-curve = 1
+# shader-lines = 1
+# shader-noise = 1
+# `auto` stops the animation while the window has no focus. The other values are always and never.
+# animation = auto
+# animation-fps = 30
+
+# ---- Colors, transparency and background ----
+# `omarchy` follows the desktop theme. `kaiju` and a file with colors also work.
+# theme = omarchy
+# opacity = 1
+# transparent-opacity = 0.82
+# none, omarchy for the wallpaper of the desktop, or a PNG, JPEG or WebP file.
+# background-image = none
+# background-dim = 0.72
+# background-blur = 0
+
+# ---- Tabs ----
+# auto shows the bar with two or more tabs. The other values are always and never.
+# tabs = auto
+# tab-position = top
+# tab-numbers = kanji
+
+# ---- Cursor and mouse ----
+# block, beam or underline
+# cursor = block
+# cursor-blink = false
+# cursor-trail = false
+# scroll-speed = 0.95
+
+# ---- The rest ----
+# scrollback = 10000
+# copy-on-select = false
+# clipboard-read = false
+# bell-urgent = true
+# key = ctrl+shift+s=shaders
+"
+
+pub fn Config.new() -> Config {
+    let c = Config { fixed: [], keys: [], problems: [] }
+    for line in KEYS.split("\n") {
+        if parse_binding(line) is .Some(b) { c.keys.push(move b) }
+    }
+    c
+}
+
+pub fn parse_action(name: str) -> Option<Action> {
+    if name.starts_with("text:") { return .Some(.Text(unescape(name[5..]))) }
+    if name.starts_with("tab-") {
+        let n = std.num.parse_u64(name[4..]) ?? 0
+        return if n > 0 { .Some(.Tab(n - 1)) } else { .None }
+    }
+    .Some(match name {
+        "none" => .None, "copy" => .Copy, "paste" => .Paste, "paste-selection" => .PastePrimary
+        "new-tab" => .NewTab, "close-tab" => .CloseTab, "next-tab" => .NextTab, "previous-tab" => .PreviousTab
+        "move-tab-left" => .MoveTab(-1), "move-tab-right" => .MoveTab(1), "new-window" => .NewWindow
+        "search" => .Search, "shaders" => .Shaders, "next-shader" => .NextShader(1), "previous-shader" => .NextShader(-1)
+        "backgrounds" => .Backgrounds, "next-background" => .NextBackground(1), "previous-background" => .NextBackground(-1)
+        "transparent" => .Transparent, "more-opaque" => .Opacity(0.05), "less-opaque" => .Opacity(-0.05)
+        "font-larger" => .Zoom(1.0), "font-smaller" => .Zoom(-1.0), "font-reset" => .ZoomReset, "fullscreen" => .Fullscreen
+        "scroll-up" => .Scroll(1), "scroll-down" => .Scroll(-1), "scroll-page-up" => .ScrollPage(1), "scroll-page-down" => .ScrollPage(-1)
+        "scroll-top" => .ScrollTop, "scroll-bottom" => .ScrollBottom, "previous-prompt" => .Prompt(true), "next-prompt" => .Prompt(false)
+        "clear" => .Clear, "help" => .Help
+        _ => return .None
+    })
+}
+
+/// Read `\n`, `\r`, `\t`, `\e`, `\\` and `\xNN`.
+priv fn unescape(s: str) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        i += 1
+        if b != '\\' || i == s.len() { out.push(b); continue }
+        let e = s.byte(i)
+        i += 1
+        if e == 'n' { out.push(10) } else if e == 'r' { out.push(13) } else if e == 't' { out.push(9) } else if e == 'e' { out.push(27) }
+        else if e == 'x' && i + 2 <= s.len() { out.push(((hex(s.byte(i)) * 16 + hex(s.byte(i + 1))) & 255).to_u8()); i += 2 }
+        else { out.push(e) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The XKB symbol of a key name.
+priv fn key_sym(name: str) -> u32 {
+    if name.char_count() == 1 { for c in name.chars() { return c + 0 } }
+    if name.starts_with("f") {
+        let n = std.num.parse_u64(name[1..]) ?? 0
+        if n >= 1 && n <= 24 { return 0xffbd + n.to_u32() }
+    }
+    match name {
+        "enter" => 0xff0d, "tab" => 0xff09, "escape" => 0xff1b, "backspace" => 0xff08, "space" => 32, "insert" => 0xff63, "delete" => 0xffff
+        "home" => 0xff50, "end" => 0xff57, "page_up" => 0xff55, "page_down" => 0xff56, "up" => 0xff52, "down" => 0xff54, "left" => 0xff51, "right" => 0xff53
+        "plus" => 43, "minus" => 45, "equal" => 61, "comma" => 44, "period" => 46, "slash" => 47, "backslash" => 92, "semicolon" => 59, "apostrophe" => 39
+        "bracket_left" => 91, "bracket_right" => 93, "grave" => 96
+        _ => 0
+    }
+}
+
+/// Read a key and its action, such as `ctrl+shift+t=new-tab`.
+pub fn parse_binding(line: str) -> Option<Binding> {
+    let at = line.find_from("=", 1) ?? return .None
+    let mods: u32 = 0
+    let sym: u32 = 0
+    let combo = line[..at].clone()
+    for part in combo.split("+") {
+        let word = part.trim().lower()
+        match word {
+            "ctrl" | "control" => { mods |= CTRL }
+            "shift" => { mods |= SHIFT }
+            "alt" => { mods |= ALT }
+            "super" => { mods |= SUPER }
+            _ => { sym = key_sym(word) }
+        }
+    }
+    let name = line[at + 1..].trim()
+    if sym == 0 { return .None }
+    if parse_action(name) is .Some(action) { return .Some(Binding { mods, sym, action, name }) }
+    .None
+}
+
+priv fn yes_no(v: str) -> Option<bool> { match v { "true" | "yes" | "on" => .Some(true), "false" | "no" | "off" => .Some(false), _ => .None } }
+
+priv fn when(v: str) -> Option<When> { match v { "always" => .Some(.Always), "auto" => .Some(.Auto), "never" => .Some(.Never), _ => .None } }
+
+priv fn between(v: str, low: f32, high: f32) -> Option<f32> {
+    let n = (std.num.parse_f64(v) ?? return .None).to_f32()
+    if n >= low && n <= high { .Some(n) } else { .None }
+}
+
+/// Read 1, 2 or 4 lengths in the order of CSS.
+priv fn sides(v: str) -> Option<[f32; 4]> {
+    let n: Vec<f32> = []
+    for part in v.split_whitespace() { if between(part, 0.0, 500.0) is .Some(x) { n.push(x) } else { return .None } }
+    match n.len() {
+        1 => .Some([n[0]; 4])
+        2 => .Some([n[0], n[1], n[0], n[1]])
+        4 => .Some([n[0], n[1], n[2], n[3]])
+        _ => .None
+    }
+}
+
+/// Set one key. Return false when the key or the value is not valid.
+pub fn Config.set(mut c: Config, key: str, v: str) -> bool {
+    match key {
+        "font" | "font-family" => { c.font = v.clone(); !v.is_empty() }
+        "font-size" => if between(v, 2.0, 200.0) is .Some(n) { c.size = n; true } else { false }
+        "line-height" => if between(v, 0.5, 3.0) is .Some(n) { c.line_height = n; true } else { false }
+        "ligatures" => if yes_no(v) is .Some(b) { c.ligatures = b; true } else { false }
+        "padding" => if sides(v) is .Some(s) { c.padding = s; true } else { false }
+        "margin" => if sides(v) is .Some(s) { c.margin = s; true } else { false }
+        "padding-balance" => if yes_no(v) is .Some(b) { c.balance = b; true } else { false }
+        "scrollback" => if between(v, 0.0, 1_000_000.0) is .Some(n) { c.scrollback = n.to_u64(); true } else { false }
+        "theme" => { c.theme = v.clone(); true }
+        "shader" => { c.shader = v.clone(); true }
+        "shader-glow" => if between(v, 0.0, 3.0) is .Some(n) { c.glow = n; true } else { false }
+        "shader-curve" => if between(v, 0.0, 3.0) is .Some(n) { c.curve = n; true } else { false }
+        "shader-lines" => if between(v, 0.0, 3.0) is .Some(n) { c.lines = n; true } else { false }
+        "shader-noise" => if between(v, 0.0, 3.0) is .Some(n) { c.noise = n; true } else { false }
+        "animation" => if when(v) is .Some(w) { c.animation = w; true } else { false }
+        "animation-fps" => if between(v, 1.0, 240.0) is .Some(n) { c.fps = n; true } else { false }
+        "opacity" => if between(v, 0.0, 1.0) is .Some(n) { c.opacity = n; true } else { false }
+        "transparent-opacity" => if between(v, 0.0, 1.0) is .Some(n) { c.transparent = n; true } else { false }
+        "background-image" => { c.background = v.clone(); true }
+        "background-dim" => if between(v, 0.0, 1.0) is .Some(n) { c.dim = n; true } else { false }
+        "background-blur" => if between(v, 0.0, 8.0) is .Some(n) { c.blur = n; true } else { false }
+        "tabs" => if when(v) is .Some(w) { c.tabs = w; true } else { false }
+        "tab-position" => { c.tabs_bottom = v == "bottom"; v == "bottom" || v == "top" }
+        "tab-numbers" => { c.kanji = v == "kanji"; v == "kanji" || v == "latin" }
+        "cursor" => { c.cursor = match v { "bar" => .Bar, "underline" => .Underline, _ => .Block }; v == "block" || v == "bar" || v == "underline" }
+        "cursor-blink" => if yes_no(v) is .Some(b) { c.blink = b; true } else { false }
+        "cursor-trail" => if yes_no(v) is .Some(b) { c.trail = b; true } else { false }
+        "copy-on-select" => if yes_no(v) is .Some(b) { c.copy_on_select = b; true } else { false }
+        "clipboard-read" => if yes_no(v) is .Some(b) { c.clipboard_read = b; true } else { false }
+        "bell-urgent" => if yes_no(v) is .Some(b) { c.bell_urgent = b; true } else { false }
+        "scroll-speed" => if between(v, 0.05, 20.0) is .Some(n) { c.scroll_speed = n; true } else { false }
+        "command" => { c.command = v.clone(); true }
+        "key" => {
+            if parse_binding(v) is .Some(b) {
+                c.keys.retain { old => old.mods != b.mods || old.sym != b.sym }
+                c.keys.push(move b)
+                true
+            } else { false }
+        }
+        "palette" | "foreground" | "background" | "cursor-color" | "selection-foreground" | "selection-background" => {
+            let name = key.clone()
+            let value = v.clone()
+            if key == "palette" {
+                let at = v.find("=") ?? return false
+                name = "palette ${v[..at].trim()}"
+                value = v[at + 1..].trim()
+            }
+            if parse_color(value) is .Some(rgb) { c.fixed.push((name, rgb)); true } else { false }
+        }
+        _ => false
+    }
+}
+
+/// Read a file of settings into `c`.
+pub fn Config.read(mut c: Config, text: str) {
+    let n: u64 = 0
+    for line in text.split("\n") {
+        n += 1
+        let line = line.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let at = line.find("=") ?? { c.problems.push("line $n: `$line` has no `=`"); continue }
+        let key = line[..at].trim()
+        let value = unquote(line[at + 1..].trim())
+        if !c.set(key, value) { c.problems.push("line $n: `$key = $value` is not valid") }
+    }
+}
+
+priv fn unquote(s: str) -> str { if s.len() >= 2 && s.starts_with("\"") && s.ends_with("\"") { s[1..s.len() - 1].clone() } else { s.clone() } }
+
+/// The text of a settings file after `key` gets a new value. All other lines stay the same.
+pub fn with_setting(text: str, key: str, value: str) -> str {
+    let out: Vec<str> = []
+    let found = false
+    let lines = text.split("\n")
+    while lines.len() > 0 && lines[lines.len() - 1].is_empty() { lines.truncate(lines.len() - 1) }
+    for line in lines {
+        let is_key = false
+        if !line.trim().starts_with("#") {
+            let at = line.find("=") ?? 0
+            is_key = at > 0 && line[..at].trim() == key
+        }
+        if !is_key { out.push(line.clone()) } else if !found { out.push("$key = $value"); found = true }
+    }
+    if !found { out.push("$key = $value") }
+    out.push("")
+    std.text.join(out, "\n")
+}
+
+/// Read the colors of a Ghostty theme file, such as the one that Omarchy writes.
+pub fn read_theme(text: str) -> Colors {
+    let c = Colors.new()
+    let has_text = false
+    for line in text.split("\n") {
+        let line = line.trim()
+        if line.starts_with("#") { continue }
+        let at = line.find("=") ?? continue
+        let value = unquote(line[at + 1..].trim())
+        let key = line[..at].trim()
+        if key == "palette" {
+            let mid = value.find("=") ?? continue
+            if parse_color(value[mid + 1..].trim()) is .Some(rgb) { c.set("palette ${value[..mid].trim()}", rgb) }
+        } else if parse_color(value) is .Some(rgb) {
+            c.set(key, rgb)
+            if key == "cursor-text" { has_text = true }
+        }
+    }
+    if !has_text { c.cursor_text = c.bg }
+    c
+}
+
+pub fn Colors.set(mut c: Colors, key: str, rgb: u32) {
+    match key {
+        "foreground" => { c.fg = rgb }
+        "background" => { c.bg = rgb }
+        "cursor-color" => { c.cursor = rgb }
+        "cursor-text" => { c.cursor_text = rgb }
+        "selection-foreground" => { c.select_fg = rgb }
+        "selection-background" => { c.select_bg = rgb }
+        _ => {
+            if key.starts_with("palette ") {
+                let i = std.num.parse_u64(key[8..]) ?? 256
+                if i < 256 { c.list[i] = rgb }
+            }
+        }
+    }
+}
+
+test "a settings file" {
+    let c = Config.new()
+    let keys = c.keys.len()
+    c.read("# comment\nfont-size = 12\nshader=\"matrix\"\npadding = 4 8\nopacity = 7\nkey = ctrl+shift+t=none\npalette = 1=#ff0000\nnothing\n")
+    assert c.size == 12.0
+    assert c.shader == "matrix"
+    assert c.padding[1] == 8.0 && c.padding[2] == 4.0
+    assert c.opacity == 1.0
+    assert c.problems.len() == 2
+    assert c.problems[0].contains("line 5")
+    assert c.keys.len() == keys
+    assert c.fixed[0].1 == 0xff0000
+}
+
+test "all keys have an action" {
+    assert Config.new().keys.len() == KEYS.split("\n").len()
+    if parse_binding("ctrl+x=text:\\e[1~\\x41") is .Some(b) {
+        assert b.mods == CTRL && b.sym == 'x'
+        if b.action is .Text(t) { assert t == "\x1b[1~A" } else { assert false }
+    } else { assert false }
+}
+
+test "a new value keeps the other lines" {
+    assert with_setting("# a\nshader = x\n\nfont-size = 9\n", "shader", "vhs") == "# a\nshader = vhs\n\nfont-size = 9\n"
+    assert with_setting("", "shader", "vhs") == "shader = vhs\n"
+    assert with_setting("# shader = x", "shader", "vhs") == "# shader = x\nshader = vhs\n"
+}
+
+test "the theme of Omarchy" {
+    let c = read_theme("background = #101010\nforeground = #eeeeee\npalette = 1=#aa0000\npalette = 15=#ffffff\n")
+    assert c.bg == 0x101010 && c.cursor_text == 0x101010 && c.fg == 0xeeeeee && c.list[1] == 0xaa0000
+}
+
+test "the example file has the default values" {
+    let text = ""
+    let count: u64 = 0
+    for line in EXAMPLE.split("\n") {
+        // A setting starts with a lower case name and has ` = ` after it.
+        let at = line.find(" = ") ?? continue
+        text.push("${line[2..at]} =${line[at + 2..]}\n")
+        count += 1
+    }
+    let c = Config.new()
+    c.read(text)
+    let d = Config.new()
+    assert count > 25 && c.problems.is_empty()
+    assert c.font == d.font && c.size == d.size && c.line_height == d.line_height && c.ligatures == d.ligatures
+    assert c.padding == d.padding && c.margin == d.margin && c.balance == d.balance
+    assert c.shader == d.shader && c.glow == d.glow && c.curve == d.curve && c.lines == d.lines && c.noise == d.noise && c.fps == d.fps
+    assert c.theme == d.theme && c.opacity == d.opacity && c.transparent == d.transparent && c.background == d.background && c.dim == d.dim && c.blur == d.blur
+    assert c.tabs_bottom == d.tabs_bottom && c.kanji == d.kanji && c.blink == d.blink && c.trail == d.trail
+    assert c.scroll_speed == d.scroll_speed && c.scrollback == d.scrollback && c.copy_on_select == d.copy_on_select
+    assert c.clipboard_read == d.clipboard_read && c.bell_urgent == d.bell_urgent
+}

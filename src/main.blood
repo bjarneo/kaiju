@@ -1,0 +1,164 @@
+/// The command line of Kaiju.
+namespace kaiju
+
+priv const HELP: str = "kaiju: a terminal for Wayland
+
+Usage:
+  kaiju [options] [-e program arguments...]
+  kaiju shader [list | next | previous | NAME]
+  kaiju background [list | next | none | omarchy | FILE]
+  kaiju opacity NUMBER
+  kaiju set KEY VALUE
+
+The commands change the settings file. All open windows follow at once.
+
+Options:
+  -e PROGRAM ...             Run a program instead of the shell
+  --title=TEXT               Set the title of the window
+  --class=ID                 Set the application id
+  --working-directory=DIR    Start in this folder
+  --hold                     Keep the window after the program ends
+  --config=FILE              Read this settings file
+  --KEY=VALUE                Set one setting for this window, such as --shader=matrix
+  --version                  Show the version
+  --help                     Show this text
+"
+
+priv struct Line { start: Start, shot: Option<Shot>, words: Vec<str>, show: str }
+
+/// Read the command line.
+priv fn read_line(args: [str]) -> Result<Line, str> {
+    let line = Line { start: Start { args: std.bytes.Bytes.new(), settings: [] }, shot: .None, words: [], show: "" }
+    let shot = Shot { path: "", keys: [] }
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if arg == "-e" || arg == "--" || arg == "-x" {
+            for rest in args[i..] { line.start.args.push_str(rest); line.start.args.push_byte(0) }
+            break
+        }
+        if arg == "-h" || arg == "--help" { line.show = "help"; continue }
+        if arg == "-v" || arg == "--version" { line.show = "version"; continue }
+        if arg == "--hold" { line.start.hold = true; continue }
+        if !arg.starts_with("--") { line.words.push(arg); continue }
+        let at = arg.find("=") ?? arg.len()
+        let key = arg[2..at].clone()
+        let value = if at < arg.len() { arg[at + 1..].clone() } else if i < args.len() { i += 1; args[i - 1].clone() } else { return .Err("`$arg` needs a value") }
+        match key {
+            "title" => { line.start.title = value }
+            "class" | "app-id" => { line.start.app_id = value }
+            "working-directory" => { line.start.folder = value }
+            "config" => { line.start.config = value }
+            // These options make a picture without a window. The tests use them.
+            "shot" => { shot.path = value }
+            "shot-size" => {
+                let x = value.find("x") ?? return .Err("`--shot-size` needs a value such as 1440x900")
+                shot.w = std.num.clamp(std.num.parse_i32(value[..x]) ?? 0, 16, 8192)
+                shot.h = std.num.clamp(std.num.parse_i32(value[x + 1..]) ?? 0, 16, 8192)
+            }
+            "shot-scale" => { shot.scale = std.num.clamp(std.num.parse_u32(value) ?? 240, 30, 960) }
+            "shot-wait" => { shot.wait = std.num.parse_f64(value) ?? 1.0 }
+            "shot-time" => { shot.time = std.num.parse_f64(value) ?? 3.0 }
+            "shot-type" => shot.keys.push(value)
+            "shot-text" => { shot.text = value == "true" }
+            _ => line.start.settings.push((key, value))
+        }
+    }
+    if !shot.path.is_empty() || shot.text { line.shot = .Some(move shot) }
+    .Ok(move line)
+}
+
+/// Do a command such as `kaiju shader next`. Return a message, or `.None` when the words are not a command.
+priv fn command(line: Line) -> Option<Result<str, str>> needs { std.sys.Fs, std.sys.Env } {
+    if line.words.is_empty() { return .None }
+    let paths = Paths.new(line.start.config)
+    let cfg = load_config(paths, line.start)
+    let verb = line.words[0].clone()
+    let what = if line.words.len() > 1 { line.words[1].clone() } else { "list" }
+    let key = ""
+    let now = ""
+    let names: Vec<str> = []
+    let notes: Vec<str> = []
+    match verb {
+        "shader" => {
+            key = "shader"
+            now = cfg.shader.clone()
+            for look in load_looks(paths, cfg) { names.push(look.name.clone()); notes.push(look.note.clone()) }
+        }
+        "background" => {
+            key = "background-image"
+            now = cfg.background.clone()
+            for item in list_backgrounds(paths) { names.push(item.value.clone()); notes.push(item.note.clone()) }
+        }
+        "opacity" => { key = "opacity"; now = "${cfg.opacity}" }
+        "set" => {
+            if line.words.len() < 3 { return .Some(.Err("Give a key and a value, such as `kaiju set font-size 11`")) }
+            key = what
+            what = line.words[2].clone()
+        }
+        _ => return .Some(.Err("There is no command `$verb`. Run `kaiju --help`"))
+    }
+    if what == "list" && verb != "set" {
+        if names.is_empty() { return .Some(.Ok("$now\n")) }
+        let out = ""
+        let wide: u64 = 0
+        for name in names { wide = std.num.max(wide, name.char_count()) }
+        for i in 0..names.len() {
+            let gap = " ".repeat(wide + 2 - names[i].char_count())
+            out.push("${if names[i] == now { "* " } else { "  " }}${names[i]}$gap${notes[i]}\n")
+        }
+        return .Some(.Ok(out))
+    }
+    if (what == "next" || what == "previous") && !names.is_empty() {
+        let at: u64 = 0
+        for i in 0..names.len() { if names[i] == now { at = i } }
+        let n = names.len()
+        what = names[(at + (if what == "next" { 1 } else { n - 1 })) % n].clone()
+    } else if verb == "shader" {
+        let known = what.contains("/")
+        for name in names { if name == what { known = true } }
+        if !known { return .Some(.Err("There is no shader `$what`. Run `kaiju shader list`")) }
+    } else if verb == "background" && what != "none" && what != "omarchy" {
+        what = try {
+            let resolved = std.sys.Fs.resolve(what)?
+            let _ = std.sys.Fs.stat(resolved)?
+            resolved
+        } catch { std.sys.IoError { .. } => return .Some(.Err("There is no file `$what`")) }
+    }
+    let trial = Config.new()
+    if !trial.set(key, what) { return .Some(.Err("`$key = $what` is not valid")) }
+    if !save_setting(paths, key, what) { return .Some(.Err("Kaiju cannot write ${paths.config}")) }
+    .Some(.Ok("$key = $what\n"))
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let args = std.os.args()
+    let line = match read_line(args) { .Ok(line) => line, .Err(text) => { std.sys.Stdio.eprintln("kaiju: $text"); return 2 } }
+    if line.show == "help" { say(HELP); return 0 }
+    if line.show == "version" { say("kaiju $VERSION"); return 0 }
+    if command(line) is .Some(answer) {
+        return match answer { .Ok(text) => { say(text); 0 }, .Err(text) => { std.sys.Stdio.eprintln("kaiju: $text"); 2 } }
+    }
+    let Line { start, shot, .. } = move line
+    let done = provide { Host } { start_app(move start, shot) }
+    match done {
+        .Ok(code) => code
+        .Err(text) => { std.sys.Stdio.eprintln("$text"); 1 }
+    }
+}
+
+test "the command line" {
+    let args = ["--title=a b", "--hold", "--class", "x.y", "--font-size=12", "-e", "vim", "--help"]
+    let .Ok(line) = read_line(args) else { assert false; return }
+    assert line.start.title == "a b" && line.start.hold && line.start.app_id == "x.y"
+    assert line.start.settings.len() == 1 && line.start.settings[0].0 == "font-size"
+    assert std.text.from_utf8_lossy(line.start.args) == "vim\0--help\0"
+    assert line.show.is_empty() && line.shot is .None
+}
+
+/// Write a text to the standard output.
+priv fn say(text: str) needs { std.sys.Stdio } {
+    let line = "${text.trim_end()}\n"
+    try { std.sys.Stdio.write_out(line)? } catch { std.sys.IoError { .. } => {} }
+}

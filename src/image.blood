@@ -1,0 +1,558 @@
+/// Pictures from programs: the kitty graphics protocol and Sixel.
+///
+/// The terminal core cannot read files or PNG data. It puts such work into `Images.job` and stops,
+/// and `feed_all` does the work before the core reads more.
+namespace kaiju
+
+pub struct Image {
+    pub uid: u64
+    /// The number that the program gave, or 0.
+    pub id: u32
+    pub number: u32
+    pub w: u64
+    pub h: u64
+    /// Red, green, blue and alpha. It is empty after the GPU has the picture.
+    pub pixels: Vec<u8>
+    pub texture: u32 = 0
+}
+
+/// One picture on the screen. `row` is an absolute row, so the picture moves with the text.
+@derive(Copy)
+pub struct Placement {
+    pub uid: u64
+    pub id: u32 = 0
+    pub row: u64 = 0
+    pub col: u64 = 0
+    pub dx: u64 = 0
+    pub dy: u64 = 0
+    pub w: u64 = 0
+    pub h: u64 = 0
+    /// The part of the picture to show: x, y, width and height.
+    pub part: [f32; 4] = [0.0; 4]
+    pub z: i32 = 0
+    pub alt: bool = false
+}
+
+/// One command of the kitty protocol.
+@derive(Copy)
+pub struct Command {
+    pub action: u8 = 't'
+    pub medium: u8 = 'd'
+    pub format: u32 = 32
+    pub packed: bool = false
+    pub quiet: u32 = 0
+    pub id: u32 = 0
+    pub number: u32 = 0
+    pub place: u32 = 0
+    pub w: u32 = 0
+    pub h: u32 = 0
+    pub size: u32 = 0
+    pub offset: u32 = 0
+    pub x: u32 = 0
+    pub y: u32 = 0
+    pub part_w: u32 = 0
+    pub part_h: u32 = 0
+    pub dx: u32 = 0
+    pub dy: u32 = 0
+    pub cols: u32 = 0
+    pub rows: u32 = 0
+    pub z: i32 = 0
+    pub stay: bool = false
+    pub virtual: bool = false
+    pub what: u8 = 'a'
+    pub more: bool = false
+}
+
+pub struct Job { pub command: Command, pub data: Vec<u8> }
+
+pub struct Images {
+    pub list: Vec<Image>
+    pub places: Vec<Placement>
+    /// Textures that the renderer must delete.
+    pub dead: Vec<u32>
+    pub job: Option<Job> = .None
+    loading: Option<Command> = .None
+    data: Vec<u8>
+    next: u64 = 1
+}
+
+/// The most memory that the pictures of one terminal use.
+priv const MOST_BYTES: u64 = 335_544_320
+
+pub fn Images.new() -> Images { Images { list: [], places: [], dead: [], data: [] } }
+
+pub fn Images.clear(mut m: Images) {
+    m.places.clear()
+    m.drop_unused(true)
+    m.loading = .None
+    m.data.clear()
+}
+
+/// Remove pictures that no place shows. A picture with an id stays, because the program can show it again.
+priv fn Images.drop_unused(mut m: Images, all: bool) {
+    let i: u64 = 0
+    while i < m.list.len() {
+        let uid = m.list[i].uid
+        let used = !all && (m.list[i].id != 0 || m.places.view_of().any { p => p.uid == uid })
+        if used { i += 1; continue }
+        if m.list[i].texture != 0 { m.dead.push(m.list[i].texture) }
+        let _ = m.list.remove(i) ?? return
+    }
+}
+
+/// Remove the places above this absolute row.
+pub fn Images.drop_before(mut m: Images, row: u64) {
+    if m.places.is_empty() { return }
+    m.places.retain { p => p.alt || p.row >= row }
+    m.drop_unused(false)
+}
+
+pub fn Images.drop_alt(mut m: Images) {
+    if m.places.is_empty() { return }
+    m.places.retain { p => !p.alt }
+    m.drop_unused(false)
+}
+
+/// Remove the places on the screen that the program clears.
+pub fn Images.drop_screen(mut m: Images, first: u64, alt: bool) {
+    if m.places.is_empty() { return }
+    m.places.retain { p => p.alt != alt || p.row < first }
+    m.drop_unused(false)
+}
+
+/// Keep the distance of each picture to the end of the text after the rows change.
+pub fn Images.moved(mut m: Images, from: Grid, to: Grid) {
+    let old_end = from.dropped + from.count
+    let new_end = to.dropped + to.count
+    for i in 0..m.places.len() {
+        if m.places[i].alt { continue }
+        m.places[i].row = new_end.saturating_sub(old_end.saturating_sub(m.places[i].row))
+    }
+}
+
+/// Keep a picture and return its number.
+priv fn Images.store(mut m: Images, id: u32, number: u32, w: u64, h: u64, move pixels: Vec<u8>) -> u64 {
+    if id != 0 {
+        // A new picture with the same id replaces the old one.
+        let old: Vec<u64> = []
+        for image in m.list { if image.id == id { old.push(image.uid) } }
+        if !old.is_empty() {
+            m.places.retain { p => p.uid != old[0] }
+            for i in 0..m.list.len() { if m.list[i].id == id { m.list[i].id = 0 } }
+            m.drop_unused(false)
+        }
+    }
+    let total = pixels.len()
+    for image in m.list { total += image.w * image.h * 4 }
+    while total > MOST_BYTES && !m.list.is_empty() {
+        let uid = m.list[0].uid
+        total -= m.list[0].w * m.list[0].h * 4
+        m.places.retain { p => p.uid != uid }
+        if m.list[0].texture != 0 { m.dead.push(m.list[0].texture) }
+        let _ = m.list.remove(0) ?? break
+    }
+    let uid = m.next
+    m.next += 1
+    m.list.push(Image { uid, id, number, w, h, pixels: move pixels })
+    uid
+}
+
+priv fn Images.find(m: Images, id: u32, number: u32) -> Option<u64> {
+    let i = m.list.len()
+    while i > 0 {
+        i -= 1
+        if (id != 0 && m.list[i].id == id) || (id == 0 && number != 0 && m.list[i].number == number) { return .Some(i) }
+    }
+    .None
+}
+
+// ---- The kitty protocol ----
+
+priv fn read_command(d: [u8]) -> Command {
+    let c = Command {}
+    let i: u64 = 0
+    while i < d.len() {
+        let end = d.find_byte(i, d.len(), ',')
+        if end >= i + 3 && d[i + 1] == '=' {
+            let letter = d[i + 2]
+            let minus = letter == '-'
+            let n: u32 = 0
+            for k in (if minus { i + 3 } else { i + 2 })..end { if d[k] >= '0' && d[k] <= '9' { n = n.wrapping_mul(10).wrapping_add((d[k] - '0').to_u32()) } }
+            match d[i] {
+                'a' => { c.action = letter }, 't' => { c.medium = letter }, 'd' => { c.what = letter }, 'o' => { c.packed = letter == 'z' }
+                'f' => { c.format = n }, 'q' => { c.quiet = n }, 'i' => { c.id = n }, 'I' => { c.number = n }, 'p' => { c.place = n }
+                's' => { c.w = n }, 'v' => { c.h = n }, 'S' => { c.size = n }, 'O' => { c.offset = n }, 'x' => { c.x = n }, 'y' => { c.y = n }
+                'w' => { c.part_w = n }, 'h' => { c.part_h = n }, 'X' => { c.dx = n }, 'Y' => { c.dy = n }, 'c' => { c.cols = n }, 'r' => { c.rows = n }
+                'z' => { let v = (n & 0x7fffffff).to_i32(); c.z = if minus { -v } else { v } }
+                'C' => { c.stay = n == 1 }, 'U' => { c.virtual = n == 1 }, 'm' => { c.more = n == 1 }
+                _ => {}
+            }
+        }
+        i = end + 1
+    }
+    c
+}
+
+pub fn Term.apc(mut t: Term, d: [u8]) {
+    if d.is_empty() || d[0] != 'G' { return }
+    let mid = d.find_byte(1, d.len(), ';')
+    let c = read_command(d[1..mid])
+    let payload = if mid < d.len() { d[mid + 1..] } else { d[d.len()..] }
+    if t.images.loading is .Some(first) {
+        if t.images.data.len() + payload.len() > MOST_BYTES { t.images.loading = .None; t.images.data = []; return }
+        let part = base64_decode(payload)
+        t.images.data.append_copy(part)
+        if c.more { return }
+        t.images.loading = .None
+        let data = std.mem.take(mut t.images.data)
+        let quiet = first.quiet
+        t.received(Command { quiet: std.num.max(quiet, c.quiet), ..first }, move data)
+        return
+    }
+    match c.action {
+        't' | 'T' | 'q' => {
+            let data = base64_decode(payload)
+            if c.more { t.images.loading = .Some(c); t.images.data = move data; return }
+            t.received(c, move data)
+        }
+        'p' => {
+            if t.images.find(c.id, c.number) is .Some(i) { t.put(c, i); t.graphics_reply(c, "OK") } else { t.graphics_reply(c, "ENOENT:there is no such picture") }
+        }
+        'd' => t.delete_pictures(c)
+        _ => t.graphics_reply(c, "ENOTSUP:Kaiju does not show animations")
+    }
+}
+
+priv fn Term.graphics_reply(mut t: Term, c: Command, text: str) {
+    if (c.id == 0 && c.number == 0) || c.quiet >= 2 || (c.quiet == 1 && text == "OK") { return }
+    let number = if c.number != 0 { ",I=${c.number}" } else { "" }
+    let place = if c.place != 0 { ",p=${c.place}" } else { "" }
+    t.reply.push_str("\x1b_Gi=${c.id}$number$place;$text\x1b\\")
+}
+
+/// All parts of a picture are here. A file and PNG data need the system.
+priv fn Term.received(mut t: Term, c: Command, move data: Vec<u8>) {
+    if c.medium != 'd' || c.format == 100 { t.images.job = .Some(Job { command: c, data: move data }); return }
+    t.raw_picture(c, move data)
+}
+
+/// Read pixels with 3 or 4 bytes.
+pub fn Term.raw_picture(mut t: Term, c: Command, move data: Vec<u8>) {
+    let data = move data
+    let w = c.w.to_u64()
+    let h = c.h.to_u64()
+    let step: u64 = if c.format == 24 { 3 } else { 4 }
+    if (c.format != 24 && c.format != 32) || w == 0 || h == 0 || w > 16384 || h > 16384 || w * h * 4 > MOST_BYTES {
+        t.graphics_reply(c, "EINVAL:the size is wrong")
+        return
+    }
+    let need = w * h * step
+    if c.packed {
+        data = try { std.compress.deflate.inflate_zlib(data, std.compress.deflate.Options { max_out: need })? } catch { _ => { t.graphics_reply(c, "EINVAL:the data is not zlib"); return } }
+    }
+    if data.len() < need { t.graphics_reply(c, "EINVAL:the size is wrong"); return }
+    if step == 4 { data.truncate(w * h * 4); t.finish_picture(c, w, h, move data); return }
+    let pixels: Vec<u8> = Vec.filled(w * h * 4, 255u8)
+    for i in 0..w * h { for k in 0..3u64 { pixels[i * 4 + k] = data[i * 3 + k] } }
+    t.finish_picture(c, w, h, move pixels)
+}
+
+pub fn Term.finish_picture(mut t: Term, c: Command, w: u64, h: u64, move pixels: Vec<u8>) {
+    let c = c
+    if c.action == 'q' { t.graphics_reply(c, "OK"); return }
+    // A picture with only a number gets an id from the terminal.
+    if c.id == 0 && c.number != 0 { c.id = 0x40000000 + (t.images.next & 0xffffff).to_u32() }
+    let _ = t.images.store(c.id, c.number, w, h, move pixels)
+    if c.action == 'T' && !c.virtual { let i = t.images.list.len() - 1; t.put(c, i) }
+    else if c.id == 0 { t.images.drop_unused(false) }
+    t.graphics_reply(c, "OK")
+}
+
+/// Show picture `i` at the cursor.
+priv fn Term.put(mut t: Term, c: Command, i: u64) {
+    if c.virtual { return }
+    let uid = t.images.list[i].uid
+    let w = t.images.list[i].w
+    let h = t.images.list[i].h
+    let x = std.num.min(c.x.to_u64(), w - 1)
+    let y = std.num.min(c.y.to_u64(), h - 1)
+    let part_w = std.num.min(if c.part_w == 0 { w } else { c.part_w.to_u64() }, w - x)
+    let part_h = std.num.min(if c.part_h == 0 { h } else { c.part_h.to_u64() }, h - y)
+    let cols = std.num.min(c.cols.to_u64(), 4096)
+    let rows = std.num.min(c.rows.to_u64(), 4096)
+    let out_w = if cols > 0 { cols * t.cell_w } else if rows > 0 { rows * t.cell_h * part_w / part_h } else { part_w }
+    let out_h = if rows > 0 { rows * t.cell_h } else if cols > 0 { cols * t.cell_w * part_h / part_w } else { part_h }
+    if c.place != 0 { t.images.places.retain { p => p.uid != uid || p.id != c.place } }
+    let used_cols = if cols > 0 { cols } else { (out_w + c.dx.to_u64() + t.cell_w - 1) / t.cell_w }
+    let used_rows = if rows > 0 { rows } else { (out_h + c.dy.to_u64() + t.cell_h - 1) / t.cell_h }
+    t.images.places.push(Placement {
+        uid, id: c.place, row: t.grid.dropped + t.grid.history() + t.cur.y, col: t.cur.x
+        dx: std.num.min(c.dx.to_u64(), t.cell_w), dy: std.num.min(c.dy.to_u64(), t.cell_h)
+        w: std.num.max(out_w, 1), h: std.num.max(out_h, 1), part: [x.to_f32(), y.to_f32(), part_w.to_f32(), part_h.to_f32()], z: c.z, alt: t.on_alt
+    })
+    t.limit_places()
+    if c.stay { return }
+    for _ in 1..std.num.max(std.num.min(used_rows, 4096), 1) { t.index() }
+    t.cur.x = std.num.min(t.cur.x + used_cols, t.cols - 1)
+    t.cur.wrap = false
+}
+
+/// Forget places that left the history, and keep their number small.
+priv fn Term.limit_places(mut t: Term) {
+    let first = t.grid.dropped
+    if !t.on_alt { t.images.places.retain { p => p.alt || p.row + 4096 >= first } }
+    while t.images.places.len() > 4096 { let _ = t.images.places.remove_copy(0) ?? break }
+}
+
+priv fn Term.delete_pictures(mut t: Term, c: Command) {
+    let kind = if c.what >= 'A' && c.what <= 'Z' { c.what + 32 } else { c.what }
+    let first = t.grid.dropped + t.grid.history()
+    let alt = t.on_alt
+    let (cw, ch) = (t.cell_w, t.cell_h)
+    let col = if kind == 'c' { t.cur.x } else { c.x.to_u64().saturating_sub(1) }
+    let row = first + (if kind == 'c' { t.cur.y } else { c.y.to_u64().saturating_sub(1) })
+    let uid: u64 = if kind == 'i' || kind == 'n' { if t.images.find(if kind == 'i' { c.id } else { 0 }, c.number) is .Some(i) { t.images.list[i].uid } else { return } } else { 0 }
+    let gone: Vec<u64> = []
+    for p in t.images.places {
+        let over_x = col >= p.col && col * cw < p.col * cw + p.dx + p.w
+        let over_y = row >= p.row && row * ch < p.row * ch + p.dy + p.h
+        let hit = match kind {
+            'a' => p.alt == alt && p.row * ch + p.h > first * ch
+            'i' | 'n' => p.uid == uid && (c.place == 0 || p.id == c.place)
+            'c' | 'p' => p.alt == alt && over_x && over_y
+            'x' => p.alt == alt && over_x
+            'y' => p.alt == alt && over_y
+            'z' => p.alt == alt && p.z == c.z
+            'q' => p.alt == alt && over_x && over_y && p.z == c.z
+            _ => false
+        }
+        gone.push(if hit { p.uid } else { 0 })
+    }
+    let k: u64 = 0
+    let keep: Vec<Placement> = []
+    for p in t.images.places { if gone[k] == 0 { keep.push(p) }; k += 1 }
+    t.images.places = move keep
+    // An uppercase letter also frees the data.
+    if c.what < 'a' {
+        if uid != 0 { gone.push(uid) }
+        for i in 0..t.images.list.len() {
+            let own = t.images.list[i].uid
+            let free = gone.view_of().any { g => g == own } && !t.images.places.view_of().any { p => p.uid == own }
+            if free { t.images.list[i].id = 0 }
+        }
+    }
+    t.images.drop_unused(false)
+}
+
+/// Read output, with the files and PNG data that its pictures need.
+pub fn feed_all(mut t: Term, d: [u8]) needs { Host, std.sys.Fs } {
+    let at: u64 = 0
+    while at < d.len() {
+        at += t.feed_some(d[at..])
+        let job = std.mem.replace(mut t.images.job, .None)
+        if move job is .Some(work) { t.finish_job(move work) }
+    }
+}
+
+priv fn Term.finish_job(mut t: Term, move work: Job) needs { Host, std.sys.Fs } {
+    let Job { command: c, data } = move work
+    let data = move data
+    if c.medium != 'd' {
+        let name = std.text.from_utf8_lossy(data)
+        let shared = c.medium == 's'
+        let path = if shared { "/dev/shm/${name.trim_matches("/")}" } else { name }
+        let known = c.medium == 'f' || c.medium == 't' || shared
+        let real = try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => "" }
+        let system = real.starts_with("/proc/") || real.starts_with("/sys/") || (real.starts_with("/dev/") && !real.starts_with("/dev/shm/"))
+        if !known || real.is_empty() || system || (shared && path.contains("..")) { t.graphics_reply(c, "EBADF:Kaiju cannot read the file"); return }
+        let bytes = try { std.sys.Fs.read(real)? } catch { std.sys.IoError { .. } => { t.graphics_reply(c, "EBADF:Kaiju cannot read the file"); return } }
+        // Only a file that the program made for this purpose goes away.
+        if shared || (c.medium == 't' && real.contains("tty-graphics-protocol") && (real.starts_with("/tmp/") || real.starts_with("/dev/shm/"))) {
+            try { std.sys.Fs.remove(real)? } catch { std.sys.IoError { .. } => {} }
+        }
+        let from = std.num.min(c.offset.to_u64(), bytes.len())
+        let to = if c.size == 0 { bytes.len() } else { std.num.min(from + c.size.to_u64(), bytes.len()) }
+        data = bytes[from..to].to_vec()
+    }
+    if c.format != 100 { t.raw_picture(c, move data); return }
+    let w: u32 = 0
+    let h: u32 = 0
+    if !Sys.png(data, mut w, mut h) { t.graphics_reply(c, "EBADPNG:the data is not PNG"); return }
+    let pixels: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 4, 0u8)
+    Sys.png_take(mut pixels)
+    t.finish_picture(c, w.to_u64(), h.to_u64(), move pixels)
+}
+
+// ---- Sixel ----
+
+priv const SIXEL_COLORS: [u32; 16] = [
+    0x000000, 0x3333cc, 0xcc2121, 0x33cc33, 0xcc33cc, 0x33cccc, 0xcccc33, 0x878787
+    0x424242, 0x545499, 0x994242, 0x549954, 0x995499, 0x549999, 0x999954, 0xcccccc
+]
+
+/// Read the numbers after a Sixel command. Return the place after them.
+priv fn sixel_numbers(d: [u8], from: u64, mut n: [u32; 6]) -> (u64, u64) {
+    let i = from
+    let count: u64 = 0
+    n[0] = 0
+    while i < d.len() {
+        if d[i] >= '0' && d[i] <= '9' { if count < 6 { n[count] = std.num.min(n[count] * 10 + (d[i] - '0').to_u32(), 100000) } }
+        else if d[i] == ';' { count += 1; if count < 6 { n[count] = 0 } }
+        else { break }
+        i += 1
+    }
+    (i, count + 1)
+}
+
+/// Go through Sixel data. Without a picture, only find the size.
+priv fn sixel_pass(d: [u8], w: u64, h: u64, mut pixels: Vec<u8>) -> (u64, u64) {
+    let table: Vec<u32> = Vec.from_fn(1024) { i => SIXEL_COLORS[i % 16] }
+    let color = table[0]
+    let cr: u8 = (color >> 16).to_u8()
+    let cg: u8 = ((color >> 8) & 255).to_u8()
+    let cb: u8 = (color & 255).to_u8()
+    let n: [u32; 6] = [0; 6]
+    let (x, y): (u64, u64) = (0, 0)
+    let (most_x, most_y): (u64, u64) = (0, 0)
+    let repeat: u64 = 1
+    let i: u64 = 0
+    while i < d.len() {
+        let b = d[i]
+        i += 1
+        match b {
+            '"' => {
+                let (next, count) = sixel_numbers(d, i, mut n)
+                i = next
+                if count >= 4 { most_x = std.num.max(most_x, n[2].to_u64()); most_y = std.num.max(most_y, n[3].to_u64()) }
+            }
+            '#' => {
+                let (next, count) = sixel_numbers(d, i, mut n)
+                i = next
+                let slot = (n[0] & 1023).to_u64()
+                if count >= 5 {
+                    if n[1] == 2 {
+                        let r = std.num.min(n[2], 100) * 255 / 100
+                        let g = std.num.min(n[3], 100) * 255 / 100
+                        let bl = std.num.min(n[4], 100) * 255 / 100
+                        table[slot] = (r << 16) | (g << 8) | bl
+                    } else if n[1] == 1 { table[slot] = hls(n[2], n[3], n[4]) }
+                }
+                color = table[slot]
+                cr = (color >> 16).to_u8()
+                cg = ((color >> 8) & 255).to_u8()
+                cb = (color & 255).to_u8()
+            }
+            '!' => { let (next, _) = sixel_numbers(d, i, mut n); i = next; repeat = std.num.max(n[0].to_u64(), 1) }
+            '$' => { x = 0 }
+            '-' => { x = 0; y += 6 }
+            _ => {
+                if b < 63 || b > 126 { continue }
+                let bits = (b - 63).to_u32()
+                if bits != 0 {
+                    let top = 32 - bits.leading_zeros()
+                    most_y = std.num.max(most_y, y + top.to_u64())
+                    if w > 0 && x < w {
+                        let x_end = std.num.min(x + repeat, w)
+                        for k in 0..top.to_u64() {
+                            if (bits >> k.to_u32()) & 1 == 0 { continue }
+                            let py = y + k
+                            if py >= h { break }
+                            let row_base = py * w
+                            let px = x
+                            while px < x_end {
+                                let at = (row_base + px) * 4
+                                pixels[at] = cr
+                                pixels[at + 1] = cg
+                                pixels[at + 2] = cb
+                                pixels[at + 3] = 255
+                                px += 1
+                            }
+                        }
+                    }
+                }
+                x += repeat
+                most_x = std.num.max(most_x, x)
+                repeat = 1
+            }
+        }
+    }
+    (most_x, most_y)
+}
+
+/// A color from hue, lightness and saturation. Sixel puts blue at 0 degrees.
+priv fn hls(hue: u32, light: u32, full: u32) -> u32 {
+    let l = std.num.min(light, 100).to_f32() / 100.0
+    let s = std.num.min(full, 100).to_f32() / 100.0
+    let c = (1.0 - std.f32.abs(2.0 * l - 1.0)) * s
+    let out: u32 = 0
+    for k in 0..3u32 {
+        let at = ((hue + 240 + 120 * (3 - k)) % 360).to_f32() / 60.0
+        let far = std.f32.min(at, 6.0 - at)
+        let v = std.f32.clamp(2.0 - far, 0.0, 1.0) * c + l - c / 2.0
+        out = (out << 8) | std.f32.round(std.f32.clamp(v, 0.0, 1.0) * 255.0).to_u32()
+    }
+    out
+}
+
+pub fn Term.sixel(mut t: Term, params: [u8], d: [u8]) {
+    let none: Vec<u8> = []
+    let (w, h) = sixel_pass(d, 0, 0, mut none)
+    let w = std.num.min(w, 4096)
+    let h = std.num.min(h, 4096)
+    if w == 0 || h == 0 { return }
+    let pixels: Vec<u8> = Vec.filled(w * h * 4, 0u8)
+    let _ = sixel_pass(d, w, h, mut pixels)
+    let _ = t.images.store(0, 0, w, h, move pixels)
+    let col = t.cur.x
+    let i = t.images.list.len() - 1
+    t.put(Command {}, i)
+    // The cursor goes to the last row of the picture, in the same column.
+    t.cur.x = col
+}
+
+test "a picture in the kitty protocol" {
+    let t = Term.new(20, 5, 10)
+    t.cell_w = 10
+    t.cell_h = 20
+    t.feed_str("ab\x1b_Ga=T,f=24,s=2,v=1,i=7,c=3,r=2;/wAAAP8A\x1b\\c")
+    assert t.images.list.len() == 1 && t.images.places.len() == 1
+    assert t.images.list[0].pixels[0] == 255 && t.images.list[0].pixels[3] == 255 && t.images.list[0].pixels[5] == 255
+    let p = t.images.places[0]
+    assert p.col == 2 && p.row == 0 && p.w == 30 && p.h == 40
+    assert t.cur.x == 6 && t.cur.y == 1
+    assert std.text.from_utf8_lossy(t.reply) == "\x1b_Gi=7;OK\x1b\\"
+    t.feed_str("\x1b_Ga=d,d=i,i=7\x1b\\")
+    assert t.images.places.is_empty() && t.images.list.len() == 1
+    t.feed_str("\x1b_Ga=p,i=7,q=2\x1b\\\x1b_Ga=d,d=I,i=7\x1b\\")
+    assert t.images.places.is_empty() && t.images.list.is_empty()
+}
+
+test "a picture in parts" {
+    let t = Term.new(20, 5, 10)
+    t.feed_str("\x1b_Ga=q,i=3,f=24,s=2,v=1,m=1;/wAA\x1b\\\x1b_Gm=0;AP8A\x1b\\")
+    assert std.text.from_utf8_lossy(t.reply) == "\x1b_Gi=3;OK\x1b\\"
+    assert t.images.list.is_empty()
+    t.reply.clear()
+    t.feed_str("\x1b_Ga=t,i=3,f=24,s=9,v=9;/wAA\x1b\\")
+    assert std.text.from_utf8_lossy(t.reply).contains("EINVAL")
+}
+
+test "a sixel picture" {
+    let t = Term.new(20, 5, 0)
+    t.cell_w = 4
+    t.cell_h = 6
+    t.feed_str("\x1bPq#1;2;100;0;0#1!5~-#2;2;0;100;0@\x1b\\x")
+    assert t.images.list.len() == 1
+    let image = t.images.list[0]
+    assert image.w == 5 && image.h == 7
+    assert image.pixels[0] == 255 && image.pixels[1] == 0 && image.pixels[6 * 5 * 4 + 1] == 255 && image.pixels[6 * 5 * 4 + 7] == 0
+    assert t.screen_text().starts_with("\nx")
+    t.feed_str("\x1b[2J")
+    assert t.images.list.is_empty()
+}
+
+test "the colors of sixel" {
+    assert hls(0, 50, 100) == 0x0000ff
+    assert hls(120, 50, 100) == 0xff0000
+    assert hls(240, 50, 100) == 0x00ff00
+}

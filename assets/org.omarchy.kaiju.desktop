@@ -1,0 +1,24 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Kaiju
+GenericName=Terminal
+Comment=A terminal with shaders for Wayland
+TryExec=kaiju
+Exec=kaiju
+Icon=org.omarchy.kaiju
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=shell;prompt;command;commandline;
+StartupNotify=true
+StartupWMClass=org.omarchy.kaiju
+Actions=new-window;
+X-TerminalArgExec=-e
+X-TerminalArgTitle=--title=
+X-TerminalArgAppId=--class=
+X-TerminalArgDir=--working-directory=
+X-TerminalArgHold=--hold
+
+[Desktop Action new-window]
+Name=New Window
+Exec=kaiju

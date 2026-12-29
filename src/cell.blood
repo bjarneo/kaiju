@@ -1,0 +1,181 @@
+/// Cells, styles, and the tables that cells point into.
+///
+/// One cell is one `u64`:
+///
+/// | Bits | Content |
+/// |---|---|
+/// | 0-20 | The code point. With `CLUSTER`, an index into the cluster table. 0 is an empty cell. |
+/// | 21-25 | The flags `CLUSTER`, `WIDE`, `TAIL`, `PROTECT` and `FILLER`. |
+/// | 26-47 | An index into the style table. |
+/// | 48-63 | An index into the link table. 0 is no link. |
+namespace kaiju
+
+pub const CP_MASK: u64 = 0x1fffff
+/// The code point field is an index into the cluster table.
+pub const CLUSTER: u64 = 0x200000
+/// The left half of a wide character.
+pub const WIDE: u64 = 0x400000
+/// The right half of a wide character.
+pub const TAIL: u64 = 0x800000
+/// DECSCA protects this cell from a selective erase.
+pub const PROTECT: u64 = 0x1000000
+/// An empty cell at the end of a row, because a wide character did not fit there.
+pub const FILLER: u64 = 0x2000000
+pub const STYLE_SHIFT: u32 = 26
+pub const STYLE_MASK: u64 = 0x3fffff
+pub const LINK_SHIFT: u32 = 48
+pub const LINK_MASK: u64 = 0xffff
+
+pub const BOLD: u32 = 1
+pub const DIM: u32 = 2
+pub const ITALIC: u32 = 4
+pub const BLINK: u32 = 8
+pub const INVERSE: u32 = 16
+pub const HIDDEN: u32 = 32
+pub const STRIKE: u32 = 64
+pub const OVERLINE: u32 = 128
+/// The underline is a number from 0 to 5 in these bits: none, single, double, curly, dotted, dashed.
+pub const UNDERLINE_SHIFT: u32 = 8
+pub const UNDERLINE_MASK: u32 = 0x700
+
+/// A color is 0 for the default color, `INDEXED | index`, or `RGB | 0xrrggbb`.
+pub const INDEXED: u32 = 0x1000000
+pub const RGB: u32 = 0x2000000
+
+@derive(Copy, Eq)
+pub struct Style { pub fg: u32 = 0, pub bg: u32 = 0, pub ul: u32 = 0, pub attr: u32 = 0 }
+
+pub fn Style.underline(s: Style) -> u32 { (s.attr & UNDERLINE_MASK) >> UNDERLINE_SHIFT }
+
+@inline
+pub fn cell_style(c: u64) -> u64 { (c >> STYLE_SHIFT) & STYLE_MASK }
+@inline
+pub fn cell_link(c: u64) -> u64 { c >> LINK_SHIFT }
+@inline
+pub fn cell_cp(c: u64) -> u32 { (c & CP_MASK).to_u32() }
+
+/// Each style that a cell uses, one time. Style 0 is the default style.
+pub struct Styles {
+    pub list: Vec<Style>
+    priv slots: Vec<u32>
+}
+
+pub fn Styles.new() -> Styles {
+    let s = Styles { list: [], slots: [0u32; 1024].to_vec() }
+    let _ = s.id(Style {})
+    move s
+}
+
+@inline
+priv fn style_hash(v: Style) -> u64 {
+    let a = v.fg.to_u64() | (v.bg.to_u64() << 32)
+    let b = v.ul.to_u64() | (v.attr.to_u64() << 32)
+    let h = a.wrapping_mul(0x9e3779b97f4a7c15) ^ b.wrapping_mul(0xc2b2ae3d27d4eb4f)
+    let h2 = (h ^ (h >> 29)).wrapping_mul(0xbf58476d1ce4e5b9)
+    h2 ^ (h2 >> 32)
+}
+
+/// The index of `v`. A new style goes into the table.
+pub fn Styles.id(mut s: Styles, v: Style) -> u64 {
+    let mask = s.slots.len() - 1
+    let at = style_hash(v) & mask
+    while true {
+        let slot = s.slots[at]
+        if slot == 0 { break }
+        if s.list[slot.to_u64() - 1] == v { return slot.to_u64() - 1 }
+        at = (at + 1) & mask
+    }
+    if s.list.len() >= STYLE_MASK { return 0 }
+    s.list.push(v)
+    s.slots[at] = s.list.len().to_u32()
+    if s.list.len() * 2 > s.slots.len() { s.rehash(s.slots.len() * 2) }
+    s.list.len() - 1
+}
+
+priv fn Styles.rehash(mut s: Styles, size: u64) {
+    let slots = Vec.with_capacity<u32>(size)
+    for _ in 0..size { slots.push(0) }
+    let mask = size - 1
+    for i in 0..s.list.len() {
+        let at = style_hash(s.list[i]) & mask
+        while slots[at] != 0 { at = (at + 1) & mask }
+        slots[at] = (i + 1).to_u32()
+    }
+    s.slots = move slots
+}
+
+/// Keep only the styles that have a mark. `marks[i]` becomes the new index of style `i`.
+pub fn Styles.sweep(mut s: Styles, mut marks: Vec<u32>) {
+    let kept: Vec<Style> = []
+    for i in 0..s.list.len() {
+        if marks[i] != 0 || i == 0 {
+            marks[i] = kept.len().to_u32()
+            kept.push(s.list[i])
+        }
+    }
+    s.list = move kept
+    let size: u64 = 1024
+    while size < s.list.len() * 4 { size *= 2 }
+    s.rehash(size)
+}
+
+/// Text that needs more than one code point, such as an emoji with a skin tone.
+pub struct Clusters {
+    pub list: Vec<str>
+    priv index: Map<str, u64>
+}
+
+pub fn Clusters.new() -> Clusters { Clusters { list: [""], index: Map.new() } }
+
+/// The index of `text`, or `.None` when the table is full.
+pub fn Clusters.id(mut c: Clusters, text: str) -> Option<u64> {
+    if c.index.lookup(text) is .Some(i) { return .Some(i) }
+    if c.list.len() >= CP_MASK { return .None }
+    let at = c.list.len()
+    c.list.push(text.clone())
+    c.index.insert(text.clone(), at)
+    .Some(at)
+}
+
+pub fn Clusters.sweep(mut c: Clusters, mut marks: Vec<u32>) {
+    let kept: Vec<str> = []
+    let index: Map<str, u64> = Map.new()
+    for i in 0..c.list.len() {
+        if marks[i] != 0 || i == 0 {
+            marks[i] = kept.len().to_u32()
+            if i > 0 { index.insert(c.list[i].clone(), kept.len()) }
+            kept.push(c.list[i].clone())
+        }
+    }
+    c.list = move kept
+    c.index = move index
+}
+
+/// The target of an OSC 8 link.
+pub struct Link { pub uri: str, pub id: str }
+
+pub struct Links { pub list: Vec<Link> }
+
+pub fn Links.new() -> Links { Links { list: [Link { uri: "", id: "" }] } }
+
+/// The index of a link, or 0 when the table is full.
+pub fn Links.id(mut l: Links, uri: str, id: str) -> u64 {
+    let from: u64 = if l.list.len() > 64 { l.list.len() - 64 } else { 1 }
+    for i in from..l.list.len() {
+        if l.list[i].uri == uri && l.list[i].id == id { return i }
+    }
+    if l.list.len() > LINK_MASK { return 0 }
+    l.list.push(Link { uri: uri.clone(), id: id.clone() })
+    l.list.len() - 1
+}
+
+pub fn Links.sweep(mut l: Links, mut marks: Vec<u32>) {
+    let kept: Vec<Link> = []
+    for i in 0..l.list.len() {
+        if marks[i] != 0 || i == 0 {
+            marks[i] = kept.len().to_u32()
+            kept.push(Link { uri: l.list[i].uri.clone(), id: l.list[i].id.clone() })
+        }
+    }
+    l.list = move kept
+}

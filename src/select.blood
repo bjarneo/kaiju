@@ -1,0 +1,286 @@
+/// Text that leaves the terminal: the selection, links, and the search.
+namespace kaiju
+
+/// A cell, with the absolute number of its row.
+@derive(Copy, Eq)
+pub struct Point { pub row: u64 = 0, pub col: u64 = 0 }
+
+pub fn Point.before(a: Point, b: Point) -> bool { a.row < b.row || (a.row == b.row && a.col < b.col) }
+
+@derive(Copy, Eq)
+pub enum SelectKind { Cells, Words, Rows, Box }
+
+@derive(Copy)
+pub struct Selection {
+    pub on: bool = false
+    pub kind: SelectKind = .Cells
+    pub from: Point = Point {}
+    pub to: Point = Point {}
+}
+
+/// The first and the last cell of a selection, in the order of the text.
+@derive(Copy, Eq)
+pub struct Range { pub from: Point, pub to: Point, pub is_box: bool = false }
+
+pub fn Range.has(r: Range, row: u64, col: u64) -> bool {
+    if row < r.from.row || row > r.to.row { return false }
+    if r.is_box { return col >= r.from.col && col <= r.to.col }
+    (row > r.from.row || col >= r.from.col) && (row < r.to.row || col <= r.to.col)
+}
+
+/// The slot of an absolute row, or `.None` when the row is not in the history anymore.
+pub fn Term.slot_of(t: Term, row: u64) -> Option<u64> {
+    if row < t.grid.dropped || row >= t.grid.dropped + t.grid.count { return .None }
+    .Some(t.grid.slot(row - t.grid.dropped))
+}
+
+priv fn Term.cell_at(t: Term, p: Point) -> u64 {
+    let .Some(slot) = t.slot_of(p.row) else { return 0 }
+    if p.col >= t.cols { return 0 }
+    t.grid.cells[slot * t.cols + p.col]
+}
+
+priv fn Term.wraps(t: Term, row: u64) -> bool {
+    let .Some(slot) = t.slot_of(row) else { return false }
+    t.grid.info[slot].flags & WRAPPED != 0
+}
+
+/// Characters that end a word.
+priv const BREAKS: str = " \t'\"`|:;,()[]{}<>$│┃║"
+
+priv fn Term.in_word(t: Term, c: u64) -> u8 {
+    if c & TAIL != 0 { return 1 }
+    let cp = cell_cp(c)
+    if cp == 0 { return 2 }
+    if c & CLUSTER != 0 { return 1 }
+    for b in BREAKS.chars() { if b == cp { return if cp == 32 { 2 } else { 3 } } }
+    1
+}
+
+priv fn Term.prev(t: Term, p: Point) -> Option<Point> {
+    if p.col > 0 { return .Some(Point { row: p.row, col: p.col - 1 }) }
+    if p.row > t.grid.dropped && t.wraps(p.row - 1) { return .Some(Point { row: p.row - 1, col: t.cols - 1 }) }
+    .None
+}
+
+priv fn Term.next(t: Term, p: Point) -> Option<Point> {
+    if p.col + 1 < t.cols { return .Some(Point { row: p.row, col: p.col + 1 }) }
+    if t.wraps(p.row) { return .Some(Point { row: p.row + 1, col: 0 }) }
+    .None
+}
+
+/// The word around a cell.
+priv fn Term.word_at(t: Term, p: Point) -> Range {
+    let kind = t.in_word(t.cell_at(p))
+    let r = Range { from: p, to: p }
+    if kind == 3 { return r }
+    for _ in 0..4096u64 {
+        let .Some(q) = t.prev(r.from) else { break }
+        if t.in_word(t.cell_at(q)) != kind { break }
+        r.from = q
+    }
+    for _ in 0..4096u64 {
+        let .Some(q) = t.next(r.to) else { break }
+        if t.in_word(t.cell_at(q)) != kind { break }
+        r.to = q
+    }
+    r
+}
+
+/// The cells that a selection covers, with whole words, rows and wide characters.
+pub fn Term.range_of(t: Term, s: Selection) -> Option<Range> {
+    if !s.on { return .None }
+    let first = t.grid.dropped
+    let last = first + t.grid.count - 1
+    let (a, b) = if s.to.before(s.from) { (s.to, s.from) } else { (s.from, s.to) }
+    if b.row < first || a.row > last { return .None }
+    if a.row < first { a = Point { row: first, col: 0 } }
+    if b.row > last { b = Point { row: last, col: t.cols - 1 } }
+    a.col = std.num.min(a.col, t.cols - 1)
+    b.col = std.num.min(b.col, t.cols - 1)
+    match s.kind {
+        .Cells => {}
+        .Words => { a = t.word_at(a).from; b = t.word_at(b).to }
+        .Rows => {
+            a.col = 0
+            b.col = t.cols - 1
+            while a.row > first && t.wraps(a.row - 1) { a.row -= 1 }
+            while b.row < last && t.wraps(b.row) { b.row += 1 }
+        }
+        .Box => {
+            let c1 = std.num.min(s.from.col, t.cols - 1)
+            let c2 = std.num.min(s.to.col, t.cols - 1)
+            let left = std.num.min(c1, c2)
+            let right = std.num.max(c1, c2)
+            return .Some(Range { from: Point { row: a.row, col: left }, to: Point { row: b.row, col: right }, is_box: true })
+        }
+    }
+    if t.cell_at(a) & TAIL != 0 && a.col > 0 { a.col -= 1 }
+    if t.cell_at(b) & WIDE != 0 && b.col + 1 < t.cols { b.col += 1 }
+    .Some(Range { from: a, to: b })
+}
+
+/// The text of a range. A row that wraps continues without a line break.
+pub fn Term.text_of(t: Term, r: Range) -> str {
+    let out = ""
+    for row in r.from.row..r.to.row + 1 {
+        let .Some(slot) = t.slot_of(row) else { continue }
+        let from = if row == r.from.row || r.is_box { r.from.col } else { 0 }
+        let to = if row == r.to.row || r.is_box { r.to.col + 1 } else { t.cols }
+        let cells = t.grid.row(slot)
+        let wraps = t.grid.info[slot].flags & WRAPPED != 0 && !r.is_box && to == t.cols
+        let end = to
+        if !wraps { while end > from && (cells[end - 1] & CP_MASK == 0 || cells[end - 1] & CP_MASK == 32) && cells[end - 1] & TAIL == 0 { end -= 1 } }
+        for x in from..std.num.max(end, from) {
+            let c = cells[x]
+            if c & (TAIL | FILLER) != 0 { continue }
+            if c & CLUSTER != 0 { out.push(t.clusters.list[c & CP_MASK]) }
+            else if c & CP_MASK == 0 { out.push(" ") }
+            else { out.push_scalar(cell_cp(c)) }
+        }
+        if row < r.to.row && !wraps { out.push("\n") }
+    }
+    out
+}
+
+/// The text of the screen, without the spaces at the end of each row.
+pub fn Term.screen_text(t: Term) -> str {
+    let top = t.grid.dropped + t.grid.history()
+    let out = ""
+    for y in 0..t.rows {
+        if y > 0 { out.push("\n") }
+        out.push(t.text_of(Range { from: Point { row: top + y, col: 0 }, to: Point { row: top + y, col: t.cols - 1 }, is_box: true }))
+    }
+    out
+}
+
+/// The history and the screen, for an editor or a pager.
+pub fn Term.all_text(t: Term) -> str {
+    let first = t.grid.dropped
+    t.text_of(Range { from: Point { row: first, col: 0 }, to: Point { row: first + t.grid.count - 1, col: t.cols - 1 } }).trim_end()
+}
+
+// ---- Links ----
+
+pub struct Hit { pub uri: str, pub range: Range }
+
+priv fn is_url_char(c: u32) -> bool {
+    if c <= 32 || c == 127 { return false }
+    for b in "\"<>\\^`{|}│┃║".chars() { if b == c { return false } }
+    true
+}
+
+/// The link at a cell: an OSC 8 link, or text that looks like a URL.
+pub fn Term.link_at(t: Term, p: Point) -> Option<Hit> {
+    let c = t.cell_at(p)
+    if cell_link(c) != 0 {
+        let id = cell_link(c)
+        let r = Range { from: p, to: p }
+        while r.from.col > 0 && cell_link(t.cell_at(Point { row: p.row, col: r.from.col - 1 })) == id { r.from.col -= 1 }
+        while r.to.col + 1 < t.cols && cell_link(t.cell_at(Point { row: p.row, col: r.to.col + 1 })) == id { r.to.col += 1 }
+        return .Some(Hit { uri: t.links.list[id].uri.clone(), range: r })
+    }
+    if !is_url_char(cell_cp(c)) { return .None }
+    let from = p
+    let to = p
+    for _ in 0..4096u64 {
+        let .Some(q) = t.prev(from) else { break }
+        if !is_url_char(cell_cp(t.cell_at(q))) { break }
+        from = q
+    }
+    for _ in 0..4096u64 {
+        let .Some(q) = t.next(to) else { break }
+        if !is_url_char(cell_cp(t.cell_at(q))) { break }
+        to = q
+    }
+    let text = t.text_of(Range { from, to })
+    let start = std.u64.MAX
+    for scheme in ["https://", "http://", "file://", "ftp://", "gemini://", "mailto:"] {
+        // The last scheme before the pointer wins.
+        let at: u64 = 0
+        while true {
+            let hit = text.find_from(scheme, at) ?? std.u64.MAX
+            if hit == std.u64.MAX { break }
+            if start == std.u64.MAX || (hit > start && t.step(from, chars_in(text, hit)).before(Point { row: p.row, col: p.col + 1 })) { start = hit }
+            at = hit + 1
+        }
+    }
+    if start == std.u64.MAX { return .None }
+    let end = text.len()
+    // Punctuation at the end belongs to the sentence, not to the URL.
+    while end > start {
+        let b = text.byte(end - 1)
+        let loose = b == '.' || b == ',' || b == ';' || b == ':' || b == '!' || b == '?' || b == '\'' || b == '*'
+        let url: view str = text[start..end]
+        let open = (b == ')' && url.count(")") > url.count("(")) || (b == ']' && url.count("]") > url.count("["))
+        if !loose && !open { break }
+        end -= 1
+    }
+    let r = Range { from: t.step(from, chars_in(text, start)), to: t.step(from, chars_in(text, end).saturating_sub(1)) }
+    if p.before(r.from) || r.to.before(p) { return .None }
+    .Some(Hit { uri: text[start..end].clone(), range: r })
+}
+
+priv fn chars_in(s: str, end: u64) -> u64 {
+    let n: u64 = 0
+    for c in s[0..end].chars() { n += 1 }
+    n
+}
+
+/// The cell `n` cells after `p`.
+priv fn Term.step(t: Term, p: Point, n: u64) -> Point {
+    let at = p.col + n
+    Point { row: p.row + at / t.cols, col: at % t.cols }
+}
+
+// ---- Search ----
+
+priv fn fold(c: u32) -> u32 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// Find `query` before or after `from`. The case has no effect when `query` has no uppercase letter.
+pub fn Term.find(t: Term, query: str, from: Point, back: bool) -> Option<Range> {
+    let want: Vec<u32> = []
+    let exact = false
+    for c in query.chars() { let u: u32 = c + 0; if u >= 'A' && u <= 'Z' { exact = true }; want.push(u) }
+    if want.is_empty() { return .None }
+    let first = t.grid.dropped
+    let count = t.grid.count
+    let n = want.len()
+    if n > t.cols { return .None }
+    let first_lo = want[0]
+    let first_hi = if !exact && first_lo >= 'a' && first_lo <= 'z' { first_lo - 32 } else { first_lo }
+    let want_space = first_lo == 32
+    let start = std.num.clamp(from.row, first, first + count - 1) - first
+    let limit = t.cols + 1 - n
+    for k in 0..count + 1 {
+        let row = first + (if back { (start + count - k % count) % count } else { (start + k) % count })
+        let slot = t.grid.slot(row - first)
+        let cells = t.grid.row(slot)
+        let best: Option<(u64, u64)> = .None
+        for x in 0..limit {
+            // Fast-reject on the first code point before checking boundaries or entering the inner loop.
+            let c0 = cells[x]
+            if c0 == 0 {
+                if !want_space { continue }
+            } else {
+                let cp0 = (c0 & CP_MASK).to_u32()
+                if (cp0 != first_lo && cp0 != first_hi) || c0 & (CLUSTER | TAIL) != 0 { continue }
+            }
+            // The first row counts only on one side of the start. The last step looks at its other side.
+            if k == 0 && ((back && x >= from.col) || (!back && x <= from.col)) { continue }
+            let cx = x + (if c0 & WIDE != 0 { 2 } else { 1 })
+            let same = true
+            for i in 1..n {
+                while cx < t.cols && cells[cx] & (TAIL | FILLER) != 0 { cx += 1 }
+                if cx >= t.cols { same = false; break }
+                let c = cells[cx]
+                let cp = if c & CP_MASK == 0 { 32 } else { cell_cp(c) }
+                if c & CLUSTER != 0 || (if exact { cp } else { fold(cp) }) != want[i] { same = false; break }
+                cx += if c & WIDE != 0 { 2 } else { 1 }
+            }
+            if same { best = .Some((x, cx - 1)); if !back { break } }
+        }
+        if best is .Some((x, end_col)) { return .Some(Range { from: Point { row, col: x }, to: Point { row, col: end_col } }) }
+    }
+    .None
+}

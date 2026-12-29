@@ -1,0 +1,303 @@
+/// The bytes that a key sends to the program: the xterm encoding, modifyOtherKeys and the kitty keyboard protocol.
+namespace kaiju
+
+pub const SHIFT: u32 = 1
+pub const ALT: u32 = 2
+pub const CTRL: u32 = 4
+pub const SUPER: u32 = 8
+pub const CAPS: u32 = 64
+pub const NUM: u32 = 128
+
+/// One key event. `sym` is the XKB symbol, `plain` is the symbol without Shift, and `us` is the symbol of the same key on a US keyboard.
+pub struct Key {
+    pub sym: u32 = 0
+    pub plain: u32 = 0
+    pub us: u32 = 0
+    pub mods: u32 = 0
+    /// 0 is a release, 1 is a press and 2 is a repeat.
+    pub action: u32 = 1
+    pub text: str = ""
+}
+
+/// The Unicode character of an XKB symbol, or 0.
+pub fn sym_char(sym: u32) -> u32 {
+    if (sym >= 0x20 && sym <= 0x7e) || (sym >= 0xa0 && sym <= 0xff) { return sym }
+    if sym & 0xff000000 == 0x1000000 { return sym & 0xffffff }
+    0
+}
+
+/// The keys that send a letter or `~` after `ESC [`: the number and the last byte.
+priv fn arrow_code(sym: u32) -> Option<(u32, u8)> {
+    match sym {
+        0xff52 | 0xff97 => .Some((1, 'A')), 0xff54 | 0xff99 => .Some((1, 'B')), 0xff53 | 0xff98 => .Some((1, 'C')), 0xff51 | 0xff96 => .Some((1, 'D'))
+        0xff9d => .Some((1, 'E')), 0xff57 | 0xff9c => .Some((1, 'F')), 0xff50 | 0xff95 => .Some((1, 'H'))
+        0xffbe => .Some((1, 'P')), 0xffbf => .Some((1, 'Q')), 0xffc0 => .Some((1, 'R')), 0xffc1 => .Some((1, 'S'))
+        0xff63 | 0xff9e => .Some((2, '~')), 0xffff | 0xff9f => .Some((3, '~')), 0xff55 | 0xff9a => .Some((5, '~')), 0xff56 | 0xff9b => .Some((6, '~'))
+        0xffc2 => .Some((15, '~')), 0xffc3 => .Some((17, '~')), 0xffc4 => .Some((18, '~')), 0xffc5 => .Some((19, '~'))
+        0xffc6 => .Some((20, '~')), 0xffc7 => .Some((21, '~')), 0xffc8 => .Some((23, '~')), 0xffc9 => .Some((24, '~'))
+        _ => .None
+    }
+}
+
+/// F13 to F20 in the xterm encoding.
+priv const HIGH_F: [u8; 8] = [25, 26, 28, 29, 31, 32, 33, 34]
+
+/// The number of a key in the kitty protocol, for keys without a character. 0 is no number.
+priv fn kitty_code(sym: u32) -> u32 {
+    if sym >= 0xffca && sym <= 0xffe0 { return sym - 0xffca + 57376 }
+    if sym >= 0xffb0 && sym <= 0xffb9 { return sym - 0xffb0 + 57399 }
+    match sym {
+        0xff1b => 27, 0xff0d => 13, 0xff09 | 0xfe20 => 9, 0xff08 => 127
+        0xffe5 => 57358, 0xff14 => 57359, 0xff7f => 57360, 0xff61 => 57361, 0xff13 => 57362, 0xff67 => 57363
+        0xffae => 57409, 0xffaf => 57410, 0xffaa => 57411, 0xffad => 57412, 0xffab => 57413, 0xff8d => 57414, 0xffbd => 57415, 0xffac => 57416
+        0xff96 => 57417, 0xff98 => 57418, 0xff97 => 57419, 0xff99 => 57420, 0xff9a => 57421, 0xff9b => 57422, 0xff95 => 57423, 0xff9c => 57424
+        0xff9e => 57425, 0xff9f => 57426, 0xff9d => 57427
+        0xffe1 => 57441, 0xffe3 => 57442, 0xffe9 => 57443, 0xffeb => 57444, 0xffed => 57445, 0xffe7 => 57446
+        0xffe2 => 57447, 0xffe4 => 57448, 0xffea => 57449, 0xffec => 57450, 0xffee => 57451, 0xffe8 => 57452, 0xfe03 => 57453
+        _ => 0
+    }
+}
+
+priv fn is_modifier(sym: u32) -> bool { (sym >= 0xffe1 && sym <= 0xffee) || sym == 0xfe03 || sym == 0xff7f || sym == 0xff14 || sym == 0xffe5 }
+
+/// The control character for a key with Ctrl, or the character itself.
+priv fn control(c: u32) -> u32 {
+    if c >= 'a' && c <= 'z' { return c - 96 }
+    if c >= '@' && c <= '_' { return c - 64 }
+    match c {
+        ' ' | '2' | '`' => 0, '3' => 27, '4' => 28, '5' => 29, '6' | '~' => 30, '7' | '/' => 31, '8' | '?' => 127
+        _ => c
+    }
+}
+
+/// Write the bytes for a key. `flags` holds the kitty keyboard flags of the program.
+pub fn encode_key(k: Key, m: Modes, flags: u8, mut out: std.bytes.Bytes) {
+    if flags != 0 { kitty_key(k, m, flags, mut out) } else if k.action != 0 { xterm_key(k, m, mut out) }
+}
+
+priv fn push_text(s: str, mut out: std.bytes.Bytes) { out.push_str(s) }
+
+priv fn push_cp(c: u32, mut out: std.bytes.Bytes) { out.push_str(std.text.from_scalar(c)) }
+
+priv fn xterm_key(k: Key, m: Modes, mut out: std.bytes.Bytes) {
+    let mods = k.mods & (SHIFT | ALT | CTRL | SUPER)
+    let n = mods + 1
+    if is_modifier(k.sym) { return }
+    // The number keys of the keypad send their own codes only while Num Lock is off.
+    if m.app_keypad && k.mods & NUM == 0 && mods == 0 {
+        let code: u32 = match k.sym { 0xff8d => 'M', 0xffab => 'k', 0xffad => 'm', 0xffaa => 'j', 0xffaf => 'o', 0xffac => 'l', _ => 0 }
+        if code != 0 { out.push_str("\x1bO"); push_cp(code, mut out); return }
+    }
+    if arrow_code(k.sym) is .Some((number, last)) {
+        let letter = last != '~'
+        if mods == 0 {
+            if letter {
+                out.push_str(if last >= 'P' || m.app_cursor { "\x1bO" } else { "\x1b[" })
+                out.push_byte(last)
+            } else { out.push_str("\x1b[$number~") }
+        } else {
+            out.push_str("\x1b[$number;$n")
+            out.push_byte(last)
+        }
+        return
+    }
+    if k.sym >= 0xffca && k.sym <= 0xffd1 {
+        let f = HIGH_F[(k.sym - 0xffca).to_u64()]
+        out.push_str(if mods == 0 { "\x1b[$f~" } else { "\x1b[$f;$n~" })
+        return
+    }
+    let alt = mods & ALT != 0
+    match k.sym {
+        0xff0d | 0xff8d => {
+            // Omarchy sends these two so that a program can see Shift with Enter.
+            if mods == SHIFT || mods == SHIFT | ALT { out.push_str("\x1b[13;${n}u") }
+            else if m.other_keys == 2 && mods != 0 { out.push_str("\x1b[27;$n;13~") }
+            else { if alt { out.push_byte(27) }; out.push_str(if m.newline { "\r\n" } else { "\r" }) }
+            return
+        }
+        0xff1b => { if alt { out.push_byte(27) }; out.push_byte(27); return }
+        0xff08 => { if alt { out.push_byte(27) }; out.push_byte(if mods & CTRL != 0 { 8 } else { 127 }); return }
+        0xff09 | 0xfe20 => {
+            if mods == SHIFT { out.push_str("\x1b[Z") }
+            else if m.other_keys == 2 && mods & (CTRL | SHIFT) != 0 { out.push_str("\x1b[27;$n;9~") }
+            else { if alt { out.push_byte(27) }; out.push_str(if mods & SHIFT != 0 { "\x1b[Z" } else { "\t" }) }
+            return
+        }
+        _ => {}
+    }
+    if mods & CTRL == 0 {
+        if k.text.is_empty() { return }
+        if alt && m.other_keys == 2 && sym_char(k.sym) != 0 { out.push_str("\x1b[27;$n;${sym_char(k.sym)}~"); return }
+        if alt { out.push_byte(27) }
+        push_text(k.text, mut out)
+        return
+    }
+    let c = latin(k)
+    if c == 0 { push_text(k.text, mut out); return }
+    let code = control(c)
+    if m.other_keys == 2 || (m.other_keys == 1 && (code == c || mods & SHIFT != 0)) { out.push_str("\x1b[27;$n;$c~"); return }
+    if alt { out.push_byte(27) }
+    push_cp(code, mut out)
+}
+
+/// The character of a key for a shortcut. A keyboard without Latin letters gives the letter of the US keyboard.
+pub fn latin(k: Key) -> u32 {
+    let c = sym_char(k.sym)
+    if c > 0 && c < 128 { return c }
+    let us = sym_char(k.us)
+    if us > 0 && us < 128 { return us }
+    c
+}
+
+priv fn kitty_key(k: Key, m: Modes, flags: u8, mut out: std.bytes.Bytes) {
+    let all = flags & 8 != 0
+    let events = flags & 2 != 0
+    if k.action == 0 && !events { return }
+    let mods = if all { k.mods } else { k.mods & (SHIFT | ALT | CTRL | SUPER) }
+    let real = mods & (SHIFT | ALT | CTRL | SUPER)
+    let named = kitty_code(k.sym)
+    if is_modifier(k.sym) && !all { return }
+    let kind = if events && k.action != 1 { ":${if k.action == 0 { 3u32 } else { 2u32 }}" } else { "" }
+    let field = if mods != 0 || kind.len() > 0 { "${mods + 1}$kind" } else { "" }
+    if named == 13 || named == 9 || named == 127 {
+        if !all {
+            if k.action == 0 { return }
+            if real == 0 { out.push_byte(if named == 13 { 13 } else if named == 9 { 9 } else { 127 }); return }
+        }
+    }
+    // The keypad sends its own numbers, but only a program that asks for all keys gets them for text.
+    let is_text = !k.text.is_empty() && k.text.byte(0) >= 32 && k.text.byte(0) != 127
+    if is_text && !all && k.action != 0 && real & (ALT | CTRL | SUPER) == 0 { push_text(k.text, mut out); return }
+    if k.sym < 0xff80 || k.sym > 0xffb9 {
+        if arrow_code(k.sym) is .Some((number, last)) {
+            // F3 has a number here, because `ESC [ R` is also a cursor report.
+            let number = if last == 'R' { 13u32 } else { number }
+            let last = if last == 'R' { '~' } else { last }
+            if field.is_empty() && number == 1 { out.push_str(if m.app_cursor && last < 'P' && flags & 1 == 0 { "\x1bO" } else { "\x1b[" }) }
+            else if field.is_empty() { out.push_str("\x1b[$number") } else { out.push_str("\x1b[$number;$field") }
+            out.push_byte(last)
+            return
+        }
+    }
+    let code = if named != 0 { named } else if sym_char(k.plain) != 0 { lower(sym_char(k.plain)) } else { sym_char(k.sym) }
+    if code == 0 {
+        if k.action != 0 { push_text(k.text, mut out) }
+        return
+    }
+    let number = "$code"
+    if flags & 4 != 0 && named == 0 {
+        let shifted = if mods & SHIFT != 0 { sym_char(k.sym) } else { 0 }
+        let base = sym_char(k.us)
+        if shifted != 0 && shifted != code { number = "$code:$shifted" }
+        if base != 0 && base != code { number = if shifted != 0 && shifted != code { "$code:$shifted:$base" } else { "$code::$base" } }
+    }
+    let text = ""
+    if all && flags & 16 != 0 && is_text && k.action != 0 && real & (CTRL | ALT | SUPER) == 0 {
+        for c in k.text.chars() { let v = c + 0; if text.len() > 0 { text.push(":") }; text.push("$v") }
+    }
+    if !text.is_empty() { out.push_str("\x1b[$number;$field;${text}u") }
+    else if !field.is_empty() { out.push_str("\x1b[$number;${field}u") }
+    else { out.push_str("\x1b[${number}u") }
+}
+
+/// One mouse event for the program. `button` is 0 to 2 for the buttons, 3 for no button, and 64 and above for the wheel.
+pub struct Mouse { pub button: u32, pub press: bool = true, pub motion: bool = false, pub mods: u32 = 0, pub x: u64 = 0, pub y: u64 = 0, pub px: u64 = 0, pub py: u64 = 0 }
+
+/// Write a mouse report. Return false when the program did not ask for this event.
+pub fn encode_mouse(e: Mouse, m: Modes, mut out: std.bytes.Bytes) -> bool {
+    if m.mouse == 0 { return false }
+    if e.motion && (m.mouse < 1002 || (m.mouse == 1002 && e.button == 3)) { return false }
+    if m.mouse == 9 && (!e.press || e.motion || e.button > 2) { return false }
+    let code = e.button + (if e.motion { 32 } else { 0 })
+    if m.mouse != 9 { code += (if e.mods & SHIFT != 0 { 4 } else { 0 }) + (if e.mods & ALT != 0 { 8 } else { 0 }) + (if e.mods & CTRL != 0 { 16 } else { 0 }) }
+    let x = e.x + 1
+    let y = e.y + 1
+    let end = if e.press { "M" } else { "m" }
+    match m.mouse_format {
+        1006 => out.push_str("\x1b[<$code;$x;$y$end"),
+        1016 => out.push_str("\x1b[<$code;${e.px};${e.py}$end"),
+        1015 => out.push_str("\x1b[${(if e.press { code } else { (code & ~3u32) | 3 }) + 32};$x;${y}M"),
+        _ => {
+            let code = if e.press { code } else { (code & ~3u32) | 3 }
+            let wide = m.mouse_format == 1005
+            let most: u64 = if wide { 2015 } else { 223 }
+            if x > most || y > most { return true }
+            out.push_str("\x1b[M")
+            for v in [code.to_u64() + 32, x + 32, y + 32] { if wide { push_cp(v.to_u32(), mut out) } else { out.push_byte(v.to_u8()) } }
+        }
+    }
+    true
+}
+
+test "keys in the xterm encoding" {
+    assert sent(Key { sym: 'a', text: "a" }, Modes {}, 0) == "a"
+    assert sent(Key { sym: 'a', text: "a", mods: CTRL }, Modes {}, 0) == "\x01"
+    assert sent(Key { sym: 'a', text: "a", mods: ALT }, Modes {}, 0) == "\x1ba"
+    assert sent(Key { sym: ' ', text: " ", mods: CTRL }, Modes {}, 0) == "\0"
+    assert sent(Key { sym: '/', text: "/", mods: CTRL }, Modes {}, 0) == "\x1f"
+    assert sent(Key { sym: 'C', plain: 'c', text: "C", mods: CTRL | SHIFT }, Modes {}, 0) == "\x03"
+    assert sent(Key { sym: 0x6d3, us: 'c', text: "с", mods: CTRL }, Modes {}, 0) == "\x03"
+    assert sent(Key { sym: 0xff52 }, Modes {}, 0) == "\x1b[A"
+    assert sent(Key { sym: 0xff52 }, Modes { app_cursor: true }, 0) == "\x1bOA"
+    assert sent(Key { sym: 0xff52, mods: CTRL }, Modes { app_cursor: true }, 0) == "\x1b[1;5A"
+    assert sent(Key { sym: 0xffbe }, Modes {}, 0) == "\x1bOP"
+    assert sent(Key { sym: 0xffc2, mods: SHIFT }, Modes {}, 0) == "\x1b[15;2~"
+    assert sent(Key { sym: 0xffff }, Modes {}, 0) == "\x1b[3~"
+    assert sent(Key { sym: 0xff08, mods: CTRL }, Modes {}, 0) == "\x08"
+    assert sent(Key { sym: 0xfe20, mods: SHIFT }, Modes {}, 0) == "\x1b[Z"
+    assert sent(Key { sym: 0xff0d, mods: SHIFT }, Modes {}, 0) == "\x1b[13;2u"
+    assert sent(Key { sym: 0xff0d, mods: SHIFT | ALT }, Modes {}, 0) == "\x1b[13;4u"
+    assert sent(Key { sym: 'a', text: "a", action: 0 }, Modes {}, 0) == ""
+    assert sent(Key { sym: 'i', text: "i", mods: CTRL }, Modes { other_keys: 2 }, 0) == "\x1b[27;5;105~"
+    assert sent(Key { sym: ';', text: ";", mods: CTRL }, Modes { other_keys: 1 }, 0) == "\x1b[27;5;59~"
+}
+
+test "keys in the kitty protocol" {
+    assert sent(Key { sym: 'a', plain: 'a', text: "a" }, Modes {}, 1) == "a"
+    assert sent(Key { sym: 'a', plain: 'a', text: "a", mods: CTRL }, Modes {}, 1) == "\x1b[97;5u"
+    assert sent(Key { sym: 'A', plain: 'a', text: "A", mods: CTRL | SHIFT }, Modes {}, 1) == "\x1b[97;6u"
+    assert sent(Key { sym: 'A', plain: 'a', us: 'a', text: "A", mods: CTRL | SHIFT }, Modes {}, 5) == "\x1b[97:65;6u"
+    assert sent(Key { sym: 0xff1b, text: "\x1b" }, Modes {}, 1) == "\x1b[27u"
+    assert sent(Key { sym: 0xff0d, text: "\r" }, Modes {}, 1) == "\r"
+    assert sent(Key { sym: 0xff0d, text: "\r" }, Modes {}, 8) == "\x1b[13u"
+    assert sent(Key { sym: 0xff0d, text: "\r", mods: SHIFT }, Modes {}, 1) == "\x1b[13;2u"
+    assert sent(Key { sym: 'a', plain: 'a', action: 0 }, Modes {}, 3) == "\x1b[97;1:3u"
+    assert sent(Key { sym: 'a', plain: 'a', text: "a", action: 2, mods: CTRL }, Modes {}, 3) == "\x1b[97;5:2u"
+    assert sent(Key { sym: 0xff52 }, Modes {}, 1) == "\x1b[A"
+    assert sent(Key { sym: 0xff52, mods: SHIFT }, Modes {}, 1) == "\x1b[1;2A"
+    assert sent(Key { sym: 0xff52, action: 0 }, Modes {}, 3) == "\x1b[1;1:3A"
+    assert sent(Key { sym: 0xffc0 }, Modes {}, 1) == "\x1b[13~"
+    assert sent(Key { sym: 0xffe1 }, Modes {}, 1) == ""
+    assert sent(Key { sym: 0xffe1, mods: SHIFT }, Modes {}, 8) == "\x1b[57441;2u"
+    assert sent(Key { sym: 'A', plain: 'a', text: "A", mods: SHIFT }, Modes {}, 24) == "\x1b[97;2;65u"
+    assert sent(Key { sym: 'a', plain: 'a', text: "a" }, Modes {}, 24) == "\x1b[97;;97u"
+}
+
+test "mouse reports" {
+    let sgr = Modes { mouse: 1000, mouse_format: 1006 }
+    assert moused(Mouse { button: 0, x: 4, y: 2 }, sgr) == "\x1b[<0;5;3M"
+    assert moused(Mouse { button: 0, x: 4, y: 2, press: false }, sgr) == "\x1b[<0;5;3m"
+    assert moused(Mouse { button: 64, x: 300, y: 2, mods: CTRL }, sgr) == "\x1b[<80;301;3M"
+    assert moused(Mouse { button: 0, motion: true }, sgr) == ""
+    assert moused(Mouse { button: 0, motion: true }, Modes { mouse: 1002, mouse_format: 1006 }) == "\x1b[<32;1;1M"
+    assert moused(Mouse { button: 3, motion: true }, Modes { mouse: 1002, mouse_format: 1006 }) == ""
+    assert moused(Mouse { button: 2, x: 1, y: 1 }, Modes { mouse: 1000 }) == "\x1b[M\"\"\""
+    assert moused(Mouse { button: 1, px: 77, py: 9 }, Modes { mouse: 1003, mouse_format: 1016 }) == "\x1b[<1;77;9M"
+}
+
+priv fn sent(k: Key, m: Modes, flags: u8) -> str {
+    let out = std.bytes.Bytes.new()
+    encode_key(k, m, flags, mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn moused(e: Mouse, m: Modes) -> str {
+    let out = std.bytes.Bytes.new()
+    let _ = encode_mouse(e, m, mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn lower(c: u32) -> u32 {
+    for x in std.text.from_scalar(c).chars() { return std.text.lower_char(x) + 0 }
+    c
+}

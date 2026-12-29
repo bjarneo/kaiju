@@ -1,0 +1,21 @@
+/// Kaiju, a terminal for Linux on Wayland.
+Package {
+    name: "kaiju"
+    src: "src"
+    entry: "kaiju.main"
+    toolchain: "0.0.22"
+    ffi: Ffi {
+        symbols: ["kj_*", "gl*"]
+        linux: Link {
+            c_sources: [
+                "native/window.c", "native/font.c", "native/pty.c", "native/gl.c", "native/picture.c"
+                "native/protocol/xdg-shell.c", "native/protocol/xdg-decoration.c", "native/protocol/viewporter.c"
+                "native/protocol/fractional-scale.c", "native/protocol/primary-selection.c", "native/protocol/cursor-shape.c"
+                "native/protocol/text-input.c", "native/protocol/xdg-activation.c", "native/protocol/tablet.c"
+            ]
+            include_dirs: ["native", "native/protocol"]
+            c_flags: ["-O2", "-std=gnu11", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Wno-missing-field-initializers", "-D_GNU_SOURCE", "-I/usr/include/freetype2", "-I/usr/include/harfbuzz"]
+            libs: ["wayland-client", "wayland-egl", "EGL", "GL", "xkbcommon", "freetype", "harfbuzz", "fontconfig", "png", "turbojpeg", "webp", "m"]
+        }
+    }
+}

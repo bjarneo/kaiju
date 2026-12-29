@@ -1,0 +1,260 @@
+/// The glyphs that the GPU has. Each glyph goes into a texture one time.
+namespace kaiju
+
+pub const SOLID: u32 = 0
+pub const MASK: u32 = 1
+pub const COLOR: u32 = 2
+
+pub const TEXTURE_2D: u32 = 0x0de1
+priv const ATLAS: u64 = 2048
+
+/// Where a glyph is in the texture, and where it goes in the cell.
+@derive(Copy)
+pub struct Glyph { pub x: i32 = 0, pub y: i32 = 0, pub w: u32 = 0, pub h: u32 = 0, pub u: u32 = 0, pub v: u32 = 0, pub kind: u32 = 0 }
+
+/// One glyph of a shaped text: its number in `Fonts.list`, and its place in pixels from the first cell.
+@derive(Copy)
+pub struct Placed { pub glyph: u32, pub x: i32 }
+
+/// A texture that fills in rows, from the top to the bottom.
+priv struct Atlas { texture: u32 = 0, x: u64 = 0, y: u64 = 0, tall: u64 = 0 }
+
+/// The size of a cell and of the lines in it, in whole pixels.
+@derive(Copy)
+pub struct Cell { pub w: u64 = 8, pub h: u64 = 16, pub base: i32 = 12, pub thick: u64 = 1, pub under: i32 = 14, pub strike: i32 = 8 }
+
+pub struct Fonts {
+    pub cell: Cell
+    pub list: Vec<Glyph>
+    /// The number of each glyph below U+3000, for the four styles.
+    priv fast: Vec<u32>
+    priv slow: Map<u64, u32>
+    priv shapes: Map<str, Vec<Placed>>
+    priv mask: Atlas
+    priv color: Atlas
+    priv own: [u64; 4]
+    /// The texture has no more room. The caller must call `clear` and draw all rows again.
+    pub full: bool = false
+}
+
+pub fn Fonts.mask_texture(f: Fonts) -> u32 { f.mask.texture }
+pub fn Fonts.color_texture(f: Fonts) -> u32 { f.color.texture }
+
+priv fn new_atlas(color: bool) -> Atlas needs { Host } {
+    let t: u32 = 0
+    Gl.new_textures(1, mut t)
+    Gl.bind_texture(TEXTURE_2D, t)
+    Gl.texture_set(TEXTURE_2D, 0x2801, 0x2600)
+    Gl.texture_set(TEXTURE_2D, 0x2800, 0x2600)
+    Gl.texture_set(TEXTURE_2D, 0x2802, 0x812f)
+    Gl.texture_set(TEXTURE_2D, 0x2803, 0x812f)
+    if color { Gl.texture(TEXTURE_2D, 0, 0x8058, ATLAS.to_i32(), ATLAS.to_i32(), 0, 0x1908, 0x1401, .None) }
+    else { Gl.texture(TEXTURE_2D, 0, 0x8229, ATLAS.to_i32(), ATLAS.to_i32(), 0, 0x1903, 0x1401, .None) }
+    Atlas { texture: t }
+}
+
+/// Load the fonts. `size` is the height of the font in pixels. Return `.None` when the system has no font.
+pub fn Fonts.new(name: str, size: f32, line_height: f32, fresh: bool) -> Option<Fonts> needs { Host } {
+    let .Some(cell) = load_cell(name, size, line_height, fresh) else { return .None }
+    let f = Fonts {
+        cell
+        list: []
+        fast: Vec.filled(0x3000 * 4, 0u32)
+        slow: Map.new()
+        shapes: Map.new()
+        mask: new_atlas(false)
+        color: Atlas {}
+        own: own_fonts()
+    }
+    .Some(move f)
+}
+
+/// Change the font or its size. Return false when there is no such font.
+pub fn Fonts.load(mut f: Fonts, name: str, size: f32, line_height: f32, fresh: bool) -> bool needs { Host } {
+    let .Some(cell) = load_cell(name, size, line_height, fresh) else { return false }
+    f.cell = cell
+    f.own = own_fonts()
+    f.clear()
+    true
+}
+
+/// The numbers of the regular, bold, italic and bold italic fonts.
+priv fn own_fonts() -> [u64; 4] needs { Host } {
+    let own: [u64; 4] = [0; 4]
+    for i in 0..4u32 { own[i.to_u64()] = Sys.find(i, 'M', false) >> 32 }
+    own
+}
+
+priv fn load_cell(name: str, size: f32, line_height: f32, fresh: bool) -> Option<Cell> needs { Host } {
+    let m = Metrics {}
+    if !Sys.fonts(name, size, fresh, mut m) { return .None }
+    let w = std.num.max(std.f32.round(m.width).to_u64(), 2)
+    let natural = std.f32.round(m.height)
+    let h = std.num.max(std.f32.round(natural * line_height).to_u64(), 4)
+    let gap = (h.to_f32() - natural) / 2.0
+    let base = std.f32.round(m.ascent + gap).to_i32()
+    let thick = std.num.max(std.f32.round(m.thickness).to_u64(), 1)
+    let under = std.num.clamp(base + std.f32.round(m.underline).to_i32() - (thick / 2).to_i32(), 0, (h - thick).to_i32())
+    let strike = std.num.clamp(base - std.f32.round(m.strike).to_i32() - (thick / 2).to_i32(), 0, (h - thick).to_i32())
+    .Some(Cell { w, h, base, thick, under, strike })
+}
+
+/// Forget all glyphs.
+pub fn Fonts.clear(mut f: Fonts) {
+    f.list.clear()
+    std.slice.fill(mut f.fast, 0)
+    f.slow.clear()
+    f.shapes.clear()
+    f.mask.x = 0; f.mask.y = 0; f.mask.tall = 0
+    f.color.x = 0; f.color.y = 0; f.color.tall = 0
+    f.full = false
+}
+
+/// Put pixels into a texture and return their place.
+priv fn Fonts.store(mut f: Fonts, w: u64, h: u64, pixels: [u8], color: bool) -> (u32, u32) needs { Host } {
+    if color && f.color.texture == 0 { f.color = new_atlas(true) }
+    let a = if color { (f.color.x, f.color.y, f.color.tall) } else { (f.mask.x, f.mask.y, f.mask.tall) }
+    let (x, y, tall) = a
+    if x + w + 1 > ATLAS { x = 0; y += tall; tall = 0 }
+    if y + h + 1 > ATLAS || w + 1 > ATLAS { f.full = true; return (0, 0) }
+    Gl.bind_texture(TEXTURE_2D, if color { f.color.texture } else { f.mask.texture })
+    Gl.pixel_store(0x0cf5, 1)
+    Gl.texture_part(TEXTURE_2D, 0, x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), if color { 0x1908 } else { 0x1903 }, 0x1401, pixels)
+    let next = (x + w + 1, y, std.num.max(tall, h + 1))
+    if color { f.color.x = next.0; f.color.y = next.1; f.color.tall = next.2 } else { f.mask.x = next.0; f.mask.y = next.1; f.mask.tall = next.2 }
+    (x.to_u32(), y.to_u32())
+}
+
+priv fn Fonts.add(mut f: Fonts, g: Glyph) -> u32 {
+    f.list.push(g)
+    (f.list.len() - 1).to_u32()
+}
+
+priv fn Fonts.add_canvas(mut f: Fonts, c: Canvas, y: i32) -> u32 needs { Host } {
+    let (u, v) = f.store(c.w, c.h, c.a, false)
+    f.add(Glyph { x: 0, y, w: c.w.to_u32(), h: c.h.to_u32(), u, v, kind: MASK })
+}
+
+/// Icons of the private use areas. Many of them are wider than one cell.
+priv fn is_icon(cp: u32) -> bool { (cp >= 0xe000 && cp <= 0xf8ff) || cp >= 0xf0000 }
+
+/// The glyph of one code point. `cells` is its width, and `room` tells that the next cell is empty.
+@inline
+pub fn Fonts.get(mut f: Fonts, style: u64, cp: u32, cells: u64, room: bool) -> u32 needs { Host } {
+    if cp < 0x3000 && cells == 1 {
+        let n = f.fast[style * 0x3000 + cp.to_u64()]
+        if n != 0 { return n - 1 }
+    }
+    f.make(style, cp, cells, room)
+}
+
+priv fn Fonts.make(mut f: Fonts, style: u64, cp: u32, cells: u64, room: bool) -> u32 needs { Host } {
+    let key = cp.to_u64() | (style << 32) | (cells << 34) | (if room && is_icon(cp) { 1u64 << 40 } else { 0 })
+    if cp >= 0x3000 || cells != 1 { if f.slow.lookup(key) is .Some(n) { return n } }
+    let c = f.cell
+    let n: u32 = if is_sprite(cp) { f.add_canvas(draw_sprite(cp, c.w * cells, c.h, c.thick.to_f32()), 0) } else {
+        let color = cells == 2 && width_class(cp) & W_EMOJI != 0
+        let found = Sys.find(style.to_u32(), cp, color)
+        if found == 0 { f.missing(cells) } else { f.draw((found >> 32).to_u32(), (found & 0xffffffff).to_u32(), cells, if is_icon(cp) { if room { 2u32 } else { 1u32 } } else { 0u32 }) }
+    }
+    if cp < 0x3000 && cells == 1 { f.fast[style * 0x3000 + cp.to_u64()] = n + 1 } else { f.slow.insert(key, n) }
+    n
+}
+
+/// A box for a character that no font has.
+priv fn Fonts.missing(mut f: Fonts, cells: u64) -> u32 needs { Host } {
+    let c = f.cell
+    let w = c.w * cells
+    let box = Canvas.new(w, c.h)
+    let t = c.thick
+    let (x0, x1, y0, y1) = (t, w.saturating_sub(t + 1), c.h / 5, c.h - c.h / 5)
+    for y in y0..y1 {
+        for x in x0..x1 { if x < x0 + t || x + t >= x1 || y < y0 + t || y + t >= y1 { box.a[y * w + x] = 150 } }
+    }
+    f.add_canvas(box, 0)
+}
+
+/// Draw a glyph of a font. `icon` is 0 for text, 1 for an icon that must fit one cell and 2 for an icon with room for two.
+priv fn Fonts.draw(mut f: Fonts, font: u32, glyph: u32, cells: u64, icon: u32) -> u32 needs { Host } {
+    let c = f.cell
+    let w = c.w * cells
+    let number = font.to_u64()
+    let own = number == f.own[0] || number == f.own[1] || number == f.own[2] || number == f.own[3]
+    let fit_w = if icon == 2 { (c.w * 2).to_f32() } else if icon == 1 || !own { w.to_f32() } else { 0.0 }
+    let fit_h = if icon != 0 || !own { c.h.to_f32() } else { 0.0 }
+    // A glyph of a different font goes to the middle of its cells.
+    let shift = if own || icon != 0 { 0.0 } else { std.f32.max(0.0, std.f32.floor((w.to_f32() - Sys.advance(font, glyph)) / 2.0)) }
+    let d = Drawn {}
+    if !Sys.glyph(font, glyph, shift, fit_w, fit_h, mut d) || d.w == 0 || d.h == 0 { return f.add(Glyph {}) }
+    let color = d.color != 0
+    let pixels = Vec.filled(d.w.to_u64() * d.h.to_u64() * (if color { 4 } else { 1 }), 0u8)
+    Sys.glyph_take(mut pixels)
+    let (u, v) = f.store(d.w.to_u64(), d.h.to_u64(), pixels, color)
+    let x = d.left
+    let y = c.base - d.top
+    if color {
+        x = (w.to_i32() - d.w.to_i32()) / 2
+        y = (c.h.to_i32() - d.h.to_i32()) / 2
+    } else if icon == 1 {
+        x = std.num.max((w.to_i32() - d.w.to_i32()) / 2, 0)
+    }
+    if icon != 0 { y = (c.h.to_i32() - d.h.to_i32()) / 2 }
+    f.add(Glyph { x, y, w: d.w, h: d.h, u, v, kind: if color { COLOR } else { MASK } })
+}
+
+/// Shape text that has marks, joiners or ligatures, and return its glyphs.
+pub fn Fonts.shape(mut f: Fonts, style: u64, text: str, cells: u64) -> Vec<Placed> needs { Host } {
+    let key = "$style$cells$text"
+    if f.shapes.lookup(key) is .Some(found) { return found }
+    let points: Vec<u32> = []
+    for ch in text.chars() { points.push(ch + 0) }
+    let out: Vec<Placed> = []
+    if !points.is_empty() {
+        let color = points[0] >= 0x80 && (width_class(points[0]) & (W_EMOJI | W_REGIONAL) != 0) && (cells == 2 || points.len() > 1)
+        let found = Sys.find(style.to_u32(), points[0], color)
+        let font = (found >> 32).to_u32()
+        let glyphs: Vec<u32> = Vec.filled(points.len() * 2 + 8, 0u32)
+        let clusters: Vec<u32> = Vec.filled(points.len() * 2 + 8, 0u32)
+        let xs: Vec<f32> = Vec.filled(points.len() * 2 + 8, 0.0f32)
+        let n = Sys.shape(font, points, mut glyphs, mut clusters, mut xs).to_u64()
+        for i in 0..n {
+            let at = clusters[i].to_u64()
+            // A character that this font does not have comes from a different font.
+            if glyphs[i] == 0 {
+                let cp = points[at]
+                if cp == 0x200d || (cp >= 0xfe00 && cp <= 0xfe0f) { continue }
+                let g = f.make(style, cp, cells, false)
+                out.push(Placed { glyph: g, x: 0 })
+                continue
+            }
+            let slow_key = glyphs[i].to_u64() | (font.to_u64() << 32) | (cells << 41) | (1u64 << 63)
+            let g = if f.slow.lookup(slow_key) is .Some(g) { g } else {
+                let g = f.draw(font, glyphs[i], cells, 0)
+                f.slow.insert(slow_key, g)
+                g
+            }
+            if f.list[g].w > 0 { out.push(Placed { glyph: g, x: std.f32.round(xs[i]).to_i32() }) }
+        }
+    }
+    if f.shapes.len() > 8192 { f.shapes.clear() }
+    f.shapes.insert(key, out.clone())
+    out
+}
+
+/// The glyph of an underline: 3 is curly, 4 is dotted and 5 is dashed.
+pub fn Fonts.underline(mut f: Fonts, kind: u32) -> u32 needs { Host } {
+    let key = (1u64 << 62) | kind.to_u64()
+    if f.slow.lookup(key) is .Some(n) { return n }
+    let c = f.cell
+    let line = draw_underline(kind, c.w, c.thick.to_f32())
+    let y = std.num.clamp(c.under + (c.thick / 2).to_i32() - (line.h / 2).to_i32(), 0, std.num.max(c.h.to_i32() - line.h.to_i32(), 0))
+    let n = f.add_canvas(line, y)
+    f.slow.insert(key, n)
+    n
+}
+
+/// Characters that a font can join into one ligature.
+@inline
+pub fn joins(cp: u32) -> bool {
+    match cp { '-' | '=' | '<' | '>' | '!' | '&' | '|' | ':' | '/' | '*' | '+' | '.' | '?' | '#' | '~' | '^' | '%' | '$' | '@' | '\\' | '_' | ';' => true, _ => false }
+}

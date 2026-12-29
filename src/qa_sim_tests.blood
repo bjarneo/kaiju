@@ -1,0 +1,253 @@
+/// Deep QA simulations, edge-case probes, invariants, and streaming equivalence tests.
+namespace kaiju
+
+/// Verify structural invariants of a terminal grid and state.
+priv fn check_invariants(t: Term) {
+    assert t.cols >= 1 && t.rows >= 1
+    assert t.cur.x < t.cols && t.cur.y < t.rows
+    assert t.top <= t.bottom && t.bottom < t.rows
+    assert t.left <= t.right && t.right < t.cols
+    assert t.grid.count >= t.rows && t.grid.count <= t.grid.max
+    assert t.grid.cap >= t.grid.count && t.grid.cap <= t.grid.max
+    assert t.grid.head < t.grid.cap
+    assert t.view <= t.grid.history()
+    assert t.tabs.len() == t.cols
+    for r in 0..t.grid.count {
+        let slot = t.grid.slot(r)
+        let row = t.grid.row(slot)
+        for x in 0..t.cols {
+            let c = row[x]
+            if c == 0 { continue }
+            assert cell_style(c) < t.styles.list.len()
+            assert cell_link(c) < t.links.list.len()
+            if c & CLUSTER != 0 { assert (c & CP_MASK) < t.clusters.list.len() }
+            if c & WIDE != 0 {
+                assert x + 1 < t.cols
+                assert row[x + 1] & TAIL != 0
+            }
+            if c & TAIL != 0 {
+                assert x > 0
+                assert row[x - 1] & WIDE != 0
+            }
+        }
+    }
+}
+
+test "sim: streaming byte-by-byte equivalence" {
+    let stream = std.bytes.Bytes.new()
+    stream.push_str("\x1b[1;38;2;255;128;64;4:3;58:2::10:20:30mHello 日本語 👩\u{200d}🚀👍🏽🇳🇴❤\u{fe0f} e\u{301}!\x1b[0m\r\n")
+    stream.push_str("\x1b]0;Title: test\x07\x1b]7;file://host/tmp/hello%20world\x1b\\")
+    stream.push_str("\x1b]8;id=42;https://example.com/a\x07click\x1b]8;;\x07\r\n")
+    stream.push_str("\x1b[?69h\x1b[2;10s\x1b[2;5r\x1b[2;2Hbox\r\nline2\r\nline3\x1b[?69l\x1b[r")
+    stream.push_str("\x1b(0lqqqk\x1b(B\r\n")
+    stream.push_str("\x1b[6n\x1b[c\x1b[>c\x1b[>q\x1bP+q544e;524742\x1b\\\x1bP$$qm\x1b\\")
+    stream.push_str("\x1b[?1049hALT SCREEN\x1b[2;1Hrow2\x1b[?1049l")
+    stream.push_str("\x1b_Ga=T,f=24,s=2,v=1,i=7,c=2,r=1;/wAAAP8A\x1b\\")
+    stream.push_str("\x1bPq#1;2;100;0;0#1!4~-#2;2;0;100;0@\x1b\\")
+    stream.push_str("after graphics\r\n")
+    stream.push_bytes(b"bad utf8 \xff\xfe\xe6\x97ok \xf0\x9f\x98\x80 end")
+
+    let raw: [u8] = stream
+    let full = Term.new(30, 10, 50)
+    full.feed(raw)
+    check_invariants(full)
+
+    let by1 = Term.new(30, 10, 50)
+    for i in 0..raw.len() { by1.feed(raw[i..i + 1]) }
+    check_invariants(by1)
+
+    let by7 = Term.new(30, 10, 50)
+    let at: u64 = 0
+    while at < raw.len() {
+        let end = std.num.min(at + 7, raw.len())
+        by7.feed(raw[at..end])
+        at = end
+    }
+    check_invariants(by7)
+
+    assert full.all_text() == by1.all_text()
+    assert full.all_text() == by7.all_text()
+    assert full.cur.x == by1.cur.x && full.cur.y == by1.cur.y && full.cur.wrap == by1.cur.wrap
+    assert std.slice.eq(full.reply, by1.reply)
+    assert std.slice.eq(full.reply, by7.reply)
+    assert full.title == by1.title && full.folder == by1.folder
+    assert full.images.list.len() == by1.images.list.len()
+    assert full.images.places.len() == by1.images.places.len()
+}
+
+test "sim: VT420 rectangular ops, selective erase, and DECRQCRA" {
+    let t = Term.new(10, 5, 10)
+    t.testing = true
+    t.feed_str("\x1b#8")
+    assert t.screen_text() == "EEEEEEEEEE\nEEEEEEEEEE\nEEEEEEEEEE\nEEEEEEEEEE\nEEEEEEEEEE"
+    t.feed_str("\x1b[2;2H\x1b[1\"qPPP\x1b[0\"q")
+    t.feed_str("\x1b[2;1H\x1b[?2K")
+    assert t.screen_text().split("\n")[1] == " PPP"
+    t.feed_str("\x1b[35;3;3;4;6$$x")
+    assert t.screen_text().split("\n")[2] == "EE####EEEE"
+    assert t.screen_text().split("\n")[3] == "EE####EEEE"
+    t.feed_str("\x1b[3;3;4;6;1;1;1;1$$v")
+    assert t.screen_text().split("\n")[0] == "####EEEEEE"
+    t.reply.clear()
+    t.feed_str("\x1b[1;1;1;1;1;4*y")
+    assert std.text.from_utf8_lossy(t.reply) == "\x1bP1!~FF74\x1b\\"
+    check_invariants(t)
+}
+
+test "sim: DECFRA rejects surrogate and out-of-range codepoint" {
+    let t = Term.new(10, 3, 0)
+    t.feed_str("\x1b[55296;1;1;2;2$$x")
+    t.feed_str("\x1b[9999999;1;1;2;2$$x")
+    assert t.screen_text() == "\n\n"
+    check_invariants(t)
+}
+
+test "sim: OSC 7 and drop percent_decode with multibyte after percent" {
+    let t = Term.new(20, 4, 0)
+    t.feed_str("\x1b]7;file://host/tmp/%日%20ok\x07")
+    assert t.folder == "/tmp/%日 ok"
+    assert shell_words("file:///tmp/%日%20a") == "'/tmp/%日 a'"
+    check_invariants(t)
+}
+
+test "sim: selection range_of after resize and reset" {
+    let t = Term.new(20, 5, 20)
+    for i in 0..15u64 { t.feed_str("line $i\r\n") }
+    let sel_old = Selection { on: true, kind: .Cells, from: Point { row: 14, col: 0 }, to: Point { row: 15, col: 5 } }
+    let sel_box = Selection { on: true, kind: .Box, from: Point { row: 14, col: 15 }, to: Point { row: 15, col: 19 } }
+    t.resize(8, 3)
+    if t.range_of(sel_box) is .Some(r) {
+        assert r.from.col <= r.to.col
+        assert r.to.col < t.cols
+        let _ = t.text_of(r)
+    }
+    // Switch to alt screen where last row is much smaller than sel_old
+    t.feed_str("\x1b[?1049h")
+    assert t.range_of(sel_old).is_none()
+    t.reset()
+    check_invariants(t)
+}
+
+test "sim: search wide CJK and case sensitivity" {
+    let t = Term.new(20, 4, 10)
+    t.feed_str("Hello World\r\n日本語テスト\r\nhello again")
+    let r1 = t.find("hello", Point { row: 2, col: 19 }, true)
+    assert r1 is .Some(_)
+    if r1 is .Some(r) { assert r.from.row == 2 && r.from.col == 0 }
+    let r2 = t.find("Hello", Point { row: 2, col: 19 }, true)
+    assert r2 is .Some(_)
+    if r2 is .Some(r) { assert r.from.row == 0 && r.from.col == 0 }
+    let r3 = t.find("日本", Point { row: 2, col: 19 }, true)
+    assert r3 is .Some(_)
+    if r3 is .Some(r) { assert r.from.row == 1 && r.from.col == 0 && r.to.col == 3 }
+    assert t.text_of(r3 ?? Range { from: Point {}, to: Point {} }) == "日本"
+}
+
+test "sim: place layout invariants under extreme margins and tiny sizes" {
+    let cell = Cell { w: 10, h: 20 }
+    let c = Config.new()
+    for margin in [0.0f32, 10.0, 50.0, 500.0] {
+        c.margin = [margin; 4]
+        for pad in [0.0f32, 14.0, 500.0] {
+            c.padding = [pad; 4]
+            for (w, h) in [(1u64, 1u64), (16, 16), (64, 48), (100, 100), (1920, 1080), (3840, 2160)] {
+                for bar in [false, true] {
+                    let l = place(c, cell, w, h, 2.0, bar)
+                    assert l.sx + l.sw <= l.w
+                    assert l.sy + l.sh <= l.h
+                    assert l.sw >= 1 && l.sh >= 1
+                }
+            }
+        }
+    }
+}
+
+test "sim: wide char horizontal shifts and selective erase preserve invariants" {
+    let t = Term.new(10, 2, 0)
+    // Selective erase cutting protected wide char
+    t.feed_str("\x1b[1\"q日\x1b[0\"q本\x1b[1;2H\x1b[?0K")
+    check_invariants(t)
+    // Selective erase ending on protected wide char
+    t.feed_str("\x1b[H\x1b[0\"q日\x1b[1\"q本\x1b[1;3H\x1b[?1K")
+    check_invariants(t)
+    // DECSERA cutting protected wide char
+    t.feed_str("\x1b[H\x1b[1\"q日\x1b[0\"q本\x1b[1;2;1;4$${")
+    check_invariants(t)
+    // DCH deleting 1 col at col 0 when col 1 is TAIL of wide char
+    t.feed_str("\x1b[2J\x1b[H日本語\x1b[1;1H\x1b[1P")
+    check_invariants(t)
+    // ICH inserting 1 col at col 1 (TAIL of wide char)
+    t.feed_str("\x1b[2J\x1b[H日本語\x1b[1;2H\x1b[1@")
+    check_invariants(t)
+    // SL / SR shifting columns across wide chars
+    t.feed_str("\x1b[2J\x1b[H日本語\x1b[1 @\x1b[1 A")
+    check_invariants(t)
+}
+
+test "sim: heavy reflow stress with wide chars, emoji clusters, links, prompts, and alt screen" {
+    let t = Term.new(40, 12, 200)
+    for i in 0..80u64 {
+        t.feed_str("\x1b]133;A\x07\x1b[32mprompt $i>\x1b[0m \x1b]133;C\x07")
+        t.feed_str("abcdefghij 日本語テスト 👩\u{200d}🚀👍🏽 \x1b]8;;https://example.com/$i\x07link$i\x1b]8;;\x07 end\r\n")
+    }
+    check_invariants(t)
+    let sizes: [(u64, u64)] = [(25, 10), (13, 6), (5, 4), (2, 3), (7, 8), (80, 24), (1, 1), (40, 12)]
+    for (w, h) in sizes {
+        t.resize(w, h)
+        check_invariants(t)
+        t.feed_str("\x1b[?1049halt text 日本語\x1b[?1049l")
+        check_invariants(t)
+    }
+    t.feed_str("\x1b[?1049h")
+    for y in 0..10u64 { t.feed_str("alt row $y 日本語\r\n") }
+    for (w, h) in [(15u64, 5u64), (3, 2), (60, 20), (40, 12)] {
+        t.resize(w, h)
+        check_invariants(t)
+    }
+    t.feed_str("\x1b[?1049l")
+    check_invariants(t)
+    // Add prompts at current width and verify jump_prompt navigates them
+    for i in 0..25u64 { t.feed_str("\x1b]133;A\x07p$i\r\n") }
+    t.jump_prompt(true)
+    assert t.view > 0
+    t.jump_prompt(false)
+    check_invariants(t)
+}
+
+test "sim: extended fuzzer WITH selective erase and strict invariant checking" {
+    let parts: Vec<str> = [
+        "\x1b[", "\x1b]", "\x1bP", "\x1b_G", "\x1b\\", "\x07", "\x1b", ";", ":", "?", "$$", "\"", "'", "*", " ", "!"
+        "0", "1", "2", "3", "4", "5", "8", "9", "20", "38", "48", "58", "1049", "99999"
+        "m", "H", "f", "A", "B", "C", "D", "E", "F", "G", "d", "J", "K", "L", "M", "P", "@", "X", "S", "T", "I", "Z"
+        "b", "g", "h", "l", "r", "s", "u", "c", "n", "t", "p", "q", "v", "x", "z", "{", "}", "~", "y"
+        "abc", "0123456789abcdef", "日本語", "한글", "👩\u{200d}🚀", "👍🏽", "🇳🇴", "❤\u{fe0f}", "\u{301}", "\u{200d}", "\u{fe0f}"
+        "\r", "\n", "\t", "\x08", "\x0e", "\x0f", "\x18", "\x1a"
+        "\x1b6", "\x1b7", "\x1b8", "\x1b9", "\x1bD", "\x1bE", "\x1bH", "\x1bM", "\x1bV", "\x1bW", "\x1bc", "\x1b#8"
+        "\x1b(0", "\x1b(B", "\x1b(A", "\x1b[?69h", "\x1b[?69l", "\x1b[?6h", "\x1b[?6l", "\x1b[?1049h", "\x1b[?1049l"
+        "\x1b[4h", "\x1b[4l", "\x1b[?7l", "\x1b[?7h", "\x1b[?45h", "\x1b[?45l", "\x1b[1\"q", "\x1b[0\"q"
+        "\x1b]8;id=1;https://a.b\x07", "\x1b]8;;\x07", "\x1b]133;A\x07", "\x1b]2;t\x07", "\x1b]4;1;#123456\x07"
+        "\x1b_Ga=T,f=24,s=1,v=1,i=1;/wAA\x1b\\", "\x1b_Ga=d,d=A\x1b\\", "\x1bPq#1;2;100;0;0~\x1b\\"
+    ]
+    let seed: u64 = 0xdeadbeefcafebabe
+    let t = Term.new(20, 8, 40)
+    t.testing = true
+    for step in 0..120000u64 {
+        seed ^= seed << 13
+        seed ^= seed >> 7
+        seed ^= seed << 17
+        t.feed_str(parts[(seed >> 8) % parts.len()])
+        if step % 97 == 0 { t.resize(1 + (seed >> 20) % 35, 1 + (seed >> 30) % 15) }
+        if step % 53 == 0 { t.feed(b"\xe6\xff") }
+        if step % 1009 == 0 { t.sweep() }
+        if step % 200 == 0 {
+            t.reply.clear()
+            t.events.clear()
+            t.scroll_view((seed % 25).to_i64() - 12)
+            let _ = t.screen_text()
+            let _ = t.link_at(Point { row: t.shown_top(), col: seed % t.cols })
+            let _ = t.find("a", Point { row: t.shown_top(), col: seed % t.cols }, seed % 2 == 0)
+            check_invariants(t)
+        }
+    }
+    check_invariants(t)
+}

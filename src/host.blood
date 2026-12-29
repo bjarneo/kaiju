@@ -1,0 +1,144 @@
+/// The C functions that Kaiju calls: OpenGL, and the shim in `native`.
+namespace kaiju
+
+pub shareable extern service Gl {
+    fn enable(cap: u32) = "glEnable"
+    fn disable(cap: u32) = "glDisable"
+    fn blend(src: u32, dst: u32) = "glBlendFunc"
+    fn clear(mask: u32) = "glClear"
+    fn clear_color(r: f32, g: f32, b: f32, a: f32) = "glClearColor"
+    fn viewport(x: i32, y: i32, w: i32, h: i32) = "glViewport"
+    fn scissor(x: i32, y: i32, w: i32, h: i32) = "glScissor"
+    fn new_buffers(n: i32, mut b: u32) = "glGenBuffers"
+    fn bind_buffer(kind: u32, b: u32) = "glBindBuffer"
+    fn buffer(kind: u32, n: u64, @ptr data: [Quad], usage: u32) = "glBufferData"
+    fn new_arrays(n: i32, mut v: u32) = "glGenVertexArrays"
+    fn bind_array(v: u32) = "glBindVertexArray"
+    fn attribute_on(i: u32) = "glEnableVertexAttribArray"
+    fn attribute(i: u32, n: i32, kind: u32, normal: bool, step: i32, at: u64) = "glVertexAttribPointer"
+    fn attribute_int(i: u32, n: i32, kind: u32, step: i32, at: u64) = "glVertexAttribIPointer"
+    fn divisor(i: u32, every: u32) = "glVertexAttribDivisor"
+    fn draw(mode: u32, first: i32, n: i32) = "glDrawArrays"
+    fn draw_many(mode: u32, first: i32, n: i32, many: i32) = "glDrawArraysInstanced"
+    fn new_textures(n: i32, mut t: u32) = "glGenTextures"
+    fn delete_textures(n: i32, t: u32) = "kj_delete_textures"
+    fn mipmaps(kind: u32) = "glGenerateMipmap"
+    fn unit(u: u32) = "glActiveTexture"
+    fn bind_texture(kind: u32, t: u32) = "glBindTexture"
+    fn texture(kind: u32, level: i32, form: i32, w: i32, h: i32, border: i32, f: u32, k: u32, @ptr p: Option<[u8]>) = "glTexImage2D"
+    fn texture_part(kind: u32, level: i32, x: i32, y: i32, w: i32, h: i32, f: u32, k: u32, @ptr p: [u8]) = "glTexSubImage2D"
+    fn texture_words(kind: u32, level: i32, x: i32, y: i32, w: i32, h: i32, f: u32, k: u32, @ptr p: [u32]) = "glTexSubImage2D"
+    fn texture_set(kind: u32, p: u32, v: i32) = "glTexParameteri"
+    fn pixel_store(p: u32, v: i32) = "glPixelStorei"
+    fn new_frames(n: i32, mut f: u32) = "glGenFramebuffers"
+    fn bind_frame(kind: u32, f: u32) = "glBindFramebuffer"
+    fn frame_texture(kind: u32, a: u32, t: u32, id: u32, level: i32) = "glFramebufferTexture2D"
+    fn copy_frame(x0: i32, y0: i32, x1: i32, y1: i32, tx0: i32, ty0: i32, tx1: i32, ty1: i32, mask: u32, filter: u32) = "glBlitFramebuffer"
+    fn read(x: i32, y: i32, w: i32, h: i32, f: u32, k: u32, @ptr mut p: [u8]) = "glReadPixels"
+    fn use_program(p: u32) = "glUseProgram"
+    fn delete_program(p: u32) = "glDeleteProgram"
+    fn set_int(at: i32, v: i32) = "glUniform1i"
+    fn set(at: i32, v: f32) = "glUniform1f"
+    fn set2(at: i32, x: f32, y: f32) = "glUniform2f"
+    fn set3(at: i32, x: f32, y: f32, z: f32) = "glUniform3f"
+    fn set4(at: i32, x: f32, y: f32, z: f32, w: f32) = "glUniform4f"
+    fn set3s(at: i32, n: i32, @ptr v: [f32]) = "glUniform3fv"
+    fn finish() = "glFinish"
+}
+
+/// One event of the window. `native/shim.h` lists the kinds.
+@repr(C) @derive(Copy)
+pub struct Event {
+    pub kind: u32 = 0
+    pub a: u32 = 0
+    pub b: u32 = 0
+    pub c: u32 = 0
+    pub d: u32 = 0
+    pub mods: u32 = 0
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub text_len: u32 = 0
+    pub extra: u32 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct Metrics {
+    pub width: f32 = 0.0
+    pub ascent: f32 = 0.0
+    pub descent: f32 = 0.0
+    pub height: f32 = 0.0
+    pub underline: f32 = 0.0
+    pub thickness: f32 = 0.0
+    pub strike: f32 = 0.0
+}
+
+@repr(C) @derive(Copy)
+pub struct Drawn { pub left: i32 = 0, pub top: i32 = 0, pub w: u32 = 0, pub h: u32 = 0, pub color: u32 = 0 }
+
+/// One rectangle on the screen: a glyph, or a plain color.
+@repr(C) @derive(Copy)
+pub struct Quad {
+    pub x: i16 = 0
+    pub y: i16 = 0
+    pub w: u16 = 0
+    pub h: u16 = 0
+    pub u: u16 = 0
+    pub v: u16 = 0
+    pub kind: u32 = 0
+    pub color: u32 = 0
+}
+
+/// One PTY to wait for. `ready` has bit 1 for output, bit 2 for room for input and bit 4 for the end.
+@repr(C) @derive(Copy)
+pub struct Pty { pub fd: i32 = -1, pub want_write: u32 = 0, pub ready: u32 = 0 }
+
+pub shareable extern service Sys {
+    fn start() = "kj_start"
+    fn connect() -> bool = "kj_connect"
+    fn open(title: [u8], app_id: [u8], w: i32, h: i32) -> i32 = "kj_open"
+    fn open_offscreen(w: i32, h: i32, scale: u32) -> i32 = "kj_open_offscreen"
+    fn size(mut w: i32, mut h: i32, mut scale: u32) = "kj_size"
+    fn wait(mut ptys: [Pty], timeout: i32) -> u32 = "kj_wait"
+    fn next(mut e: Event) -> bool = "kj_next"
+    fn text(mut to: [u8]) = "kj_text"
+    fn frame_ready() -> bool = "kj_frame_ready"
+    fn swap() = "kj_swap"
+    fn close() = "kj_close"
+    fn title(title: [u8]) = "kj_title"
+    fn fullscreen(on: bool) = "kj_fullscreen"
+    fn opaque(on: bool) = "kj_opaque"
+    fn urgent() = "kj_urgent"
+    fn pointer(shape: u32) = "kj_pointer"
+    fn input_at(x: i32, y: i32, w: i32, h: i32) = "kj_input_at"
+    fn paste(primary: bool) -> bool = "kj_paste"
+    fn copy(text: [u8], primary: bool) = "kj_copy"
+    fn spawn(args: [u8], cwd: [u8], version: [u8], cols: u32, rows: u32, w: u32, h: u32, mut child: i32) -> i32 = "kj_spawn"
+    fn pty_size(fd: i32, cols: u32, rows: u32, w: u32, h: u32) = "kj_pty_size"
+    fn read(fd: i32, mut to: [u8]) -> i64 = "kj_read"
+    fn write(fd: i32, from: [u8]) -> i64 = "kj_write"
+    fn close_pty(fd: i32) = "kj_close_pty"
+    fn child_status(child: i32) -> i32 = "kj_child_status"
+    fn hangup(child: i32) = "kj_hangup"
+    fn folder(fd: i32, child: i32, mut to: [u8]) -> u64 = "kj_folder"
+    fn launch(args: [u8], cwd: [u8]) -> bool = "kj_launch"
+    fn watch(path: [u8]) = "kj_watch"
+    fn fonts(name: [u8], size: f32, fresh: bool, mut m: Metrics) -> bool = "kj_fonts"
+    fn find(style: u32, cp: u32, color: bool) -> u64 = "kj_find"
+    fn shape(font: u32, text: [u32], mut glyphs: [u32], mut clusters: [u32], mut xs: [f32]) -> u32 = "kj_shape"
+    fn glyph(font: u32, glyph: u32, shift: f32, fit_w: f32, fit_h: f32, mut out: Drawn) -> bool = "kj_glyph"
+    fn glyph_take(mut to: [u8]) = "kj_glyph_take"
+    fn advance(font: u32, glyph: u32) -> f32 = "kj_advance"
+    fn program(vertex: [u8], pixel: [u8], mut log: [u8]) -> u32 = "kj_program"
+    fn uniform(program: u32, name: [u8]) -> i32 = "kj_uniform"
+    fn gl_version() -> i32 = "kj_gl_version"
+    fn now() -> f64 = "kj_now"
+    fn foreground(fd: i32, child: i32, mut to: [u8]) -> u64 = "kj_foreground"
+    fn picture(path: [u8], tag: u32) = "kj_picture"
+    fn picture_texture(texture: u32, w: u32, h: u32) = "kj_picture_texture"
+    fn png(data: [u8], mut w: u32, mut h: u32) -> bool = "kj_png"
+    fn png_take(mut to: [u8]) = "kj_png_take"
+    fn save_png(path: [u8], w: u32, h: u32, @ptr pixels: [u8]) -> bool = "kj_save_png"
+}
+
+/// What Kaiju needs from the C side. `main` and the picture tests provide it.
+pub bundle Host = { Gl, Sys }
