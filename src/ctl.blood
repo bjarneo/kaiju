@@ -362,10 +362,7 @@ priv fn App.ctl_get_text(a: App, req: CtlRequest) -> str {
     let text = if req.all {
         t.all_text()
     } else if req.lines > 0 {
-        let n = std.num.min(req.lines, t.grid.count)
-        let first = t.grid.dropped + t.grid.count - n
-        let last = t.grid.dropped + t.grid.count - 1
-        t.text_of(Range { from: Point { row: first, col: 0 }, to: Point { row: last, col: t.cols - 1 } }).trim_end()
+        t.last_text(req.lines)
     } else {
         t.screen_text()
     }
@@ -445,8 +442,12 @@ priv fn App.ctl_layout(mut a: App, req: CtlRequest) -> str needs { Host, std.sys
     if name == "previous" { a.act(.NextLayout(-1)); return ctl_ok(a.panes[a.at].id, a.tab + 1, if a.tabs[a.tab].plan is .Some(p) { p.name.clone() } else { "none" }) }
     let .Some(p) = preset(name) else { return ctl_err("There is no layout `$name`") }
     a.show_all()
+    let next = a.tabs[a.tab].clone()
+    next.use_plan(p, a.last_id + 1, req.fill)
+    if !a.has_room(next) { return ctl_err("The window is too small for this layout") }
     a.use_plan(p, req.fill)
     if req.fill && !a.holes.is_empty() {
+        a.last_id += a.holes.len()
         let folder = a.folder()
         let _ = a.fill(folder, false)
     }

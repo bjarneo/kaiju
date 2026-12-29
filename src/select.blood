@@ -160,6 +160,16 @@ pub fn Term.all_text(t: Term) -> str {
     t.text_of(Range { from: Point { row: first, col: 0 }, to: Point { row: first + t.grid.count - 1, col: t.cols - 1 } }).trim_end()
 }
 
+/// The last `n` rows with text. The empty rows below the text do not count.
+pub fn Term.last_text(t: Term, n: u64) -> str {
+    if n == 0 || t.grid.count == 0 { return "" }
+    let low = t.grid.dropped
+    let last = low + t.grid.count - 1
+    while last > low && t.text_of(Range { from: Point { row: last, col: 0 }, to: Point { row: last, col: t.cols - 1 } }).trim().is_empty() { last -= 1 }
+    let first = if last - low >= n { last + 1 - n } else { low }
+    t.text_of(Range { from: Point { row: first, col: 0 }, to: Point { row: last, col: t.cols - 1 } }).trim_end()
+}
+
 // ---- Links ----
 
 pub struct Hit { pub uri: str, pub range: Range }

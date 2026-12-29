@@ -549,7 +549,7 @@ priv fn App.pane_at(a: App, side: Side) -> Option<u64> {
 }
 
 /// Each pane of a tab has room for at least 8 columns and 2 rows of text.
-priv fn App.has_room(a: App, t: Tab) -> bool {
+pub fn App.has_room(a: App, t: Tab) -> bool {
     let edges: Vec<Edge> = []
     for hole in a.divide(t, mut edges) { if hole.l.cols < 8 || hole.l.rows < 2 { return false } }
     true
