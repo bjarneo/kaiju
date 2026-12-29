@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <radialGradient id="glass" cx="50%" cy="42%" r="75%"><stop offset="0" stop-color="#241819"/><stop offset="1" stop-color="#0c0b0b"/></radialGradient>
+    <pattern id="lines" width="4" height="6" patternUnits="userSpaceOnUse"><rect width="4" height="2" fill="#000" opacity=".28"/></pattern>
+    <clipPath id="tube"><path d="M44 34Q128 24 212 34Q224 36 226 48Q236 128 226 208Q224 220 212 222Q128 232 44 222Q32 220 30 208Q20 128 30 48Q32 36 44 34Z"/></clipPath>
+  </defs>
+  <rect x="8" y="12" width="240" height="232" rx="40" fill="#080707"/>
+  <g clip-path="url(#tube)">
+    <rect width="256" height="256" fill="url(#glass)"/>
+    <circle cx="150" cy="112" r="62" fill="#e5484d"/>
+    <path d="M20 232V190Q52 178 74 184L88 168L92 180L104 150L110 168L122 128L130 146L138 104Q142 84 160 80L172 66L174 80Q196 82 206 100L204 112L178 116Q168 122 170 140Q178 168 200 180L212 232Z" fill="#0d0b0b"/>
+    <circle cx="176" cy="94" r="4" fill="#ffd7a1"/>
+    <path d="M52 196L68 208L52 220" fill="none" stroke="#f5e9dc" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+    <rect x="80" y="196" width="14" height="24" fill="#f5e9dc"/>
+    <rect width="256" height="256" fill="url(#lines)"/>
+  </g>
+  <path d="M44 34Q128 24 212 34Q224 36 226 48Q236 128 226 208Q224 220 212 222Q128 232 44 222Q32 220 30 208Q20 128 30 48Q32 36 44 34Z" fill="none" stroke="#e5484d" stroke-width="4"/>
+</svg>

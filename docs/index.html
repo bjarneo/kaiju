@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kaiju: a terminal written in Blood</title>
+<meta name="description" content="Kaiju is a terminal for Linux with Wayland. It has 11 shaders, transparent glass, tabs with kanji numbers, and the colors of your Omarchy theme.">
+<meta name="theme-color" content="#191917">
+<link rel="canonical" href="https://bjarneo.github.io/kaiju/">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://bjarneo.github.io/kaiju/">
+<meta property="og:title" content="Kaiju">
+<meta property="og:description" content="A terminal, written in Blood.">
+<meta property="og:image" content="https://bjarneo.github.io/kaiju/media/card.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="The signs 怪獣 and the name Kaiju beside an ink painting of a horned monster in front of a red sun">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="preload" href="fonts/mono-400.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+<script type="module" src="main.js"></script>
+</head>
+<body>
+<a class="skip" href="#install">Go to the install commands</a>
+
+<main>
+<div class="stage">
+  <div class="wall">
+    <picture>
+      <source media="(max-width: 45rem)" type="image/avif" srcset="media/ink-tall.avif">
+      <source media="(max-width: 45rem)" srcset="media/ink-tall.webp">
+      <source type="image/avif" srcset="media/ink-1600.avif 1600w, media/ink-2880.avif 2880w" sizes="max(100vw, 178vh)">
+      <img src="media/ink-1600.webp" width="1600" height="900" alt="Ink painting: a small traveler looks up at a horned monster in front of a red sun" fetchpriority="high">
+    </picture>
+  </div>
+
+  <header class="hero">
+    <h1 class="title"><svg viewBox="0 0 823 616" role="img" aria-label="Kaiju"><path d="M42 86H36.4C39.6 112.8 28 142.8 18.4 154.8C7.2 163.6 2.4 176.8 9.2 188.8C18 202.4 39.2 201.6 48 188.4C60.8 169.6 62.8 132.8 42 86ZM130.8 17.2 61.2 10.4V390H72.4C93.2 390 116 379.2 116 374.8V91.6C122.4 107.6 126.8 127.6 126 145.2C157.6 176 199.6 113.2 116 78.4V28.8C127.2 27.2 130 22.8 130.8 17.2ZM228 152.8C200 179.2 165.6 201.2 124 217.2L126.4 222.4C176.8 212 218.4 195.6 252.4 173.6C279.6 193.6 311.6 207.6 348.4 218.8C354.4 193.2 369.2 176 391.2 170.4L391.6 165.6C356.8 161.2 322.4 154 291.6 142.8C316.8 118.8 335.6 90.8 349.6 58.8C359.2 58 363.2 56.8 366 52.4L320 11.6L291.6 38.4H137.2L140.8 49.6H170C182.8 94 202 127.2 228 152.8ZM252.4 125.6C219.6 108 193.2 83.6 176.8 49.6H293.2C284 77.2 270.4 102.8 252.4 125.6ZM322.8 226.4 295.2 263.6H279.6V210C288.4 208.4 290.8 205.2 291.2 200.4L221.6 194.4V263.6H139.2L142.4 274.8H221.6V356H119.2L122.4 367.2H384.8C390.4 367.2 395.2 365.2 396.4 360.8C376.8 342.8 344 316.4 344 316.4L314.8 356H279.6V274.8H361.2C366.8 274.8 371.2 272.8 372.4 268.4C354 251.6 322.8 226.4 322.8 226.4ZM441.6 16 438 18C447.6 33.2 457.2 56 458.4 76.4C496.4 108 540.4 34.8 441.6 16ZM502 11.2 498.4 13.2C506.4 28.4 513.2 51.2 512 71.6C548 106 597.2 36 502 11.2ZM499.6 111.2H519.2V149.6H499.6ZM747.6 30.4 744 32.4C753.6 47.6 760.4 70.8 758.8 92C761.6 94.8 764.4 96.8 767.6 98L744.4 130H736H735.6C736.4 98.4 736 64.4 736.4 28C746 26.4 750.4 22.8 751.6 16.4L679.6 10L680 130H638V117.2C644.4 116 648.8 113.2 650.4 110.4L604.8 76.4L582.4 100H561.6C587.2 81.2 612 56 627.2 37.2C636.4 38 640.8 34.8 642.8 30L576.4 8.8C573.2 35.6 565.6 74 556.8 100H504.8L448.4 79.2V227.2H457.6C484 227.2 499.6 216.4 499.6 212.8V211.2H586V218H595.2C599.2 218 604 217.6 608.4 216.4L593.2 235.2H429.6L432.8 246.4H591.6L568.4 271.2H518.8L459.2 249.2V384.4H469.2C496.8 384.4 513.2 373.2 513.2 370V350H572.4V374H582C600.4 374 627.2 363.2 627.2 360V290C634.8 288.4 639.6 285.2 641.6 282.4L593.6 246.4H648.4C654 246.4 658 244.4 659.2 240C648 230.4 632.4 218.4 623.6 211.6C632 208.8 638 205.2 638 203.6V141.2H680C678.8 244 669.2 321.6 613.6 384.8L617.2 390.4C694.8 346.8 721.6 287.2 730.8 208C732.8 293.2 738.8 342 763.6 390C774.8 365.6 794 350.8 816 348.8L817.2 344.8C773.2 302.8 744.4 249.6 736.8 141.2H800.8C806.4 141.2 810.8 139.2 811.6 134.8C799.2 123.2 780.4 107.2 772.4 100.4C807.2 111.2 837.2 50 747.6 30.4ZM586 111.2V149.6H565.6V111.2ZM499.6 160.8H519.2V200H499.6ZM586 160.8V200H565.6V160.8ZM513.2 282.4H572.4V338.8H513.2Z"/><path d="M6.1 608V442.2H34.4V509.9H54L85.5 442.2H116.2L79 521.3L118 608H86.5L53.8 534.7H34.4V608ZM173.9 608 215.7 442.2H252.2L294.2 608H265.2L256.1 567.8H212L202.9 608ZM217.3 544.6H250.9L240.9 500.1Q238.4 489 236.6 480Q234.7 471.1 234.1 467Q233.4 471.1 231.6 480Q229.7 489 227.2 499.9ZM363.5 608V582.3H396.9V467.9H363.5V442.2H458.9V467.9H425.5V582.3H458.9V608ZM581.5 610.3Q556.3 610.3 541.6 596.4Q527 582.6 527 559H555.4Q555.4 571.2 562.3 578.4Q569.2 585.5 581.5 585.5Q593.5 585.5 600.6 578.5Q607.6 571.4 607.6 559.2V442.2H636V559.2Q636 582.8 621.3 596.5Q606.7 610.3 581.5 610.3ZM765.4 610.3Q741.1 610.3 727.4 597Q713.7 583.7 713.7 560.8V442.2H742.3V560.5Q742.3 572.3 748.2 578.9Q754.1 585.5 765.4 585.5Q776.6 585.5 782.6 578.9Q788.6 572.3 788.6 560.5V442.2H817.2V560.8Q817.2 583.7 803.6 597Q790 610.3 765.4 610.3Z"/></svg></h1>
+    <p class="by">Written in <a href="https://blood-lang.org">Blood</a>.</p>
+    <nav class="go" aria-label="Start">
+      <a class="button" href="#install">Install</a>
+      <a href="https://github.com/bjarneo/kaiju">GitHub</a>
+    </nav>
+  </header>
+
+  <section class="live" aria-labelledby="live-title" data-tab="0">
+    <h2 class="sr" id="live-title">Try the shaders</h2>
+    <div class="window">
+      <canvas id="screen" role="img" aria-label="The Kaiju terminal. It runs in this page with the shader that you choose below."></canvas>
+      <div role="tablist" aria-label="Tabs of the terminal">
+        <button class="tab" type="button" role="tab" aria-controls="screen">cliamp</button>
+        <button class="tab" type="button" role="tab" aria-controls="screen">nvim</button>
+        <button class="tab" type="button" role="tab" aria-controls="screen">shell</button>
+      </div>
+      <input class="keys" id="keys" type="text" aria-label="Command line of the shell" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="go" disabled>
+      <p class="sr" id="log" role="log"></p>
+      <noscript><img src="media/still.webp" alt="The Kaiju terminal with the music player cliamp"></noscript>
+    </div>
+
+    <div class="deck">
+      <div class="row">
+        <b id="look-label">kaiju shader</b>
+        <div class="looks" role="radiogroup" aria-labelledby="look-label">
+            <label class="pick"><input type="radio" name="look" value="kaiju"><span><i lang="ja" aria-hidden="true">一</i> kaiju</span></label>
+            <label class="pick"><input type="radio" name="look" value="phosphor"><span><i lang="ja" aria-hidden="true">二</i> phosphor</span></label>
+            <label class="pick"><input type="radio" name="look" value="matrix"><span><i lang="ja" aria-hidden="true">三</i> matrix</span></label>
+            <label class="pick"><input type="radio" name="look" value="trinitron"><span><i lang="ja" aria-hidden="true">四</i> trinitron</span></label>
+            <label class="pick"><input type="radio" name="look" value="plasma"><span><i lang="ja" aria-hidden="true">五</i> plasma</span></label>
+            <label class="pick"><input type="radio" name="look" value="vhs"><span><i lang="ja" aria-hidden="true">六</i> vhs</span></label>
+            <label class="pick"><input type="radio" name="look" value="hologram"><span><i lang="ja" aria-hidden="true">七</i> hologram</span></label>
+            <label class="pick"><input type="radio" name="look" value="neon"><span><i lang="ja" aria-hidden="true">八</i> neon</span></label>
+            <label class="pick"><input type="radio" name="look" value="aurora"><span><i lang="ja" aria-hidden="true">九</i> aurora</span></label>
+            <label class="pick"><input type="radio" name="look" value="rain"><span><i lang="ja" aria-hidden="true">十</i> rain</span></label>
+            <label class="pick"><input type="radio" name="look" value="paper"><span><i lang="ja" aria-hidden="true">十一</i> paper</span></label>
+            <label class="pick"><input type="radio" name="look" value="none" checked><span><i lang="ja" aria-hidden="true">十二</i> none</span></label>
+        </div>
+      </div>
+      <div class="row">
+        <b id="picture-label">kaiju background</b>
+        <div class="wrap" role="radiogroup" aria-labelledby="picture-label">
+            <label class="pick"><input type="radio" name="picture" value="none" checked><span>none</span></label>
+            <label class="pick"><input type="radio" name="picture" value="film"><span>film</span></label>
+            <label class="pick"><input type="radio" name="picture" value="abyss"><span>abyss</span></label>
+            <label class="pick"><input type="radio" name="picture" value="pixel"><span>pixel</span></label>
+        </div>
+      </div>
+      <div class="row">
+        <b id="opacity-label">kaiju opacity</b>
+        <div class="wrap">
+            <input id="opacity" type="range" min="0.2" max="1" step="0.05" value="1" aria-labelledby="opacity-label"><output id="opacity-value" for="opacity">1</output>
+        </div>
+      </div>
+      <div class="foot"><span id="note">No effect.</span><button class="quiet" id="play" type="button">Pause</button></div>
+    </div>
+  </section>
+</div>
+
+<figure class="film">
+  <h2 class="sr">The film</h2>
+  <video controls preload="none" playsinline poster="media/film.webp" width="1920" height="1080" aria-label="A film of 53 seconds: Kaiju changes its shader to the beat of the music">
+    <source src="media/film.mp4" type="video/mp4">
+  </video>
+  <figcaption>53 seconds, with sound. Music: “Mechanolith”, Kevin MacLeod (<a href="https://incompetech.com">incompetech.com</a>). Licensed under <a href="https://creativecommons.org/licenses/by/4.0/">Creative Commons: By Attribution 4.0</a>.</figcaption>
+</figure>
+
+<section class="install" id="install" aria-labelledby="install-title">
+  <h2 id="install-title">Install</h2>
+  <ol>
+    <li>
+      <p><span>Install the packages. These names are for Arch.</span> <button class="quiet" type="button" data-copy="packages">Copy</button></p>
+      <pre><code id="packages">sudo pacman -S --needed git make clang wayland libxkbcommon mesa freetype2 harfbuzz fontconfig libpng libjpeg-turbo libwebp</code></pre>
+    </li>
+    <li>
+      <p><span>Install Blood.</span> <button class="quiet" type="button" data-copy="blood">Copy</button></p>
+      <pre><code id="blood">curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+sh install.sh --version 0.0.22
+export PATH="$HOME/.blood/bin:$PATH"</code></pre>
+    </li>
+    <li>
+      <p><span>Build Kaiju and start it.</span> <button class="quiet" type="button" data-copy="build">Copy</button></p>
+      <pre><code id="build">git clone https://github.com/bjarneo/kaiju
+cd kaiju
+make install
+~/.local/bin/kaiju</code></pre>
+    </li>
+  </ol>
+  <span class="sign" lang="ja" aria-hidden="true">導入</span>
+</section>
+
+<section class="use">
+  <div>
+    <h2>Keys</h2>
+    <dl>
+      <div><dt>ctrl+shift+s</dt><dd>Choose a shader</dd></div>
+      <div><dt>ctrl+shift+b</dt><dd>Choose a background</dd></div>
+      <div><dt>ctrl+shift+o</dt><dd>Turn the transparent mode on or off</dd></div>
+      <div><dt>ctrl+shift+t</dt><dd>Open a tab</dd></div>
+      <div><dt>ctrl+shift+f</dt><dd>Search</dd></div>
+      <div><dt>ctrl+shift+f1</dt><dd>Show all keys</dd></div>
+    </dl>
+  </div>
+  <div>
+    <h2>Your own shader</h2>
+    <p>Save this as <code>~/.config/kaiju/shaders/wave.glsl</code>. Then run <code>kaiju shader wave</code>. All open windows follow at once.</p>
+    <pre tabindex="0" aria-label="Code of the shader"><code><b>void</b> mainImage(<b>out</b> <b>vec4</b> color, <b>in</b> <b>vec2</b> at) {
+    <b>vec2</b> uv = at / <u>iResolution</u>.xy;
+    uv.x += sin(uv.y * <i>20.0</i> + <u>iTime</u> * <i>2.0</i>) * <i>0.002</i>;
+    color = texture(<u>iChannel0</u>, uv);
+}</code></pre>
+  </div>
+</section>
+</main>
+
+<footer class="end">
+  <picture><source type="image/avif" srcset="media/ground.avif"><img class="ground" src="media/ground.webp" width="2000" height="674" alt="" loading="lazy"></picture>
+  <nav aria-label="Links">
+    <a href="https://github.com/bjarneo/kaiju">Source</a>
+    <a href="https://github.com/bjarneo/kaiju/blob/main/MANUAL.md">Manual</a>
+    <a href="https://github.com/bjarneo/kaiju/issues">Issues</a>
+    <a href="https://github.com/bjarneo/omarchy-kaiju-theme">Theme for Omarchy</a>
+  </nav>
+  <small>Version <span id="version">0.1.0</span>. The terminal on this page runs the shader code of Kaiju in WebGL 2, and it replays a recording of <a href="https://github.com/bjarneo/cliamp">cliamp</a>. The type is JetBrains Mono, Noto Sans CJK and Noto Serif CJK, under the <a href="fonts/OFL-JetBrainsMono.txt">SIL Open Font License</a>.</small>
+</footer>
+</body>
+</html>

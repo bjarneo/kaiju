@@ -1,5 +1,5 @@
 # Kaiju needs these packages: wayland libxkbcommon mesa freetype2 harfbuzz fontconfig libpng libjpeg-turbo libwebp.
-BLOOD ?= .toolchain/blood
+BLOOD ?= $(or $(wildcard .toolchain/blood),blood)
 PREFIX ?= $(HOME)/.local
 SOURCES := package.blood $(wildcard src/*.blood native/*.c native/*.h native/protocol/*)
 ID := org.omarchy.kaiju
