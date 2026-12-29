@@ -250,11 +250,8 @@ priv fn App.show_opacity(mut a: App) needs { Host } {
 
 // ---- Tabs ----
 
-priv fn App.open_tab(mut a: App, folder: str, first: bool) -> bool needs { Host } {
+priv fn App.attach_tab(mut a: App, pty: i32, child: i32, first: bool) needs { Host } {
     let c = a.r.fonts.cell
-    let args = std.bytes.Bytes.new()
-    if first { args.push_bytes(a.start.args) }
-    if args.is_empty() && !a.cfg.command.is_empty() { args.push_str("/bin/sh\0-c\0${a.cfg.command}\0") }
     let term = Term.new(a.l.cols, a.l.rows, a.cfg.scrollback)
     term.cell_w = c.w
     term.cell_h = c.h
@@ -264,15 +261,23 @@ priv fn App.open_tab(mut a: App, folder: str, first: bool) -> bool needs { Host 
     term.blink_default = a.cfg.blink
     term.set_theme(a.theme)
     if first { term.title = a.start.title.clone() }
-    let child: i32 = 0
-    let pty = Sys.spawn(args, folder, VERSION, a.l.cols.to_u32(), a.l.rows.to_u32(), (a.l.cols * c.w).to_u32(), (a.l.rows * c.h).to_u32(), mut child)
-    if pty < 0 { return false }
     let at = if a.tabs.is_empty() { 0 } else { a.at + 1 }
     let tab = Tab { term, pty, child, out: std.bytes.Bytes.new(), started: Sys.now() }
     a.tabs.insert(at, move tab) ?? ()
     a.at = at
     a.tab_changed()
     a.arrange()
+}
+
+priv fn App.open_tab(mut a: App, folder: str, first: bool) -> bool needs { Host } {
+    let c = a.r.fonts.cell
+    let args = std.bytes.Bytes.new()
+    if first { args.push_bytes(a.start.args) }
+    if args.is_empty() && !a.cfg.command.is_empty() { args.push_str("/bin/sh\0-c\0${a.cfg.command}\0") }
+    let child: i32 = 0
+    let pty = Sys.spawn(args, folder, VERSION, a.l.cols.to_u32(), a.l.rows.to_u32(), (a.l.cols * c.w).to_u32(), (a.l.rows * c.h).to_u32(), mut child)
+    if pty < 0 { return false }
+    a.attach_tab(pty, child, first)
     true
 }
 
@@ -1092,10 +1097,10 @@ priv fn App.answer(mut a: App, i: u64) needs { Host } {
     }
 }
 
-/// Read the output of a program. Return true when bytes were read so the caller can keep draining.
-priv fn App.pull(mut a: App, i: u64, mut buffer: Vec<u8>) -> bool needs { Host, std.sys.Fs } {
+/// Read the output of a program. Return the byte count read so the caller can keep draining.
+priv fn App.pull(mut a: App, i: u64, mut buffer: Vec<u8>) -> u64 needs { Host, std.sys.Fs } {
     let n = Sys.read(a.tabs[i].pty, mut buffer)
-    if n <= 0 { return false }
+    if n <= 0 { return 0 }
     let n = n.to_u64()
     let was = a.tabs[i].term.modes.sync
     let view = a.tabs[i].term.view
@@ -1109,7 +1114,7 @@ priv fn App.pull(mut a: App, i: u64, mut buffer: Vec<u8>) -> bool needs { Host, 
     if a.tabs[i].term.modes.sync && !was { a.tabs[i].synced = Sys.now() }
     if !a.tabs[i].term.events.is_empty() || !a.tabs[i].term.reply.is_empty() { a.answer(i) }
     if i == a.at { a.dirty = true }
-    true
+    n
 }
 
 /// Close the tabs of the programs that ended.
@@ -1120,7 +1125,7 @@ priv fn App.reap(mut a: App, mut buffer: Vec<u8>) needs { Host, std.sys.Fs } {
         let status = Sys.child_status(a.tabs[i].child)
         if status < 0 { i += 1; continue }
         Sys.pty_finish(a.tabs[i].pty)
-        for _ in 0..64u32 { if !a.pull(i, mut buffer) { break } }
+        for _ in 0..64u32 { if a.pull(i, mut buffer) == 0 { break } }
         a.tabs[i].child = 0
         a.code = status
         let short = status == 127 && Sys.now() - a.tabs[i].started < 2.0
@@ -1189,18 +1194,33 @@ priv fn App.run(mut a: App) needs { Host, std.sys.Fs } {
     let buffer: Vec<u8> = Vec.filled(1 << 18, 0u8)
     let ptys: Vec<Pty> = Vec.with_capacity(8)
     let event = Event {}
+    // Drain any initial output already buffered from the child before drawing the first frame.
+    for i in 0..a.tabs.len() {
+        let end = Sys.now() + 0.004
+        while a.pull(i, mut buffer) > 0 { if Sys.now() > end { break } }
+    }
+    let coalesce_until: f64 = 0.0
+    let burst_start: f64 = 0.0
     while !a.quit {
         let now = Sys.now()
-        // A program can hold the picture for a short time while it draws.
-        let held = a.tabs[a.at].term.modes.sync && now - a.tabs[a.at].synced < 0.15
+        // A program can hold the picture for a short time while it draws; bulk output bursts coalesce up to 16ms (~60fps).
+        let sync_held = a.tabs[a.at].term.modes.sync && now - a.tabs[a.at].synced < 0.15
+        let burst_held = coalesce_until > 0.0 && now < coalesce_until && now - burst_start < 0.016
+        let held = sync_held || burst_held
         let next = a.next_frame(now)
-        let due = ((a.dirty || a.blink_dirty) && !held) || (next > 0.0 && now >= next)
-        if due && Sys.frame_ready() { a.draw(now); Sys.swap() }
+        let due = ((a.dirty || a.blink_dirty) && !held) || (next > 0.0 && now >= next && !burst_held)
+        if due && Sys.frame_ready() {
+            a.draw(now)
+            Sys.swap()
+            coalesce_until = 0.0
+            burst_start = 0.0
+        }
 
         let wake: f64 = 1.0e18
-        if held && a.dirty { wake = a.tabs[a.at].synced + 0.15 }
+        if sync_held && a.dirty { wake = std.f64.min(wake, a.tabs[a.at].synced + 0.15) }
+        if burst_held && a.dirty { wake = std.f64.min(wake, std.f64.min(coalesce_until, burst_start + 0.016)) }
         let next = a.next_frame(now)
-        if next > 0.0 && Sys.frame_ready() { wake = std.f64.min(wake, next) }
+        if next > 0.0 && Sys.frame_ready() && !burst_held { wake = std.f64.min(wake, next) }
         if a.toast_until > 0.0 { wake = std.f64.min(wake, a.toast_until) }
         if a.reload_at > 0.0 { wake = std.f64.min(wake, a.reload_at) }
         if a.drag_scroll != 0 { wake = std.f64.min(wake, a.drag_at) }
@@ -1220,9 +1240,21 @@ priv fn App.run(mut a: App) needs { Host, std.sys.Fs } {
                 // Drain in batches up to 15ms (~60fps) so heavy output stays near raw PTY speed without starving draws.
                 let end = Sys.now() + 0.015
                 let pulls: u32 = 0
-                while a.pull(i, mut buffer) {
+                let got_bytes: u64 = 0
+                while true {
+                    let got = a.pull(i, mut buffer)
+                    if got == 0 { break }
+                    got_bytes += got
                     pulls += 1
                     if pulls & 3 == 0 && Sys.now() > end { break }
+                }
+                if got_bytes >= 4096 {
+                    let tnow = Sys.now()
+                    if burst_start == 0.0 { burst_start = tnow }
+                    coalesce_until = tnow + 0.0025
+                } else if got_bytes > 0 {
+                    coalesce_until = 0.0
+                    burst_start = 0.0
                 }
             }
         }
@@ -1249,28 +1281,57 @@ pub fn start_app(move start: Start, shot: Option<Shot>) -> Result<u8, str> needs
     let cfg = load_config(paths, start)
     let theme = load_theme(paths, cfg)
     let title = if start.title.is_empty() { "kaiju" } else { start.title.clone() }
+    let folder = expand(paths, start.folder)
     // Overlap Fontconfig + FreeType startup with Wayland + EGL context initialization.
     Sys.fonts_preload(cfg.font, font_pixels(cfg.size, 1.0))
+    let early_pty: i32 = -1
+    let early_child: i32 = 0
     let (w, h, units): (i32, i32, u32) = (0, 0, 120)
     let problem = if shot is .Some(s) { Sys.open_offscreen(s.w, s.h, s.scale) } else {
         if !Sys.connect() { return .Err("Kaiju cannot connect to a Wayland compositor. It does not run on X11.") }
+        // Spawn the initial child in parallel with EGL/shader initialization; exact TIOCSWINSZ follows once configured.
+        let args = std.bytes.Bytes.new()
+        args.push_bytes(start.args)
+        if args.is_empty() && !cfg.command.is_empty() { args.push_str("/bin/sh\0-c\0${cfg.command}\0") }
+        early_pty = Sys.spawn(args, folder, VERSION, 80, 24, 640, 384, mut early_child)
+        if early_pty < 0 { return .Err("The system has no free PTY.") }
         Sys.open(title, start.app_id, 0, 0)
     }
-    if problem != 0 { return .Err("Kaiju cannot open a window with OpenGL 3.3. Step $problem failed.") }
+    if problem != 0 {
+        if early_pty >= 0 { Sys.hangup(early_child); Sys.close_pty(early_pty) }
+        return .Err("Kaiju cannot open a window with OpenGL 3.3. Step $problem failed.")
+    }
     Sys.size(mut w, mut h, mut units)
     let scale = units.to_f32() / 120.0
     let fonts = Fonts.new(cfg.font, font_pixels(cfg.size, scale), cfg.line_height, false)
-    if fonts is .None { return .Err("The system has no font `${cfg.font}`.") }
-    let .Some(fonts) = move fonts else { return .Err("The system has no font.") }
+    if fonts is .None {
+        if early_pty >= 0 { Sys.hangup(early_child); Sys.close_pty(early_pty) }
+        return .Err("The system has no font `${cfg.font}`.")
+    }
+    let .Some(fonts) = move fonts else {
+        if early_pty >= 0 { Sys.hangup(early_child); Sys.close_pty(early_pty) }
+        return .Err("The system has no font.")
+    }
     let list = load_looks(paths, cfg)
-    let renderer = match Renderer.new(move fonts, move list) { .Ok(r) => r, .Err(log) => return .Err("The graphics driver does not accept a shader: $log") }
+    let renderer = match Renderer.new(move fonts, move list) {
+        .Ok(r) => r
+        .Err(log) => {
+            if early_pty >= 0 { Sys.hangup(early_child); Sys.close_pty(early_pty) }
+            return .Err("The graphics driver does not accept a shader: $log")
+        }
+    }
     let a = App {
         start, cfg, theme, paths, r: renderer, tabs: [], swallow: [], items: []
         w: w.to_u64(), h: h.to_u64(), scale, focus: shot is .Some(_), began: Sys.now()
     }
     a.l = place(a.cfg, a.r.fonts.cell, a.w, a.h, a.scale, a.has_bar())
-    let folder = expand(a.paths, a.start.folder)
-    if !a.open_tab(folder, true) { return .Err("The system has no free PTY.") }
+    if early_pty >= 0 {
+        let c = a.r.fonts.cell
+        Sys.pty_size(early_pty, a.l.cols.to_u32(), a.l.rows.to_u32(), (a.l.cols * c.w).to_u32(), (a.l.rows * c.h).to_u32())
+        a.attach_tab(early_pty, early_child, true)
+    } else if !a.open_tab(folder, true) {
+        return .Err("The system has no free PTY.")
+    }
     let name = a.cfg.shader.clone()
     if !a.use_shader(name) { let _ = a.use_shader("kaiju") }
     let background = a.cfg.background.clone()
@@ -1299,7 +1360,7 @@ priv fn App.take(mut a: App, s: Shot) -> Result<u8, str> needs { Host, std.sys.F
     while Sys.now() - start < s.wait && !a.quit {
         let ptys = Vec.from_fn(a.tabs.len()) { i => Pty { fd: if a.tabs[i].ended { -1 } else { a.tabs[i].pty } } }
         let bits = Sys.wait(mut ptys, 10)
-        for i in 0..ptys.len() { if ptys[i].ready & 1 != 0 { while a.pull(i, mut buffer) {} } }
+        for i in 0..ptys.len() { if ptys[i].ready & 1 != 0 { while a.pull(i, mut buffer) > 0 {} } }
         while Sys.next(mut event) { a.event(event) }
         if bits & 1 != 0 { a.start.hold = true; a.reap(mut buffer) }
         // The keys come at equal times in the first 60% of the wait.

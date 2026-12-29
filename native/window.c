@@ -123,6 +123,11 @@ static struct xkb_keymap *keymap, *us_keymap;
 static struct xkb_state *keys, *us_keys;
 static struct xkb_compose_state *compose;
 static bool key_extras_ready;
+static char *pending_keymap;
+static size_t pending_keymap_len;
+static bool pending_keymap_dirty;
+static uint32_t pending_down, pending_latched, pending_locked, pending_group;
+static bool has_pending_mods;
 static uint32_t mods;
 static int repeat_fd = -1, repeat_rate = 25, repeat_delay = 400;
 static uint32_t repeat_key;
@@ -187,17 +192,42 @@ static void read_mods(void) {
     for (size_t i = 0; i < 6; i++) if (xkb_state_mod_name_is_active(keys, names[i].name, XKB_STATE_MODS_EFFECTIVE) > 0) mods |= names[i].bit;
 }
 
-static void on_keymap(void *d, struct wl_keyboard *k, uint32_t format, int32_t fd, uint32_t size) {
-    char *map = format == WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 ? mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
-    if (map != MAP_FAILED) {
-        struct xkb_keymap *m = xkb_keymap_new_from_buffer(xkb, map, strnlen(map, size), XKB_KEYMAP_FORMAT_TEXT_V1, 0);
-        munmap(map, size);
+static void ensure_keymap(void) {
+    if (!pending_keymap_dirty) return;
+    pending_keymap_dirty = false;
+    if (!pending_keymap) return;
+    if (!xkb) xkb = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    if (xkb) {
+        struct xkb_keymap *m = xkb_keymap_new_from_buffer(xkb, pending_keymap, pending_keymap_len, XKB_KEYMAP_FORMAT_TEXT_V1, 0);
         if (m) {
             xkb_keymap_unref(keymap);
             xkb_state_unref(keys);
             keymap = m;
             keys = xkb_state_new(m);
+            if (has_pending_mods && keys) {
+                xkb_state_update_mask(keys, pending_down, pending_latched, pending_locked, 0, 0, pending_group);
+                read_mods();
+            }
         }
+    }
+    free(pending_keymap);
+    pending_keymap = NULL;
+    pending_keymap_len = 0;
+}
+
+static void on_keymap(void *d, struct wl_keyboard *k, uint32_t format, int32_t fd, uint32_t size) {
+    char *map = format == WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 ? mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+    if (map != MAP_FAILED) {
+        size_t len = strnlen(map, size);
+        free(pending_keymap);
+        pending_keymap = malloc(len + 1);
+        if (pending_keymap) {
+            memcpy(pending_keymap, map, len);
+            pending_keymap[len] = 0;
+            pending_keymap_len = len;
+            pending_keymap_dirty = true;
+        }
+        munmap(map, size);
     }
     close(fd);
 }
@@ -235,6 +265,7 @@ static void ensure_key_extras(void) {
 
 // `action` is 0 for a release, 1 for a press and 2 for a repeat.
 static void send_key(uint32_t key, uint32_t action) {
+    ensure_keymap();
     if (!keys) return;
     ensure_key_extras();
     xkb_keycode_t code = key + 8;
@@ -286,6 +317,10 @@ static void on_repeat(int fd, void *data) {
 }
 
 static void on_mods(void *d, struct wl_keyboard *k, uint32_t s, uint32_t down, uint32_t latched, uint32_t locked, uint32_t group) {
+    pending_down = down; pending_latched = latched; pending_locked = locked; pending_group = group;
+    has_pending_mods = true;
+    if (!keys && (down | latched | locked) == 0) { mods = 0; return; }
+    ensure_keymap();
     if (!keys) return;
     xkb_state_update_mask(keys, down, latched, locked, 0, 0, group);
     uint32_t before = mods;
@@ -594,7 +629,6 @@ void kj_start(void) {
 bool kj_connect(void) {
     display = wl_display_connect(NULL);
     if (!display) return false;
-    xkb = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
     repeat_fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
     kj_watch_fd(repeat_fd, on_repeat, NULL);
     wl_registry_add_listener(wl_display_get_registry(display), &registry_listener, NULL);
@@ -774,6 +808,7 @@ void kj_urgent(void) {
 }
 
 void kj_close(void) {
+    free(pending_keymap); pending_keymap = NULL; pending_keymap_len = 0; pending_keymap_dirty = false;
     if (egl != EGL_NO_DISPLAY) { eglMakeCurrent(egl, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT); if (egl_surface != EGL_NO_SURFACE) eglDestroySurface(egl, egl_surface); eglTerminate(egl); }
     if (toplevel) xdg_toplevel_destroy(toplevel);
     if (shell_surface) xdg_surface_destroy(shell_surface);
