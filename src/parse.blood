@@ -90,7 +90,27 @@ pub fn Term.feed_some(mut t: Term, d: [u8]) -> u64 {
                     t.ascii(d[i..i + run])
                     i += run
                 } else if b == 27 {
-                    if i + 1 < n && d[i + 1] == '[' {
+                    if i + 2 < n && d[i + 1] == '[' {
+                        let c2 = d[i + 2]
+                        if c2 == 'm' {
+                            t.cur.style = Style {}
+                            t.cur.pen = (t.cur.link << LINK_SHIFT) | (if t.cur.protect { PROTECT } else { 0 })
+                            t.blank = 0
+                            i += 3
+                            continue
+                        }
+                        if c2 == '0' && i + 3 < n && d[i + 3] == 'm' {
+                            t.cur.style = Style {}
+                            t.cur.pen = (t.cur.link << LINK_SHIFT) | (if t.cur.protect { PROTECT } else { 0 })
+                            t.blank = 0
+                            i += 4
+                            continue
+                        }
+                        if c2 == 'K' { t.erase_line(0, false); i += 3; continue }
+                        if c2 == 'H' { t.goto(0, 0); i += 3; continue }
+                        i = t.fast_csi(d, i + 2)
+                        if t.p.state != GROUND { break }
+                    } else if i + 1 < n && d[i + 1] == '[' {
                         t.p.state = CSI
                         t.p.prefix = 0
                         t.p.inter = 0
@@ -138,10 +158,8 @@ pub fn Term.feed_some(mut t: Term, d: [u8]) -> u64 {
     i
 }
 
-/// Fast-path a contiguous run of simple non-combining, non-emoji UTF-8 characters (box/blocks, CJK, Hangul, Latin).
+/// Fast-path a contiguous run of UTF-8 characters (box/blocks, CJK, Hangul, Latin, standalone emoji).
 priv fn Term.utf8_run(mut t: Term, d: [u8], from: u64) -> u64 {
-    let first_b = d[from].to_u32()
-    if first_b >= 0xf0 || first_b < 0xc2 { return from }
     let i = from
     let n = d.len()
     let slot = t.grid.line(t.cur.y)
@@ -151,7 +169,10 @@ priv fn Term.utf8_run(mut t: Term, d: [u8], from: u64) -> u64 {
     let x = t.cur.x
     let wrote = false
     let last_cp: u32 = 0
-    let clean_tail = t.grid.info[slot].used.to_u64() <= x
+    let prev_used = t.grid.info[slot].used.to_u64()
+    let clean_tail = prev_used <= x
+    // Check once whether the cell immediately before `x` could be a ZWJ cluster.
+    let maybe_zwj = x > 0 && ((t.grid.cells[base + x - 1] & CLUSTER != 0) || (x > 1 && t.grid.cells[base + x - 1] & TAIL != 0 && t.grid.cells[base + x - 2] & CLUSTER != 0))
     while i < n {
         let a = d[i].to_u32()
         if a < 128 { break }
@@ -168,6 +189,14 @@ priv fn Term.utf8_run(mut t: Term, d: [u8], from: u64) -> u64 {
             if (b & 0xc0) != 0x80 { break }
             cp = ((a & 31) << 6) | (b & 63)
             step = 2
+        } else if a >= 0xf0 && a < 0xf5 && i + 4 <= n {
+            let b = d[i + 1].to_u32()
+            let c = d[i + 2].to_u32()
+            let e = d[i + 3].to_u32()
+            if (b & 0xc0) != 0x80 || (c & 0xc0) != 0x80 || (e & 0xc0) != 0x80 { break }
+            cp = ((a & 7) << 18) | ((b & 63) << 12) | ((c & 63) << 6) | (e & 63)
+            if cp < 0x10000 || cp >= 0x110000 { break }
+            step = 4
         } else {
             break
         }
@@ -184,8 +213,9 @@ priv fn Term.utf8_run(mut t: Term, d: [u8], from: u64) -> u64 {
             x += 1
             i += step
             last_cp = cp
+            maybe_zwj = false
             if x == end { t.cur.x = end - 1; t.cur.wrap = true; break }
-        } else if class == 2 {
+        } else if class == 2 || ((class & 3) == 2 && (class & (W_MODIFIER | W_REGIONAL)) == 0 && !maybe_zwj) {
             if x + 2 > end { break }
             if !wrote {
                 if !clean_tail && x > 0 && x < t.cols && t.grid.cells[base + x] & TAIL != 0 {
@@ -198,6 +228,7 @@ priv fn Term.utf8_run(mut t: Term, d: [u8], from: u64) -> u64 {
             x += 2
             i += step
             last_cp = cp
+            maybe_zwj = false
             if x == end { t.cur.x = end - 1; t.cur.wrap = true; break }
         } else {
             break
@@ -209,14 +240,77 @@ priv fn Term.utf8_run(mut t: Term, d: [u8], from: u64) -> u64 {
         }
         if !t.cur.wrap { t.cur.x = x }
         t.last = last_cp
-        if clean_tail {
-            t.grid.clock += 1
-            t.grid.info[slot].gen = t.grid.clock
-            t.grid.info[slot].used = x.to_u32()
+        t.grid.clock += 1
+        t.grid.info[slot].gen = t.grid.clock
+        if x > prev_used { t.grid.info[slot].used = x.to_u32() }
+    }
+    i
+}
+
+/// Fast path for complete semicolon-only CSI sequences starting from GROUND (avoids touching `t.p` fields).
+priv fn Term.fast_csi(mut t: Term, d: [u8], from: u64) -> u64 {
+    let i = from
+    let n = d.len()
+    let count: u64 = 0
+    let cur: u32 = 0
+    while i < n {
+        let b = d[i]
+        i += 1
+        if b >= '0' && b <= '9' {
+            if count == 0 { count = 1; cur = (b - '0').to_u32() }
+            else if count <= MOST_PARAMS { cur = std.num.min(cur * 10 + (b - '0').to_u32(), 9_999_999) }
+        } else if b == ';' {
+            if count == 0 { count = 1; cur = 0 }
+            if count <= MOST_PARAMS { t.p.params[count - 1] = cur; count += 1 }
+            cur = 0
+        } else if b >= 64 && b < 127 {
+            if count > 0 && count <= MOST_PARAMS { t.p.params[count - 1] = cur }
+            let final_count = if count > MOST_PARAMS { MOST_PARAMS } else { count }
+            if b == 'm' {
+                if final_count == 5 && t.p.params[1] == 2 {
+                    let cmd = t.p.params[0]
+                    if cmd == 38 || cmd == 48 {
+                        let (r, g, bl) = (t.p.params[2], t.p.params[3], t.p.params[4])
+                        if r <= 255 && g <= 255 && bl <= 255 {
+                            let s = t.cur.style
+                            let c = RGB | (r << 16) | (g << 8) | bl
+                            if cmd == 38 { s.fg = c } else { s.bg = c }
+                            t.set_style(s)
+                        }
+                        return i
+                    }
+                }
+                t.p.count = final_count
+                t.p.colons = 0
+                t.sgr()
+                return i
+            }
+            t.p.prefix = 0
+            t.p.inter = 0
+            t.p.inter2 = 0
+            t.p.colons = 0
+            t.p.count = final_count
+            t.csi(b)
+            return i
         } else {
-            t.grid.touch(slot)
+            // Fall back to full CSI parser for colons, private prefixes (`?`, `>`), intermediates, or control chars.
+            if count > 0 && count <= MOST_PARAMS { t.p.params[count - 1] = cur }
+            t.p.state = CSI
+            t.p.prefix = 0
+            t.p.inter = 0
+            t.p.inter2 = 0
+            t.p.colons = 0
+            t.p.count = count
+            return t.read_csi(d, i - 1)
         }
     }
+    if count > 0 && count <= MOST_PARAMS { t.p.params[count - 1] = cur }
+    t.p.state = CSI
+    t.p.prefix = 0
+    t.p.inter = 0
+    t.p.inter2 = 0
+    t.p.colons = 0
+    t.p.count = count
     i
 }
 

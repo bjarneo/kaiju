@@ -124,9 +124,30 @@ pub fn Styles.sweep(mut s: Styles, mut marks: Vec<u32>) {
 pub struct Clusters {
     pub list: Vec<str>
     priv index: Map<str, u64>
+    /// Direct-mapped `(base_key << 21 | cp) -> cluster_id` cache for O(1) cluster attachment.
+    priv trans_key: Vec<u64>
+    priv trans_val: Vec<u32>
 }
 
-pub fn Clusters.new() -> Clusters { Clusters { list: [""], index: Map.new() } }
+pub fn Clusters.new() -> Clusters {
+    Clusters { list: [""], index: Map.new(), trans_key: Vec.filled(2048, 0u64), trans_val: Vec.filled(2048, 0u32) }
+}
+
+/// Fast lookup of an existing `(base_key, cp)` cluster transition; returns 0 on miss.
+@inline
+pub fn Clusters.lookup_attach(c: Clusters, base_key: u64, cp: u32) -> u64 {
+    let k = (base_key << 21) | cp.to_u64()
+    let slot = (k.wrapping_mul(0x9e3779b97f4a7c15) >> 53) & 2047
+    if c.trans_key[slot] == k { c.trans_val[slot].to_u64() } else { 0 }
+}
+
+@inline
+pub fn Clusters.cache_attach(mut c: Clusters, base_key: u64, cp: u32, id: u64) {
+    let k = (base_key << 21) | cp.to_u64()
+    let slot = (k.wrapping_mul(0x9e3779b97f4a7c15) >> 53) & 2047
+    c.trans_key[slot] = k
+    c.trans_val[slot] = id.to_u32()
+}
 
 /// The index of `text`, or `.None` when the table is full.
 pub fn Clusters.id(mut c: Clusters, text: str) -> Option<u64> {
@@ -150,6 +171,8 @@ pub fn Clusters.sweep(mut c: Clusters, mut marks: Vec<u32>) {
     }
     c.list = move kept
     c.index = move index
+    std.slice.fill(mut c.trans_key, 0u64)
+    std.slice.fill(mut c.trans_val, 0u32)
 }
 
 /// The target of an OSC 8 link.

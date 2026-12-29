@@ -471,9 +471,10 @@ pub fn Term.ascii(mut t: Term, d: [u8]) {
         let end = t.edge_right() + 1
         let n = std.num.min(end - x, total - i)
         let slot = t.grid.line(t.cur.y)
-        let was_clean = x == 0 && t.grid.info[slot].used == 0
+        let prev_used = t.grid.info[slot].used.to_u64()
+        let clean_tail = x >= prev_used
         if t.modes.insert { t.open_gap(slot, x, end, n) }
-        if !was_clean { t.split(slot, x, x + n) }
+        if !clean_tail { t.split(slot, x, x + n) }
         let base = slot * t.cols + x
         let pen = t.cur.pen
         let row = t.grid.cells.slice_mut(base, base + n)
@@ -495,12 +496,12 @@ pub fn Term.ascii(mut t: Term, d: [u8]) {
         } else {
             for k in 0..n { row[k] = pen | charset(set, from[k]).to_u64() }
         }
-        if was_clean && !t.modes.insert {
-            t.grid.clock += 1
-            t.grid.info[slot].gen = t.grid.clock
-            t.grid.info[slot].used = n.to_u32()
-        } else {
-            t.grid.touch(slot)
+        t.grid.clock += 1
+        t.grid.info[slot].gen = t.grid.clock
+        if t.modes.insert {
+            t.grid.info[slot].used = t.cols.to_u32()
+        } else if x + n > prev_used {
+            t.grid.info[slot].used = (x + n).to_u32()
         }
         i += n
         if x + n == end {
@@ -561,16 +562,22 @@ pub fn Term.cell_text(t: Term, c: u64) -> str {
 priv fn Term.attach(mut t: Term, cp: u32) -> bool {
     let .Some(at) = t.before() else { return false }
     let c = t.grid.cells[at]
-    t.attach_buf.clear()
-    if c & CLUSTER != 0 {
-        let existing = t.clusters.list[c & CP_MASK]
-        if existing.len() > 96 { return true }
-        t.attach_buf.push(existing)
-    } else if c & CP_MASK != 0 {
-        t.attach_buf.push_scalar(cell_cp(c))
+    let base_key = c & (CLUSTER | CP_MASK)
+    let id = t.clusters.lookup_attach(base_key, cp)
+    if id == 0 {
+        t.attach_buf.clear()
+        if c & CLUSTER != 0 {
+            let existing = t.clusters.list[c & CP_MASK]
+            if existing.len() > 96 { return true }
+            t.attach_buf.push(existing)
+        } else if c & CP_MASK != 0 {
+            t.attach_buf.push_scalar(cell_cp(c))
+        }
+        t.attach_buf.push_scalar(cp)
+        let .Some(new_id) = t.clusters.id(t.attach_buf) else { return true }
+        id = new_id
+        t.clusters.cache_attach(base_key, cp, id)
     }
-    t.attach_buf.push_scalar(cp)
-    let .Some(id) = t.clusters.id(t.attach_buf) else { return true }
     t.grid.cells[at] = (c & (std.u64.MAX ^ CP_MASK)) | CLUSTER | id
     let slot = t.grid.line(t.cur.y)
     t.grid.touch(slot)
