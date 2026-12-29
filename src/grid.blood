@@ -122,30 +122,65 @@ pub fn Grid.clear_row(mut g: Grid, slot: u64, cell: u64) {
     g.info[slot].flags = 0
 }
 
-/// Fast path: write an ASCII line onto a clean row slot and push the next clean row.
-@inline
-pub fn Grid.write_ascii_line(mut g: Grid, d: [u8], pen: u64) {
-    let slot = g.line(g.rows - 1)
+/// Fast path: write a batch of clean `\r\n`-terminated ASCII lines at the bottom of the grid,
+/// avoiding redundant zeroing of recycled rows that are immediately overwritten.
+pub fn Grid.write_ascii_lines(mut g: Grid, d: [u8], from: u64, pen: u64) -> (u64, u32) {
+    let i = from
     let n = d.len()
-    let base = slot * g.cols
-    let row = g.cells.slice_mut(base, base + n)
-    let k: u64 = 0
-    while k + 8 <= n {
-        row[k] = pen | d[k].to_u64()
-        row[k + 1] = pen | d[k + 1].to_u64()
-        row[k + 2] = pen | d[k + 2].to_u64()
-        row[k + 3] = pen | d[k + 3].to_u64()
-        row[k + 4] = pen | d[k + 4].to_u64()
-        row[k + 5] = pen | d[k + 5].to_u64()
-        row[k + 6] = pen | d[k + 6].to_u64()
-        row[k + 7] = pen | d[k + 7].to_u64()
-        k += 8
+    let cols = g.cols
+    let last_ch: u32 = 0
+    let wrote = false
+    let slot = g.line(g.rows - 1)
+    let old_used = g.info[slot].used.to_u64()
+    while i < n && d[i] >= 32 && d[i] < 127 {
+        let run = ascii_run(d, i)
+        if run >= cols || i + run + 1 >= n || d[i + run] != 13 || d[i + run + 1] != 10 { break }
+        let base = slot * cols
+        let row = g.cells.slice_mut(base, base + cols)
+        let src = d[i..i + run]
+        let k: u64 = 0
+        while k + 8 <= run {
+            row[k] = pen | src[k].to_u64()
+            row[k + 1] = pen | src[k + 1].to_u64()
+            row[k + 2] = pen | src[k + 2].to_u64()
+            row[k + 3] = pen | src[k + 3].to_u64()
+            row[k + 4] = pen | src[k + 4].to_u64()
+            row[k + 5] = pen | src[k + 5].to_u64()
+            row[k + 6] = pen | src[k + 6].to_u64()
+            row[k + 7] = pen | src[k + 7].to_u64()
+            k += 8
+        }
+        while k < run { row[k] = pen | src[k].to_u64(); k += 1 }
+        if old_used > run { std.slice.fill(mut row[run..old_used], 0u64) }
+        g.clock += 1
+        g.info[slot].gen = g.clock
+        g.info[slot].used = run.to_u32()
+        g.info[slot].flags = 0
+        last_ch = d[i + run - 1].to_u32()
+        i += run + 2
+        wrote = true
+        if g.count == g.cap && g.cap < g.max { g.grow() }
+        if g.count < g.cap {
+            g.count += 1
+        } else {
+            g.head += 1
+            if g.head == g.cap { g.head = 0 }
+            g.dropped += 1
+        }
+        slot = g.slot(g.count - 1)
+        old_used = g.info[slot].used.to_u64()
     }
-    while k < n { row[k] = pen | d[k].to_u64(); k += 1 }
-    g.clock += 1
-    g.info[slot].gen = g.clock
-    g.info[slot].used = n.to_u32()
-    g.push_row(0)
+    if wrote {
+        if old_used > 0 {
+            let base = slot * cols
+            std.slice.fill(mut g.cells.slice_mut(base, base + old_used), 0u64)
+        }
+        g.clock += 1
+        g.info[slot].gen = g.clock
+        g.info[slot].used = 0
+        g.info[slot].flags = 0
+    }
+    (i, last_ch)
 }
 
 priv fn Grid.grow(mut g: Grid) {

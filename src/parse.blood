@@ -70,21 +70,12 @@ pub fn Term.feed_some(mut t: Term, d: [u8]) -> u64 {
                 if b >= 32 && b < 127 {
                     // Fast path: full ASCII lines scrolling on a clean bottom row.
                     if t.cur.x == 0 && !t.cur.wrap && t.cur.sets[t.cur.gl] == 'B' && !t.modes.insert && t.left == 0 && t.right + 1 == t.cols && t.top == 0 && t.bottom + 1 == t.rows && t.cur.y == t.bottom && t.view == 0 && t.blank == 0 && t.grid.max > t.grid.rows && t.grid.info[t.grid.line(t.cur.y)].used == 0 {
-                        let pen = t.cur.pen
-                        let cols = t.cols
-                        while i < n && d[i] >= 32 && d[i] < 127 {
-                            let run = ascii_run(d, i)
-                            if run < cols && i + run + 1 < n && d[i + run] == 13 && d[i + run + 1] == 10 {
-                                t.grid.write_ascii_line(d[i..i + run], pen)
-                                t.last = d[i + run - 1].to_u32()
-                                i += run + 2
-                            } else {
-                                t.ascii(d[i..i + run])
-                                i += run
-                                break
-                            }
+                        let (next, last_ch) = t.grid.write_ascii_lines(d, i, t.cur.pen)
+                        if next > i {
+                            t.last = last_ch
+                            i = next
+                            continue
                         }
-                        continue
                     }
                     let run = ascii_run(d, i)
                     t.ascii(d[i..i + run])
@@ -108,6 +99,18 @@ pub fn Term.feed_some(mut t: Term, d: [u8]) -> u64 {
                         }
                         if c2 == 'K' { t.erase_line(0, false); i += 3; continue }
                         if c2 == 'H' { t.goto(0, 0); i += 3; continue }
+                        if c2 == '?' {
+                            // Fast path for synchronized output (`?2026h`/`?2026l`) and cursor visibility (`?25h`/`?25l`).
+                            if i + 7 < n && d[i + 3] == '2' && d[i + 4] == '0' && d[i + 5] == '2' && d[i + 6] == '6' {
+                                let c7 = d[i + 7]
+                                if c7 == 'h' { t.modes.sync = true; i += 8; continue }
+                                if c7 == 'l' { t.modes.sync = false; i += 8; continue }
+                            } else if i + 5 < n && d[i + 3] == '2' && d[i + 4] == '5' {
+                                let c5 = d[i + 5]
+                                if c5 == 'h' { t.modes.cursor = true; i += 6; continue }
+                                if c5 == 'l' { t.modes.cursor = false; i += 6; continue }
+                            }
+                        }
                         i = t.fast_csi(d, i + 2)
                         if t.p.state != GROUND { break }
                     } else if i + 1 < n && d[i + 1] == '[' {
@@ -158,24 +161,56 @@ pub fn Term.feed_some(mut t: Term, d: [u8]) -> u64 {
     i
 }
 
-/// Fast-path a contiguous run of UTF-8 characters (box/blocks, CJK, Hangul, Latin, standalone emoji).
+/// Fast-path a contiguous run of UTF-8 text (including interleaved ASCII, CJK, Hangul, box/block,
+/// standalone emoji, and cached ZWJ/skin-tone/flag clusters) in one tight row loop.
 priv fn Term.utf8_run(mut t: Term, d: [u8], from: u64) -> u64 {
     let i = from
     let n = d.len()
+    let cols = t.cols
     let slot = t.grid.line(t.cur.y)
-    let base = slot * t.cols
-    let end = if t.cur.x > t.right { t.cols } else { t.right + 1 }
+    let base = slot * cols
+    let row = t.grid.cells.slice_mut(base, base + cols)
+    let end = if t.cur.x > t.right { cols } else { t.right + 1 }
     let pen = t.cur.pen
     let x = t.cur.x
-    let wrote = false
+    let ascii_ok = t.cur.sets[t.cur.gl] == 'B'
+    let touched_x = false
+    let dirty_row = false
     let last_cp: u32 = 0
     let prev_used = t.grid.info[slot].used.to_u64()
     let clean_tail = prev_used <= x
-    // Check once whether the cell immediately before `x` could be a ZWJ cluster.
-    let maybe_zwj = x > 0 && ((t.grid.cells[base + x - 1] & CLUSTER != 0) || (x > 1 && t.grid.cells[base + x - 1] & TAIL != 0 && t.grid.cells[base + x - 2] & CLUSTER != 0))
+    // Check once whether the cell immediately before `x` is a ZWJ sequence or unpaired regional indicator.
+    let prev_zwj = false
+    let prev_regional = false
+    if x > 0 {
+        let px = if row[x - 1] & TAIL != 0 && x > 1 { x - 2 } else { x - 1 }
+        let pc = row[px]
+        if pc & CLUSTER != 0 {
+            prev_zwj = t.clusters.list[pc & CP_MASK].ends_with("\u{200d}")
+        } else if pc & CP_MASK != 0 {
+            prev_regional = (width_class(cell_cp(pc)) & W_REGIONAL) != 0
+        }
+    }
     while i < n {
         let a = d[i].to_u32()
-        if a < 128 { break }
+        if a < 128 {
+            if !ascii_ok || a < 32 || a == 127 || x >= end { break }
+            if !touched_x {
+                if !clean_tail && x > 0 && x < cols && row[x] & TAIL != 0 {
+                    row[x - 1] &= STYLE_MASK << STYLE_SHIFT
+                }
+                touched_x = true
+            }
+            row[x] = pen | a.to_u64()
+            dirty_row = true
+            x += 1
+            i += 1
+            last_cp = a
+            prev_zwj = false
+            prev_regional = false
+            if x == end { t.cur.x = end - 1; t.cur.wrap = true; break }
+            continue
+        }
         let cp: u32 = 0
         let step: u64 = 0
         if a >= 0xe1 && a < 0xf0 && a != 0xed && i + 3 <= n {
@@ -200,59 +235,132 @@ priv fn Term.utf8_run(mut t: Term, d: [u8], from: u64) -> u64 {
         } else {
             break
         }
-        let class = if cp < 0x300 { 1u8 } else { width_class(cp) }
+        let class: u8 = if cp < 0x300 || (cp >= 0x2500 && cp <= 0x259f) { 1u8 }
+            else if cp >= 0x4e00 && cp <= 0x9fff { 2u8 }
+            else { width_class(cp) }
         if class == 1 {
             if x >= end { break }
-            if !wrote {
-                if !clean_tail && x > 0 && x < t.cols && t.grid.cells[base + x] & TAIL != 0 {
-                    t.grid.cells[base + x - 1] &= STYLE_MASK << STYLE_SHIFT
+            if !touched_x {
+                if !clean_tail && x > 0 && x < cols && row[x] & TAIL != 0 {
+                    row[x - 1] &= STYLE_MASK << STYLE_SHIFT
                 }
-                wrote = true
+                touched_x = true
             }
-            t.grid.cells[base + x] = pen | cp.to_u64()
+            row[x] = pen | cp.to_u64()
+            dirty_row = true
             x += 1
             i += step
             last_cp = cp
-            maybe_zwj = false
+            prev_zwj = false
+            prev_regional = false
             if x == end { t.cur.x = end - 1; t.cur.wrap = true; break }
-        } else if class == 2 || ((class & 3) == 2 && (class & (W_MODIFIER | W_REGIONAL)) == 0 && !maybe_zwj) {
+        } else if class == 2 || ((class & 3) == 2 && (class & (W_MODIFIER | W_REGIONAL)) == 0 && !prev_zwj) {
             if x + 2 > end { break }
-            if !wrote {
-                if !clean_tail && x > 0 && x < t.cols && t.grid.cells[base + x] & TAIL != 0 {
-                    t.grid.cells[base + x - 1] &= STYLE_MASK << STYLE_SHIFT
+            if !touched_x {
+                if !clean_tail && x > 0 && x < cols && row[x] & TAIL != 0 {
+                    row[x - 1] &= STYLE_MASK << STYLE_SHIFT
                 }
-                wrote = true
+                touched_x = true
             }
-            t.grid.cells[base + x] = pen | cp.to_u64() | WIDE
-            t.grid.cells[base + x + 1] = pen | TAIL
+            row[x] = pen | cp.to_u64() | WIDE
+            row[x + 1] = pen | TAIL
+            dirty_row = true
             x += 2
             i += step
             last_cp = cp
-            maybe_zwj = false
+            prev_zwj = false
+            prev_regional = false
             if x == end { t.cur.x = end - 1; t.cur.wrap = true; break }
+        } else if (class & 3) == 0 {
+            if cp == 0xfe0f || x == 0 { break }
+            let px = if row[x - 1] & TAIL != 0 && x > 1 { x - 2 } else { x - 1 }
+            let pc = row[px]
+            if pc & CP_MASK == 0 { break }
+            let id = t.clusters.lookup_attach(pc & (CLUSTER | CP_MASK), cp)
+            if id == 0 { break }
+            row[px] = (pc & (std.u64.MAX ^ CP_MASK)) | CLUSTER | id
+            dirty_row = true
+            i += step
+            prev_zwj = cp == 0x200d
+            prev_regional = false
+        } else if (class & W_MODIFIER) != 0 {
+            if x == 0 { break }
+            let px = if row[x - 1] & TAIL != 0 && x > 1 { x - 2 } else { x - 1 }
+            let pc = row[px]
+            if pc & CLUSTER == 0 && (pc & CP_MASK == 0 || (width_class(cell_cp(pc)) & W_EMOJI) == 0) { break }
+            let id = t.clusters.lookup_attach(pc & (CLUSTER | CP_MASK), cp)
+            if id == 0 { break }
+            row[px] = (pc & (std.u64.MAX ^ CP_MASK)) | CLUSTER | id
+            dirty_row = true
+            i += step
+            prev_zwj = false
+            prev_regional = false
+        } else if (class & W_REGIONAL) != 0 {
+            if prev_regional {
+                let px = if row[x - 1] & TAIL != 0 && x > 1 { x - 2 } else { x - 1 }
+                let pc = row[px]
+                let id = t.clusters.lookup_attach(pc & (CLUSTER | CP_MASK), cp)
+                if id == 0 { break }
+                row[px] = (pc & (std.u64.MAX ^ CP_MASK)) | CLUSTER | id
+                dirty_row = true
+                i += step
+                prev_zwj = false
+                prev_regional = false
+            } else {
+                if x + 2 > end { break }
+                if !touched_x {
+                    if !clean_tail && x > 0 && x < cols && row[x] & TAIL != 0 {
+                        row[x - 1] &= STYLE_MASK << STYLE_SHIFT
+                    }
+                    touched_x = true
+                }
+                row[x] = pen | cp.to_u64() | WIDE
+                row[x + 1] = pen | TAIL
+                dirty_row = true
+                x += 2
+                i += step
+                last_cp = cp
+                prev_zwj = false
+                prev_regional = true
+                if x == end { t.cur.x = end - 1; t.cur.wrap = true; break }
+            }
+        } else if prev_zwj && (class & W_EMOJI) != 0 {
+            let px = if row[x - 1] & TAIL != 0 && x > 1 { x - 2 } else { x - 1 }
+            let pc = row[px]
+            let id = t.clusters.lookup_attach(pc & (CLUSTER | CP_MASK), cp)
+            if id == 0 { break }
+            row[px] = (pc & (std.u64.MAX ^ CP_MASK)) | CLUSTER | id
+            dirty_row = true
+            i += step
+            prev_zwj = false
+            prev_regional = false
         } else {
             break
         }
     }
-    if wrote {
-        if !clean_tail && x < t.cols && t.grid.cells[base + x] & TAIL != 0 {
-            t.grid.cells[base + x] &= STYLE_MASK << STYLE_SHIFT
+    if dirty_row {
+        if touched_x {
+            if !clean_tail && x < cols && row[x] & TAIL != 0 {
+                row[x] &= STYLE_MASK << STYLE_SHIFT
+            }
+            if !t.cur.wrap { t.cur.x = x }
+            if x > prev_used { t.grid.info[slot].used = x.to_u32() }
         }
-        if !t.cur.wrap { t.cur.x = x }
-        t.last = last_cp
+        if last_cp != 0 { t.last = last_cp }
         t.grid.clock += 1
         t.grid.info[slot].gen = t.grid.clock
-        if x > prev_used { t.grid.info[slot].used = x.to_u32() }
     }
     i
 }
 
-/// Fast path for complete semicolon-only CSI sequences starting from GROUND (avoids touching `t.p` fields).
+/// Fast path for complete semicolon-only CSI sequences starting from GROUND.
+/// Keeps the first 5 parameters in registers to avoid touching `t.p.params` on hot SGR/CUP/EL sequences.
 priv fn Term.fast_csi(mut t: Term, d: [u8], from: u64) -> u64 {
     let i = from
     let n = d.len()
     let count: u64 = 0
     let cur: u32 = 0
+    let (p0, p1, p2, p3, p4): (u32, u32, u32, u32, u32) = (0, 0, 0, 0, 0)
     while i < n {
         let b = d[i]
         i += 1
@@ -261,29 +369,64 @@ priv fn Term.fast_csi(mut t: Term, d: [u8], from: u64) -> u64 {
             else if count <= MOST_PARAMS { cur = std.num.min(cur * 10 + (b - '0').to_u32(), 9_999_999) }
         } else if b == ';' {
             if count == 0 { count = 1; cur = 0 }
-            if count <= MOST_PARAMS { t.p.params[count - 1] = cur; count += 1 }
+            if count == 1 { p0 = cur; count = 2 }
+            else if count == 2 { p1 = cur; count = 3 }
+            else if count == 3 { p2 = cur; count = 4 }
+            else if count == 4 { p3 = cur; count = 5 }
+            else if count == 5 {
+                t.p.params[0] = p0; t.p.params[1] = p1; t.p.params[2] = p2; t.p.params[3] = p3; t.p.params[4] = cur
+                p4 = cur; count = 6
+            } else if count <= MOST_PARAMS {
+                t.p.params[count - 1] = cur; count += 1
+            }
             cur = 0
         } else if b >= 64 && b < 127 {
-            if count > 0 && count <= MOST_PARAMS { t.p.params[count - 1] = cur }
+            if count == 1 { p0 = cur }
+            else if count == 2 { p1 = cur }
+            else if count == 3 { p2 = cur }
+            else if count == 4 { p3 = cur }
+            else if count == 5 { p4 = cur }
+            else if count > 5 && count <= MOST_PARAMS { t.p.params[count - 1] = cur }
             let final_count = if count > MOST_PARAMS { MOST_PARAMS } else { count }
             if b == 'm' {
-                if final_count == 5 && t.p.params[1] == 2 {
-                    let cmd = t.p.params[0]
-                    if cmd == 38 || cmd == 48 {
-                        let (r, g, bl) = (t.p.params[2], t.p.params[3], t.p.params[4])
-                        if r <= 255 && g <= 255 && bl <= 255 {
-                            let s = t.cur.style
-                            let c = RGB | (r << 16) | (g << 8) | bl
-                            if cmd == 38 { s.fg = c } else { s.bg = c }
-                            t.set_style(s)
-                        }
-                        return i
+                if final_count == 5 && p1 == 2 && (p0 == 38 || p0 == 48) {
+                    if p2 <= 255 && p3 <= 255 && p4 <= 255 {
+                        let s = t.cur.style
+                        let c = RGB | (p2 << 16) | (p3 << 8) | p4
+                        if p0 == 38 { s.fg = c } else { s.bg = c }
+                        t.set_style(s)
                     }
+                    return i
+                }
+                if final_count == 3 && p1 == 5 && (p0 == 38 || p0 == 48) {
+                    if p2 < 256 {
+                        let s = t.cur.style
+                        let c = INDEXED | p2
+                        if p0 == 38 { s.fg = c } else { s.bg = c }
+                        t.set_style(s)
+                    }
+                    return i
+                }
+                if final_count <= 5 {
+                    t.p.params[0] = p0; t.p.params[1] = p1; t.p.params[2] = p2; t.p.params[3] = p3; t.p.params[4] = p4
                 }
                 t.p.count = final_count
                 t.p.colons = 0
                 t.sgr()
                 return i
+            }
+            if b == 'H' || b == 'f' {
+                let row = if final_count >= 1 && p0 > 0 { p0.to_u64() - 1 } else { 0 }
+                let col = if final_count >= 2 && p1 > 0 { p1.to_u64() - 1 } else { 0 }
+                t.goto(col, row)
+                return i
+            }
+            if b == 'K' {
+                t.erase_line(if final_count >= 1 { p0 } else { 0 }, false)
+                return i
+            }
+            if final_count <= 5 {
+                t.p.params[0] = p0; t.p.params[1] = p1; t.p.params[2] = p2; t.p.params[3] = p3; t.p.params[4] = p4
             }
             t.p.prefix = 0
             t.p.inter = 0
@@ -294,7 +437,15 @@ priv fn Term.fast_csi(mut t: Term, d: [u8], from: u64) -> u64 {
             return i
         } else {
             // Fall back to full CSI parser for colons, private prefixes (`?`, `>`), intermediates, or control chars.
-            if count > 0 && count <= MOST_PARAMS { t.p.params[count - 1] = cur }
+            if count == 1 { p0 = cur }
+            else if count == 2 { p1 = cur }
+            else if count == 3 { p2 = cur }
+            else if count == 4 { p3 = cur }
+            else if count == 5 { p4 = cur }
+            else if count > 5 && count <= MOST_PARAMS { t.p.params[count - 1] = cur }
+            if count <= 5 {
+                t.p.params[0] = p0; t.p.params[1] = p1; t.p.params[2] = p2; t.p.params[3] = p3; t.p.params[4] = p4
+            }
             t.p.state = CSI
             t.p.prefix = 0
             t.p.inter = 0
@@ -304,7 +455,15 @@ priv fn Term.fast_csi(mut t: Term, d: [u8], from: u64) -> u64 {
             return t.read_csi(d, i - 1)
         }
     }
-    if count > 0 && count <= MOST_PARAMS { t.p.params[count - 1] = cur }
+    if count == 1 { p0 = cur }
+    else if count == 2 { p1 = cur }
+    else if count == 3 { p2 = cur }
+    else if count == 4 { p3 = cur }
+    else if count == 5 { p4 = cur }
+    else if count > 5 && count <= MOST_PARAMS { t.p.params[count - 1] = cur }
+    if count <= 5 {
+        t.p.params[0] = p0; t.p.params[1] = p1; t.p.params[2] = p2; t.p.params[3] = p3; t.p.params[4] = p4
+    }
     t.p.state = CSI
     t.p.prefix = 0
     t.p.inter = 0

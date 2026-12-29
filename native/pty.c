@@ -31,14 +31,15 @@ typedef struct {
     int ev_fd;
     int wake_fd;
     uint8_t *buf;
-    _Atomic size_t head;
-    _Atomic size_t tail;
-    _Atomic bool eof;
-    _Atomic bool stop;
-    _Atomic bool reader_sleeping;
-    _Atomic bool ev_armed;
-    bool joined;
     pthread_t thread;
+    // Separate cache lines prevent false sharing between reader thread and main thread.
+    _Alignas(64) _Atomic size_t head;
+    _Atomic bool eof;
+    _Atomic bool reader_sleeping;
+    _Alignas(64) _Atomic size_t tail;
+    _Atomic bool stop;
+    bool joined;
+    _Alignas(64) _Atomic bool ev_armed;
 } PtyStream;
 
 static PtyStream *streams[MAX_STREAMS];
@@ -88,9 +89,11 @@ static void *pty_reader_thread(void *arg) {
                 free_space -= (size_t)n;
                 got_any = true;
                 atomic_store_explicit(&s->head, head, memory_order_seq_cst);
-                if (!atomic_exchange_explicit(&s->ev_armed, true, memory_order_seq_cst)) {
-                    uint64_t one = 1;
-                    if (write(s->ev_fd, &one, sizeof one) < 0) {}
+                if (!atomic_load_explicit(&s->ev_armed, memory_order_seq_cst)) {
+                    if (!atomic_exchange_explicit(&s->ev_armed, true, memory_order_seq_cst)) {
+                        uint64_t one = 1;
+                        if (write(s->ev_fd, &one, sizeof one) < 0) {}
+                    }
                 }
                 continue;
             }
