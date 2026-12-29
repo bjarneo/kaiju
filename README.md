@@ -11,9 +11,11 @@ Kaiju is a terminal with 11 shaders, transparent glass, split panes, and tabs wi
 
 **Linux only.** Kaiju needs a Wayland desktop. It does not run on macOS, Windows or X11.
 
-**[Try it in your browser](https://bjarneo.github.io/kaiju/).** The page runs the same shader code as the terminal.
+**[Try it in your browser](https://bjarneo.github.io/kaiju/).** The page runs the same shader code as the terminal, and you can split its panes.
 
-[![The shaders of Kaiju change to the beat of a song](assets/kaiju.webp)](https://bjarneo.github.io/kaiju/)
+[![Kaiju arranges its panes in different layouts, and then it changes its shader](assets/kaiju.webp)](https://bjarneo.github.io/kaiju/#film)
+
+Click the picture to see the film with sound.
 
 ## Install
 
@@ -52,7 +54,7 @@ kaiju opacity 0.8
 
 All open windows follow at once.
 
-To control a single running window — or script workspaces from shell, Blood, or an AI agent — use `kaiju ctl`:
+To control one open window from a script, a Blood program or an agent, use `kaiju ctl`:
 
 ```sh
 kaiju ctl ls
@@ -87,4 +89,4 @@ npx skills add bjarneo/kaiju
 
 ## License
 
-Kaiju has the [MIT license](LICENSE). The Wayland protocols in `native/protocol`, the fonts in `docs/fonts` and the music of the film keep their own licenses.
+Kaiju has the [MIT license](LICENSE). The Wayland protocols in `native/protocol` and the fonts in `docs/fonts` keep their own licenses. The music of the film is a public domain recording from [Musopen](https://musopen.org/music/777-peer-gynt-suite-no-1-op-46/).

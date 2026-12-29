@@ -150,7 +150,7 @@ function sprite(ctx, ch, x, y, w, h) {
 const QUAD_VERTEX = `#version 300 es
 precision highp float;
 layout(location = 0) in vec4 box;    // x, y, width and height in pixels, from the upper left corner
-layout(location = 1) in vec3 from;   // the place in the atlas, and the kind: 0 is a box, 1 is a letter, 2 is a picture
+layout(location = 1) in vec3 from;   // the place in the atlas, and the kind: 0 is a box, 1 is a letter, 2 is a picture, 3 has large points
 layout(location = 2) in vec4 ink;
 uniform vec2 iResolution;
 out vec2 uv;
@@ -160,7 +160,7 @@ void main() {
   vec2 k = vec2(gl_VertexID & 1, gl_VertexID >> 1);
   vec2 p = (box.xy + k * box.zw) / iResolution * 2.0 - 1.0;
   gl_Position = vec4(p.x, -p.y, 0.0, 1.0);
-  uv = from.xy + k * box.zw;
+  uv = from.xy + k * (from.z > 2.5 ? ink.xy * 255.0 : box.zw);
   kind = from.z;
   tint = ink;
 }`
@@ -177,7 +177,7 @@ void main() {
 }`
 
 const UNITS = { iFront: 0, iBack: 1, iGlow: 2, iWide: 3, iFade: 4, iGlyphs: 5, iAtlas: 6 }
-const ATLAS = 2048
+const ATLAS = 2048, LETTERS = ATLAS - 256     // The last 256 rows of the atlas hold the pictures of the panes.
 const LIGATURE = /=>|->|<-|==|!=|<=|>=|\/\/\/?|&&|\|\||::|\.\.|\+=|-=|--/g
 const COLORED = /\p{Emoji_Presentation}/u
 
@@ -333,6 +333,12 @@ export class Terminal {
     return { x, cells: size(i), left: (this.x + x * this.cw) / this.w, top: this.bar_y / this.h, width: size(i) * this.cw / this.w, height: this.bar_h / this.h }
   }
 
+  /** The place for the panes, from the tabs to the lower edge, with the same margin as the tabs. */
+  pane_area() {
+    const y = this.bar_y + this.bar_h + Math.round(this.cw * 0.8)
+    return [this.x, y, this.cols * this.cw, this.h - this.bar_y - y]
+  }
+
   // ---- Characters ----
 
   new_atlas() {
@@ -346,7 +352,7 @@ export class Terminal {
     if (old) return old
     const gl = this.gl, ctx = this.scratch, pad = 2, w = n * this.cw + pad * 2, h = this.ch + pad * 2
     if (this.atlas_x + w > ATLAS) { this.atlas_x = 0; this.atlas_y += h }
-    if (this.atlas_y + h > ATLAS) { this.new_atlas(); this.full = true }
+    if (this.atlas_y + h > LETTERS) { this.new_atlas(); this.full = true }
     if (ctx.canvas.width < w || ctx.canvas.height < h) { ctx.canvas.width = Math.max(w, this.cw * 8); ctx.canvas.height = h }
     ctx.clearRect(0, 0, w, h)
     ctx.fillStyle = '#fff'
@@ -396,21 +402,14 @@ export class Terminal {
     }
   }
 
-  build() {
-    const { cw, ch, x: left, y: top } = this, s = this.tabs[this.at]
-    this.begin()
-    const line = Math.max(1, Math.round(this.scale * 1.5))
-    this.tabs.forEach((tab, i) => {
-      const b = this.tab_box(i), on = i === this.at, px = left + b.x * cw
-      if (on) {
-        this.box(px, this.bar_y, b.cells * cw, this.bar_h - line, mix(BG, FG, 0.07))
-        this.box(px, this.bar_y + this.bar_h - line, b.cells * cw, line, ACCENT)
-      }
-      const y = this.bar_y + ((this.bar_h - line - ch) >> 1)
-      this.label(px + cw, y, NUMBERS[i], on ? ACCENT : ANSI[8], BOLD)
-      this.label(px + 4 * cw, y, tab.title, on ? FG : mix(BG, FG, 0.55), 0, b.cells - 5)
-    })
+  frame(x, y, w, h, line, c) {
+    this.box(x, y, w, line, c); this.box(x, y + h - line, w, line, c)
+    this.box(x, y + line, line, h - 2 * line, c); this.box(x + w - line, y + line, line, h - 2 * line, c)
+  }
 
+  /** Draw the text of a screen. */
+  grid(s, left, top) {
+    const { cw, ch } = this
     for (let y = 0; y < s.rows; y++) {
       const row = y * s.cols, py = top + y * ch
       for (let x = 0; x < s.cols;) {
@@ -435,6 +434,47 @@ export class Terminal {
         x = end
       }
     }
+  }
+
+  /** Draw the panes of a tab. Each one has a frame, and a screen or a picture of large points. */
+  split(s, line) {
+    const gl = this.gl
+    let at = 0
+    s.panes.forEach((pane, i) => {
+      this.frame(...pane.box, line, i === s.focus ? ACCENT : mix(BG, FG, 0.24))
+      if (pane.screen) return this.grid(pane.screen, pane.left, pane.top)
+      const { w, h, bytes } = pane.points
+      gl.activeTexture(gl.TEXTURE0 + 7)
+      gl.bindTexture(gl.TEXTURE_2D, this.atlas)
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, at, LETTERS, w, h, gl.RGBA, gl.UNSIGNED_BYTE, bytes)
+      this.quad(pane.left, pane.top, w * pane.pw, h * pane.ph, at, LETTERS, 3, (0xff000000 | h << 8 | w) >>> 0)
+      at += w
+    })
+    if (!s.toast) return
+    // A short message at the lower right, such as the name of a new layout.
+    const { cw, ch } = this, w = (width(s.toast) + 2) * cw, h = ch + cw, x = this.x + this.cols * cw - w + (cw >> 1), y = this.h - this.bar_y - h + (cw >> 1)
+    this.box(x, y, w, h, BG)
+    this.frame(x, y, w, h, line, ACCENT)
+    this.label(x + cw, y + (cw >> 1), s.toast, FG)
+  }
+
+  build() {
+    const { cw, ch, x: left, y: top } = this, s = this.tabs[this.at]
+    this.begin()
+    const line = Math.max(1, Math.round(this.scale * 1.5))
+    this.tabs.forEach((tab, i) => {
+      const b = this.tab_box(i), on = i === this.at, px = left + b.x * cw
+      if (on) {
+        this.box(px, this.bar_y, b.cells * cw, this.bar_h - line, mix(BG, FG, 0.07))
+        this.box(px, this.bar_y + this.bar_h - line, b.cells * cw, line, ACCENT)
+      }
+      const y = this.bar_y + ((this.bar_h - line - ch) >> 1)
+      this.label(px + cw, y, NUMBERS[i], on ? ACCENT : ANSI[8], BOLD)
+      this.label(px + 4 * cw, y, tab.title, on ? FG : mix(BG, FG, 0.55), 0, b.cells - 5)
+    })
+
+    if (s.panes) this.split(s, line)
+    else this.grid(s, left, top)
 
     if (s.cursor) {
       const px = left + Math.min(s.x, s.cols - 1) * cw, py = top + s.y * ch, now = [px, this.h - py - ch, cw, ch]

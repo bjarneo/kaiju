@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Kaiju: a terminal written in Blood</title>
-<meta name="description" content="Kaiju is a terminal for Linux with Wayland. It has 11 shaders, transparent glass, tabs with kanji numbers, and the colors of your Omarchy theme.">
+<meta name="description" content="Kaiju is a terminal for Linux with Wayland. It has 11 shaders, split panes with 9 layouts, transparent glass, and the colors of your Omarchy theme.">
 <meta name="theme-color" content="#191917">
 <link rel="canonical" href="https://bjarneo.github.io/kaiju/">
 <meta property="og:type" content="website">
@@ -41,22 +41,24 @@
     <p class="only">For Linux only.</p>
     <nav class="go" aria-label="Start">
       <a class="button" href="#install">Install</a>
+      <a href="#film">Film</a>
       <a href="https://github.com/bjarneo/kaiju">GitHub</a>
     </nav>
   </header>
 
-  <section class="live" aria-labelledby="live-title" data-tab="0">
-    <h2 class="sr" id="live-title">Try the shaders</h2>
+  <section class="live" aria-labelledby="live-title" data-tab="panes">
+    <h2 class="sr" id="live-title">Try the terminal</h2>
     <div class="window">
-      <canvas id="screen" role="img" aria-label="The Kaiju terminal. It runs in this page with the shader that you choose below."></canvas>
+      <canvas id="screen" role="img" aria-label="The Kaiju terminal. It runs in this page with the shader and the layout that you choose beside it."></canvas>
       <div role="tablist" aria-label="Tabs of the terminal">
+        <button class="tab" type="button" role="tab" aria-controls="screen">panes</button>
         <button class="tab" type="button" role="tab" aria-controls="screen">cliamp</button>
         <button class="tab" type="button" role="tab" aria-controls="screen">nvim</button>
         <button class="tab" type="button" role="tab" aria-controls="screen">shell</button>
       </div>
       <input class="keys" id="keys" type="text" aria-label="Command line of the shell" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="go" disabled>
       <p class="sr" id="log" role="log"></p>
-      <noscript><img src="media/still.webp" alt="The Kaiju terminal with the music player cliamp"></noscript>
+      <noscript><img src="media/still.webp" alt="The Kaiju terminal with six panes"></noscript>
     </div>
 
     <div class="deck">
@@ -75,6 +77,28 @@
             <label class="pick"><input type="radio" name="look" value="rain"><span><i lang="ja" aria-hidden="true">十</i> rain</span></label>
             <label class="pick"><input type="radio" name="look" value="paper"><span><i lang="ja" aria-hidden="true">十一</i> paper</span></label>
             <label class="pick"><input type="radio" name="look" value="none" checked><span><i lang="ja" aria-hidden="true">十二</i> none</span></label>
+        </div>
+      </div>
+      <div class="row plan">
+        <b id="plan-label">kaiju ctl layout</b>
+        <div class="wrap" role="radiogroup" aria-labelledby="plan-label">
+            <label class="pick"><input type="radio" name="layout" value="even"><span>even</span></label>
+            <label class="pick"><input type="radio" name="layout" value="main" checked><span>main</span></label>
+            <label class="pick"><input type="radio" name="layout" value="main-right"><span>main-right</span></label>
+            <label class="pick"><input type="radio" name="layout" value="golden"><span>golden</span></label>
+            <label class="pick"><input type="radio" name="layout" value="focus"><span>focus</span></label>
+            <label class="pick"><input type="radio" name="layout" value="wide-centre"><span>wide-centre</span></label>
+            <label class="pick"><input type="radio" name="layout" value="thirds"><span>thirds</span></label>
+            <label class="pick"><input type="radio" name="layout" value="stacked"><span>stacked</span></label>
+            <label class="pick"><input type="radio" name="layout" value="grid"><span>grid</span></label>
+        </div>
+      </div>
+      <div class="row">
+        <b id="ctl-label">kaiju ctl</b>
+        <div class="wrap" role="group" aria-labelledby="ctl-label">
+            <button class="act" type="button" data-split="right">split right</button>
+            <button class="act" type="button" data-split="down">split down</button>
+            <button class="act" type="button" id="close">close</button>
         </div>
       </div>
       <div class="row">
@@ -97,13 +121,45 @@
   </section>
 </div>
 
-<figure class="film">
+<figure class="film" id="film">
   <h2 class="sr">The film</h2>
-  <video controls preload="none" playsinline poster="media/film.webp" width="1920" height="1080" aria-label="A film of 53 seconds: Kaiju changes its shader to the beat of the music">
+  <video controls preload="none" playsinline poster="media/film.webp" width="1920" height="1080" aria-label="A film of 62 seconds: Kaiju opens panes, and changes its layouts and shaders to the beat of the music">
     <source src="media/film.mp4" type="video/mp4">
   </video>
-  <figcaption>53 seconds, with sound. Music: “Mechanolith”, Kevin MacLeod (<a href="https://incompetech.com">incompetech.com</a>). Licensed under <a href="https://creativecommons.org/licenses/by/4.0/">Creative Commons: By Attribution 4.0</a>.</figcaption>
+  <figcaption>62 seconds, with sound. If flashing light is dangerous for you, do not play the film. It has fast flashes near the end. Music: Edvard Grieg, “In the Hall of the Mountain King”, by the Czech National Symphony Orchestra. The <a href="https://musopen.org/music/777-peer-gynt-suite-no-1-op-46/">Musopen recording</a> is in the <a href="https://commons.wikimedia.org/wiki/File:Musopen_-_In_the_Hall_Of_The_Mountain_King.ogg">public domain</a>.</figcaption>
 </figure>
+
+<section class="use facts">
+  <div>
+    <h2>Features</h2>
+    <dl>
+      <div><dt>Panes</dt><dd>Split the window to the right or down, or use one of 9 layouts. Drag a gap to change the sizes.</dd></div>
+      <div><dt>Tabs</dt><dd>Each tab has a kanji number and its own panes.</dd></div>
+      <div><dt>Shaders</dt><dd>11 looks run on the graphics card. You can add your own.</dd></div>
+      <div><dt>Glass</dt><dd>Make the window transparent, or put a picture behind the text.</dd></div>
+      <div><dt>Colors</dt><dd>Kaiju uses the 16 colors of your Omarchy theme. Open windows follow when you change the theme.</dd></div>
+      <div><dt>Images</dt><dd>Programs show images with the kitty protocol or Sixel.</dd></div>
+      <div><dt>Text</dt><dd>Ligatures, emoji, wide characters, input methods and all underline styles work.</dd></div>
+      <div><dt>Programs</dt><dd>The kitty keyboard protocol, all mouse modes, hyperlinks and synchronized output work. Programs also work over SSH without a terminfo file.</dd></div>
+    </dl>
+  </div>
+  <div>
+    <h2>Scripts</h2>
+    <p>Each window listens on a private Unix socket. From a script, <code>kaiju ctl</code> opens panes, sends keys and reads text.</p>
+    <pre tabindex="0" aria-label="Example of a script"><code><s># Open a pane at the right, and run the tests in it</s>
+<i>pane</i>=$(<b>kaiju ctl</b> split --direction=right)
+<b>kaiju ctl</b> send --pane=<u>$pane</u> --enter "make test"
+
+<s># Read the last 5 lines of that pane</s>
+<b>kaiju ctl</b> get-text --pane=<u>$pane</u> --lines=5
+
+<s># Change the layout and the look of the window</s>
+<b>kaiju ctl</b> layout main
+<b>kaiju ctl</b> shader matrix</code></pre>
+    <p>Add the <a href="https://github.com/bjarneo/kaiju/blob/main/skills/kaiju/SKILL.md">agent skill</a>, and your coding agent can use the same commands.</p>
+    <pre tabindex="0" aria-label="Command to add the agent skill"><code>npx skills add bjarneo/kaiju</code></pre>
+  </div>
+</section>
 
 <section class="install" id="install" aria-labelledby="install-title">
   <h2 id="install-title">Install</h2>
@@ -141,6 +197,9 @@ make install
       <div><dt>ctrl+shift+r</dt><dd>Split to the right</dd></div>
       <div><dt>ctrl+shift+d</dt><dd>Split down</dd></div>
       <div><dt>ctrl+shift+l</dt><dd>Choose a layout for the panes</dd></div>
+      <div><dt>ctrl+shift+enter</dt><dd>Open a pane in the next place of the layout</dd></div>
+      <div><dt>ctrl+alt+arrows</dt><dd>Go to the pane in that direction</dd></div>
+      <div><dt>ctrl+shift+z</dt><dd>Show only this pane, or show all panes again</dd></div>
       <div><dt>ctrl+shift+f</dt><dd>Search</dd></div>
       <div><dt>ctrl+shift+f1</dt><dd>Show all keys</dd></div>
     </dl>
@@ -153,6 +212,14 @@ make install
     uv.x += sin(uv.y * <i>20.0</i> + <u>iTime</u> * <i>2.0</i>) * <i>0.002</i>;
     color = texture(<u>iChannel0</u>, uv);
 }</code></pre>
+    <h2>Settings</h2>
+    <p>The first start writes <code>~/.config/kaiju/config</code> with all settings. Open windows follow when you save the file.</p>
+    <pre tabindex="0" aria-label="Example of the settings file"><code><b>shader</b> = phosphor
+<b>opacity</b> = <i>0.9</i>
+<b>background-image</b> = omarchy
+<b>layout</b> = main
+<b>key</b> = alt+shift+enter=split-right
+<b>key</b> = alt+enter=split-down</code></pre>
   </div>
 </section>
 </main>
@@ -165,8 +232,9 @@ make install
     <a href="https://github.com/bjarneo/kaiju/blob/main/skills/kaiju/SKILL.md">Agent skill</a>
     <a href="https://github.com/bjarneo/kaiju/issues">Issues</a>
     <a href="https://github.com/bjarneo/omarchy-kaiju-theme">Theme for Omarchy</a>
+    <a href="https://x.com/iamdothash" rel="me">@iamdothash on X</a>
   </nav>
-  <small>Version <span id="version">0.3.0</span>, under the <a href="https://github.com/bjarneo/kaiju/blob/main/LICENSE">MIT license</a>. The terminal on this page runs the shader code of Kaiju in WebGL 2, and it replays a recording of <a href="https://github.com/bjarneo/cliamp">cliamp</a>. The type is JetBrains Mono, Noto Sans CJK and Noto Serif CJK, under the <a href="fonts/OFL-JetBrainsMono.txt">SIL Open Font License</a>.</small>
+  <small>Version <span id="version">0.3.0</span>, under the <a href="https://github.com/bjarneo/kaiju/blob/main/LICENSE">MIT license</a>. The terminal on this page runs the shader code of Kaiju in WebGL 2. The panes show small animations of this page, and the next tab replays a recording of <a href="https://github.com/bjarneo/cliamp">cliamp</a>. The type is JetBrains Mono, Noto Sans CJK and Noto Serif CJK, under the <a href="fonts/OFL-JetBrainsMono.txt">SIL Open Font License</a>.</small>
 </footer>
 </body>
 </html>

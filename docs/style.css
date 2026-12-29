@@ -55,35 +55,41 @@ h2 { color: var(--bone); font-size: clamp(2rem, 1.2rem + 3vw, 3.5rem); line-heig
 .button { padding: .7rem 1.6rem; background: var(--sun); color: var(--bone); font-weight: 700; text-decoration: none; transition: background .15s }
 .button:hover { background: #cb2c21 }
 
-.live { position: relative; z-index: 1; display: grid; grid-template-columns: minmax(0, 1fr) 17rem; gap: .75rem; width: min(100% - 2 * var(--side), 80rem, (100svh - 4rem) * 1.576 + 17.75rem); margin-inline: auto; padding-bottom: 24svh }
+.live { position: relative; z-index: 1; display: grid; grid-template-columns: minmax(0, 1fr) 19rem; gap: .75rem; width: min(100% - 2 * var(--side), 84rem, (100svh - 4rem) * 1.576 + 19.75rem); margin-inline: auto; padding-bottom: 24svh }
 .window, .deck { border: 2px solid; border-image: var(--edge) }
 .window { position: relative; align-self: start; aspect-ratio: 104 / 66; background: var(--ink) }
 .on .window { background: none }
 .window canvas, .window img { position: absolute; inset: 0; display: block; width: 100%; height: 100% }
-.live[data-tab="2"] canvas { cursor: text }
+.live[data-tab="shell"] canvas { cursor: text }
 .tab { position: absolute; padding: 0; border: 0; background: none; color: transparent; font-size: 0; cursor: pointer }
 .tab::after { content: ""; position: absolute; inset: -.75rem 0 }
 .tab[aria-selected=false]:hover { background: #ddd6ca12 }
 .tab:focus-visible { outline-offset: -2px }
 .keys { position: absolute; left: 0; bottom: 20%; width: 100%; height: 1.5rem; padding: 0; border: 0; opacity: 0; pointer-events: none; font-size: 1rem }
 
-/* The commands below the window. A name and a choice make the real command. */
+/* The commands beside the window. A name and a choice make the real command. */
 .deck { display: flex; flex-direction: column; justify-content: space-between; gap: .7rem; padding: 1rem 1.1rem; background: #121111f5; border-image: linear-gradient(#5b5250, #5b5250) 1; font-size: .875rem; line-height: 1.5 }
 .row > b { display: block; margin-bottom: .3rem; color: var(--bone); font-weight: 400 }
 .row > b::before { content: "❯ "; color: var(--accent); font-weight: 700 }
-.looks { display: grid }
+.looks { display: grid; grid-template-columns: 1fr 1fr }
 .wrap { display: flex; flex-wrap: wrap; align-items: center }
 .pick { position: relative; cursor: pointer }
 .pick input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; margin: 0; cursor: pointer }
 .pick span { display: block; padding: .15rem .5rem .1rem; border-bottom: 2px solid transparent; color: var(--quiet); white-space: nowrap }
-.pick i { display: inline-block; min-width: 2.5em; font-style: normal; font-weight: 700; color: #948b84 }
+.pick i { display: inline-block; min-width: 2.3em; font-style: normal; font-weight: 700; color: #948b84 }
 .pick:hover span { color: var(--bone) }
 .pick :checked + span { background: #221f1f; border-color: var(--accent); color: var(--bone) }
 .pick :checked + span i { color: #ff6b6b }
 .pick :focus-visible + span { outline: 2px solid var(--bone); outline-offset: 1px }
+.act { padding: .15rem .45rem .1rem; border: 0; border-bottom: 2px solid transparent; background: none; color: var(--quiet); white-space: nowrap; cursor: pointer }
+.act:first-child { padding-left: .5rem }
+.act:hover { color: var(--bone) }
+.act:active { background: #221f1f; border-color: var(--accent); color: var(--bone) }
+.act:focus-visible { outline-offset: 1px }
+.act:disabled { color: #6b6460; cursor: default }
 input[type=range] { flex: 1 1 0; max-width: 20rem; min-width: 0; height: 1.75rem; margin: 0 0 0 .5rem; cursor: pointer }
 output { width: 5ch; padding-left: .7rem; color: var(--bone) }
-.foot { display: flex; justify-content: space-between; align-items: end; gap: 1rem; min-height: 5.1rem; padding-top: .7rem; border-top: 1px solid #38312f; color: var(--quiet) }
+.foot { display: flex; justify-content: space-between; align-items: end; gap: 1rem; min-height: 3.5rem; padding-top: .7rem; border-top: 1px solid #38312f; color: var(--quiet) }
 .quiet { padding: .2rem .5rem; margin: -.2rem -.5rem; border: 0; background: none; color: var(--bone); text-decoration: underline var(--accent) 2px; text-underline-offset: .28em; cursor: pointer }
 .quiet:hover { text-decoration-color: var(--bone) }
 .off .deck, .off .tab { display: none }
@@ -91,7 +97,7 @@ output { width: 5ch; padding-left: .7rem; color: var(--bone) }
 
 /* ---- The film ---- */
 
-.film { position: relative; width: min(100% - 2 * var(--side), 74rem); margin: 4rem auto 0 }
+.film { position: relative; width: min(100% - 2 * var(--side), 74rem); margin: 4rem auto 0; scroll-margin-top: 2rem }
 .film video { display: block; width: 100%; height: auto; aspect-ratio: 16 / 9; border: 2px solid; border-image: var(--edge); background: var(--ink) }
 .film figcaption { max-width: 72ch; margin-top: 1rem; color: var(--quiet); font-size: .875rem }
 
@@ -112,17 +118,19 @@ output { width: 5ch; padding-left: .7rem; color: var(--bone) }
 .sign { position: absolute; color: var(--bone); font: 900 clamp(5rem, 13vw, 13rem)/1.02 "Kaiju Serif", serif; writing-mode: vertical-rl; white-space: nowrap; user-select: none; pointer-events: none }
 .install .sign { right: calc(var(--side) * .8); top: 50%; translate: 0 -50% }
 
-/* ---- Keys and the own shader ---- */
+/* ---- Features and scripts, keys and the own shader ---- */
 
 .use { display: grid; grid-template-columns: 1fr 1.15fr; gap: 4rem clamp(3rem, 7vw, 7rem); width: min(100% - 2 * var(--side), 74rem); margin: var(--gap) auto 0 }
 .use > * { min-width: 0 }
 .use dl { margin-top: 1.75rem }
-.use dl div { display: grid; grid-template-columns: 9.5rem 1fr; gap: 1rem; padding: .62rem 0; border-top: 1px solid #3a3532 }
+.use dl div { display: grid; grid-template-columns: var(--name, 10rem) 1fr; gap: 1rem; padding: .62rem 0; border-top: 1px solid #3a3532 }
 .use dt { color: var(--bone); font-weight: 700 }
+.facts { --name: 6.25rem }
 .use p { max-width: 62ch; margin-top: 1.5rem }
+.use pre + h2 { margin-top: 3.5rem }
 .use p code { color: var(--bone) }
 .use pre { margin-top: 1.5rem; padding: 1.1rem 1.25rem; border: 2px solid #5b5250; background: var(--ink); font: inherit; font-size: .875rem; overflow-x: auto }
-.use pre b { color: #e0a9b8; font-weight: 400 } .use pre i { color: #dcb878; font-style: normal } .use pre u { color: #9fb8b5; text-decoration: none }
+.use pre b { color: #e0a9b8; font-weight: 400 } .use pre i { color: #dcb878; font-style: normal } .use pre u { color: #9fb8b5; text-decoration: none } .use pre s { color: #948b84; text-decoration: none }
 
 /* ---- The end ---- */
 
@@ -134,9 +142,12 @@ output { width: 5ch; padding-left: .7rem; color: var(--bone) }
 
 @media (max-aspect-ratio: 3/2) { .title { width: min(30vw, 40rem, 60svh) } }
 @media (max-width: 75rem) {
-  .live { grid-template-columns: minmax(0, 1fr); width: min(100% - 2 * var(--side), max(40rem, (100svh - 19rem) * 1.576)) }
+  .live { grid-template-columns: minmax(0, 1fr); width: min(100% - 2 * var(--side), max(40rem, (100svh - 25rem) * 1.576)) }
+  .deck { display: grid; grid-template-columns: 1fr 1fr }
+  .deck > :first-child { grid-column: 1 / -1 }
+  .plan { grid-row: span 2 }
   .looks { grid-template-columns: repeat(4, 1fr); gap: .2rem }
-  .pick span { padding-block: .35rem .3rem }
+  .pick span, .act { padding-block: .35rem .3rem }
   .foot { min-height: 0 }
 }
 @media (max-width: 60rem) {
@@ -147,19 +158,18 @@ output { width: 5ch; padding-left: .7rem; color: var(--bone) }
   .wall img { height: 68svh; margin-top: 32svh; object-position: 30% 100%; mask: linear-gradient(transparent, #000 14%) }
   .hero { padding-top: 5.5svh }
   .title { width: min(54vw, 27svh) }
+  .go [href="#film"] { display: none }      /* The antlers of the painting are behind a third link. */
   .live { --side: .5rem; width: calc(100% - 2 * var(--side)) }
   .window { aspect-ratio: 59 / 77 }
   .end .ground { margin-bottom: .5rem }
-  .deck { padding: .9rem .6rem }
+  .deck { display: flex; padding: .9rem .6rem }
   .looks { grid-template-columns: repeat(3, 1fr) }
-  .pick span { padding: .5rem .35rem }
+  .pick span, .act, .act:first-child { padding: .5rem .35rem }
   .pick i { min-width: 1.6em }
-  .foot { min-height: 3.6rem }
   .install { padding-bottom: 19rem }
   .install::before { background-image: url(media/stroke-tall.webp) }
   .install .only, .install ol { max-width: none; padding-right: .75rem }
   .install .sign { top: auto; bottom: 1.5rem; translate: none; writing-mode: horizontal-tb; font-size: 7rem }
-  .use dl div { grid-template-columns: 8.75rem 1fr }
 }
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto }
