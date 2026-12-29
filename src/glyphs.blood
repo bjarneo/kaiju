@@ -32,7 +32,6 @@ pub struct Fonts {
     priv shapes: Map<str, Vec<Placed>>
     priv mask: Atlas
     priv color: Atlas
-    priv own: [u64; 4]
     /// The texture has no more room. The caller must call `clear` and draw all rows again.
     pub full: bool = false
 }
@@ -64,7 +63,6 @@ pub fn Fonts.new(name: str, size: f32, line_height: f32, fresh: bool) -> Option<
         shapes: Map.new()
         mask: new_atlas(false)
         color: Atlas {}
-        own: own_fonts()
     }
     .Some(move f)
 }
@@ -73,16 +71,8 @@ pub fn Fonts.new(name: str, size: f32, line_height: f32, fresh: bool) -> Option<
 pub fn Fonts.load(mut f: Fonts, name: str, size: f32, line_height: f32, fresh: bool) -> bool needs { Host } {
     let .Some(cell) = load_cell(name, size, line_height, fresh) else { return false }
     f.cell = cell
-    f.own = own_fonts()
     f.clear()
     true
-}
-
-/// The numbers of the regular, bold, italic and bold italic fonts.
-priv fn own_fonts() -> [u64; 4] needs { Host } {
-    let own: [u64; 4] = [0; 4]
-    for i in 0..4u32 { own[i.to_u64()] = Sys.find(i, 'M', false) >> 32 }
-    own
 }
 
 priv fn load_cell(name: str, size: f32, line_height: f32, fresh: bool) -> Option<Cell> needs { Host } {
@@ -178,8 +168,7 @@ priv fn Fonts.missing(mut f: Fonts, cells: u64) -> u32 needs { Host } {
 priv fn Fonts.draw(mut f: Fonts, font: u32, glyph: u32, cells: u64, icon: u32) -> u32 needs { Host } {
     let c = f.cell
     let w = c.w * cells
-    let number = font.to_u64()
-    let own = number == f.own[0] || number == f.own[1] || number == f.own[2] || number == f.own[3]
+    let own = Sys.font_own(font)
     let fit_w = if icon == 2 { (c.w * 2).to_f32() } else if icon == 1 || !own { w.to_f32() } else { 0.0 }
     let fit_h = if icon != 0 || !own { c.h.to_f32() } else { 0.0 }
     // A glyph of a different font goes to the middle of its cells.

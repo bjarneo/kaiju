@@ -122,6 +122,7 @@ static struct xkb_context *xkb;
 static struct xkb_keymap *keymap, *us_keymap;
 static struct xkb_state *keys, *us_keys;
 static struct xkb_compose_state *compose;
+static bool key_extras_ready;
 static uint32_t mods;
 static int repeat_fd = -1, repeat_rate = 25, repeat_delay = 400;
 static uint32_t repeat_key;
@@ -221,9 +222,21 @@ static xkb_keysym_t plain_sym(struct xkb_keymap *map, xkb_keycode_t code, xkb_la
     return xkb_keymap_key_get_syms_by_level(map, code, layout, 0, &syms) == 1 ? syms[0] : XKB_KEY_NoSymbol;
 }
 
+static void ensure_key_extras(void) {
+    if (key_extras_ready || !xkb) return;
+    key_extras_ready = true;
+    const char *locale = getenv("LC_ALL");
+    if (!locale || !*locale) locale = getenv("LC_CTYPE");
+    if (!locale || !*locale) locale = getenv("LANG");
+    struct xkb_compose_table *table = xkb_compose_table_new_from_locale(xkb, locale && *locale ? locale : "C", XKB_COMPOSE_COMPILE_NO_FLAGS);
+    if (table) { compose = xkb_compose_state_new(table, XKB_COMPOSE_STATE_NO_FLAGS); xkb_compose_table_unref(table); }
+    us_keymap = xkb_keymap_new_from_names(xkb, &(struct xkb_rule_names){.layout = "us"}, XKB_KEYMAP_COMPILE_NO_FLAGS);
+}
+
 // `action` is 0 for a release, 1 for a press and 2 for a repeat.
 static void send_key(uint32_t key, uint32_t action) {
     if (!keys) return;
+    ensure_key_extras();
     xkb_keycode_t code = key + 8;
     xkb_keysym_t sym = xkb_state_key_get_one_sym(keys, code);
     char text[128];
@@ -647,13 +660,6 @@ int32_t kj_open(const uint8_t *title, size_t title_len, const uint8_t *app_id, s
     egl_surface = eglCreatePlatformWindowSurface(egl, config, egl_window, NULL);
     if (egl_surface == EGL_NO_SURFACE || !eglMakeCurrent(egl, egl_surface, egl_surface, context)) return 4;
     eglSwapInterval(egl, 0);
-
-    const char *locale = getenv("LC_ALL");
-    if (!locale || !*locale) locale = getenv("LC_CTYPE");
-    if (!locale || !*locale) locale = getenv("LANG");
-    struct xkb_compose_table *table = xkb_compose_table_new_from_locale(xkb, locale && *locale ? locale : "C", XKB_COMPOSE_COMPILE_NO_FLAGS);
-    if (table) { compose = xkb_compose_state_new(table, XKB_COMPOSE_STATE_NO_FLAGS); xkb_compose_table_unref(table); }
-    us_keymap = xkb_keymap_new_from_names(xkb, &(struct xkb_rule_names){.layout = "us"}, XKB_KEYMAP_COMPILE_NO_FLAGS);
     free(name); free(id);
     return 0;
 }

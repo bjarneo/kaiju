@@ -36,6 +36,7 @@ static FT_Library ft;
 static Font *fonts[256];
 static uint32_t font_count;
 static uint32_t base[4];
+static bool base_loaded[4];
 static FcFontSet *fallbacks[4];
 static float px;
 static char *family;
@@ -100,26 +101,44 @@ static float advance(FT_Face f, uint32_t cp) {
     return f->glyph->linearHoriAdvance / 65536.f;
 }
 
-// Load the four styles of a font. `size` is in pixels. Return false when there is no font.
+static uint32_t ensure_base(uint32_t style) {
+    uint32_t s = style & 3;
+    if (base_loaded[s]) return base[s];
+    FcPattern *p = pattern(s);
+    FcResult r;
+    FcPattern *match = FcFontMatch(NULL, p, &r);
+    int f = match ? open_font(match, s & 1, s & 2) : -1;
+    if (match) FcPatternDestroy(match);
+    FcPatternDestroy(p);
+    base[s] = f < 0 ? base[0] : (uint32_t)f;
+    base_loaded[s] = true;
+    return base[s];
+}
+
+// Load the regular style of a font; bold/italic styles load lazily on first use.
 bool kj_fonts(const uint8_t *name, size_t len, float size, bool fresh, KjMetrics *m) {
     if (!ft && FT_Init_FreeType(&ft)) return false;
     if (fresh) FcInitReinitialize();
     for (uint32_t i = 0; i < font_count; i++) close_font(fonts[i]);
     font_count = 0;
-    for (int i = 0; i < 4; i++) { if (fallbacks[i]) FcFontSetDestroy(fallbacks[i]); fallbacks[i] = NULL; }
+    for (int i = 0; i < 4; i++) {
+        if (fallbacks[i]) FcFontSetDestroy(fallbacks[i]);
+        fallbacks[i] = NULL;
+        base_loaded[i] = false;
+        base[i] = 0;
+    }
     free(family);
     family = strndup((const char *)name, len);
     px = size;
-    for (uint32_t s = 0; s < 4; s++) {
-        FcPattern *p = pattern(s);
-        FcResult r;
-        FcPattern *match = FcFontMatch(NULL, p, &r);
-        int f = match ? open_font(match, s & 1, s & 2) : -1;
-        if (match) FcPatternDestroy(match);
-        FcPatternDestroy(p);
-        if (f < 0 && s == 0) return false;
-        base[s] = f < 0 ? base[0] : (uint32_t)f;
-    }
+    FcPattern *p = pattern(0);
+    FcResult r;
+    FcPattern *match = FcFontMatch(NULL, p, &r);
+    int f0 = match ? open_font(match, false, false) : -1;
+    if (match) FcPatternDestroy(match);
+    FcPatternDestroy(p);
+    if (f0 < 0) return false;
+    base[0] = (uint32_t)f0;
+    base_loaded[0] = true;
     FT_Face f = fonts[base[0]]->face;
     float k = fonts[base[0]]->scale, em = px / f->units_per_EM;
     if (FT_IS_SCALABLE(f)) {
@@ -146,7 +165,7 @@ bool kj_fonts(const uint8_t *name, size_t len, float size, bool fresh, KjMetrics
 
 // Find a font for a code point. The result has the font in the high 32 bits and the glyph in the low 32 bits. 0 is no glyph.
 uint64_t kj_find(uint32_t style, uint32_t cp, bool want_color) {
-    uint32_t b = base[style & 3];
+    uint32_t b = ensure_base(style);
     uint32_t g = FT_Get_Char_Index(fonts[b]->face, cp);
     if (g && !want_color) return ((uint64_t)b << 32) | g;
     FcFontSet **set = &fallbacks[style & 3];
@@ -262,6 +281,10 @@ bool kj_glyph(uint32_t font, uint32_t glyph, float shift, float fit_w, float fit
 }
 
 void kj_glyph_take(uint8_t *to, size_t room) { memcpy(to, drawn, room); }
+bool kj_font_own(uint32_t font) {
+    for (int i = 0; i < 4; i++) if (base_loaded[i] && base[i] == font) return true;
+    return false;
+}
 bool kj_font_color(uint32_t font) { return fonts[font]->color; }
 // The advance of a glyph in pixels.
 float kj_advance(uint32_t font, uint32_t glyph) {

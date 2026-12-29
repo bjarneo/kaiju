@@ -123,6 +123,7 @@ pub shareable extern service Sys {
     fn launch(args: [u8], cwd: [u8]) -> bool = "kj_launch"
     fn watch(path: [u8]) = "kj_watch"
     fn fonts(name: [u8], size: f32, fresh: bool, mut m: Metrics) -> bool = "kj_fonts"
+    fn font_own(font: u32) -> bool = "kj_font_own"
     fn find(style: u32, cp: u32, color: bool) -> u64 = "kj_find"
     fn shape(font: u32, text: [u32], mut glyphs: [u32], mut clusters: [u32], mut xs: [f32]) -> u32 = "kj_shape"
     fn glyph(font: u32, glyph: u32, shift: f32, fit_w: f32, fit_h: f32, mut out: Drawn) -> bool = "kj_glyph"

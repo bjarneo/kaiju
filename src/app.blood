@@ -1092,14 +1092,14 @@ priv fn App.answer(mut a: App, i: u64) needs { Host } {
     }
 }
 
-/// Read the output of a program. Return true when there can be more.
+/// Read the output of a program. Return true when bytes were read so the caller can keep draining.
 priv fn App.pull(mut a: App, i: u64, mut buffer: Vec<u8>) -> bool needs { Host, std.sys.Fs } {
     let n = Sys.read(a.tabs[i].pty, mut buffer)
     if n <= 0 { return false }
     let n = n.to_u64()
     let was = a.tabs[i].term.modes.sync
-    let top = a.tabs[i].term.shown_top()
     let view = a.tabs[i].term.view
+    let top = if view > 0 { a.tabs[i].term.shown_top() } else { 0 }
     feed_all(mut a.tabs[i].term, buffer[..n])
     // The text that the user reads does not move while new text comes.
     if view > 0 && a.tabs[i].term.view > 0 {
@@ -1107,9 +1107,9 @@ priv fn App.pull(mut a: App, i: u64, mut buffer: Vec<u8>) -> bool needs { Host, 
         if now > top { a.tabs[i].term.scroll_view((now - top).to_i64()) }
     }
     if a.tabs[i].term.modes.sync && !was { a.tabs[i].synced = Sys.now() }
-    a.answer(i)
+    if !a.tabs[i].term.events.is_empty() || !a.tabs[i].term.reply.is_empty() { a.answer(i) }
     if i == a.at { a.dirty = true }
-    n == buffer.len()
+    true
 }
 
 /// Close the tabs of the programs that ended.
@@ -1186,6 +1186,7 @@ priv fn App.draw(mut a: App, now: f64) needs { Host } {
 
 priv fn App.run(mut a: App) needs { Host, std.sys.Fs } {
     let buffer: Vec<u8> = Vec.filled(1 << 20, 0u8)
+    let ptys: Vec<Pty> = Vec.with_capacity(8)
     let event = Event {}
     while !a.quit {
         let now = Sys.now()
@@ -1205,16 +1206,23 @@ priv fn App.run(mut a: App) needs { Host, std.sys.Fs } {
         if a.tabs[a.at].term.blink && a.focus { wake = std.f64.min(wake, now + 0.3) }
         let timeout: i32 = if wake > 1.0e17 { -1 } else { std.f64.ceil(std.f64.clamp((wake - now) * 1000.0, 0.0, 60000.0)).to_i32() }
 
-        let ptys = Vec.from_fn(a.tabs.len()) { i => Pty { fd: if a.tabs[i].ended { -1 } else { a.tabs[i].pty }, want_write: if a.tabs[i].out.is_empty() { 0 } else { 1 } } }
+        ptys.clear()
+        for i in 0..a.tabs.len() {
+            ptys.push(Pty { fd: if a.tabs[i].ended { -1 } else { a.tabs[i].pty }, want_write: if a.tabs[i].out.is_empty() { 0 } else { 1 } })
+        }
         let bits = Sys.wait(mut ptys, timeout)
         if bits & 2 != 0 { a.lost = true; return }
         // Read before the keys, because a key can close a tab and move the others.
         for i in 0..ptys.len() {
             if ptys[i].ready & 2 != 0 { a.flush(i) }
             if ptys[i].ready & 5 != 0 {
-                // Collect what comes now, but let the window draw between long outputs.
-                let end = Sys.now() + 0.005
-                while a.pull(i, mut buffer) { if Sys.now() > end { break } }
+                // Drain in batches up to 15ms (~60fps) so heavy output stays near raw PTY speed without starving draws.
+                let end = Sys.now() + 0.015
+                let pulls: u32 = 0
+                while a.pull(i, mut buffer) {
+                    pulls += 1
+                    if pulls & 15 == 0 && Sys.now() > end { break }
+                }
             }
         }
         while Sys.next(mut event) { a.event(event); if a.quit { return } }

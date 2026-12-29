@@ -61,7 +61,7 @@ pub struct Styles {
 }
 
 pub fn Styles.new() -> Styles {
-    let s = Styles { list: [], slots: [0u32; 1024].to_vec() }
+    let s = Styles { list: [], slots: [0u32; 4096].to_vec() }
     let _ = s.id(Style {})
     move s
 }
@@ -76,6 +76,7 @@ priv fn style_hash(v: Style) -> u64 {
 }
 
 /// The index of `v`. A new style goes into the table.
+@inline
 pub fn Styles.id(mut s: Styles, v: Style) -> u64 {
     let mask = s.slots.len() - 1
     let at = style_hash(v) & mask

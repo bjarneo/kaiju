@@ -120,16 +120,16 @@ pub struct Renderer {
     pub look: u64 = 0
     program: Program = Program {}
     custom: Custom = Custom {}
-    glow_program: Program
-    blur_program: Program
-    fade_program: Program
-    back_program: Program
+    glow_program: Program = Program {}
+    blur_program: Program = Program {}
+    fade_program: Program = Program {}
+    back_program: Program = Program {}
     quad_program: u32
     quad_size: i32
-    picture_program: u32
-    picture_size: i32
-    picture_box: i32
-    picture_part: i32
+    picture_program: u32 = 0
+    picture_size: i32 = -1
+    picture_box: i32 = -1
+    picture_part: i32 = -1
     plain_array: u32
     quad_array: u32
     quad_buffer: u32
@@ -184,20 +184,10 @@ pub fn mix_rgb(a: u32, b: u32, k: f32) -> u32 {
     out
 }
 
-/// Make the renderer. The error is the message of the graphics driver.
+/// Make the renderer. Helper shaders compile lazily on first use for fast startup.
 pub fn Renderer.new(move fonts: Fonts, move looks: Vec<Look>) -> Result<Renderer, str> needs { Host } {
     let (quad, log) = compile(QUAD_VERTEX, QUAD_PIXEL)
     if quad == 0 { return .Err(log) }
-    let (picture, log) = compile(PICTURE_VERTEX, PICTURE_PIXEL)
-    if picture == 0 { return .Err(log) }
-    let (glow, log) = new_program(GLOW, false)
-    if glow.id == 0 { return .Err(log) }
-    let (blur, log) = new_program(BLUR, false)
-    if blur.id == 0 { return .Err(log) }
-    let (fade, log) = new_program(FADE, false)
-    if fade.id == 0 { return .Err(log) }
-    let (back, log) = new_program(BACK, false)
-    if back.id == 0 { return .Err(log) }
     let plain: u32 = 0
     let array: u32 = 0
     let buffer: u32 = 0
@@ -215,17 +205,41 @@ pub fn Renderer.new(move fonts: Fonts, move looks: Vec<Look>) -> Result<Renderer
     Gl.use_program(quad)
     Gl.set_int(Sys.uniform(quad, "iMask"), 0)
     Gl.set_int(Sys.uniform(quad, "iColor"), 1)
-    Gl.use_program(picture)
-    Gl.set_int(Sys.uniform(picture, "iPicture"), 0)
     .Ok(Renderer {
         fonts: move fonts, looks: move looks
-        glow_program: move glow, blur_program: move blur, fade_program: move fade, back_program: move back
         quad_program: quad, quad_size: Sys.uniform(quad, "iResolution")
-        picture_program: picture, picture_size: Sys.uniform(picture, "iResolution"), picture_box: Sys.uniform(picture, "iBox"), picture_part: Sys.uniform(picture, "iPart")
         plain_array: plain, quad_array: array, quad_buffer: buffer
         under: [], over: [], batch: [], cursor_quads: [], palette_buf: Vec.filled(768, 0.0f32)
         row_gen: [], row_slot: [], row_under: [], row_over: [], ui: []
     })
+}
+
+priv fn Renderer.ensure_picture(mut r: Renderer) needs { Host } {
+    if r.picture_program != 0 { return }
+    let (p, _) = compile(PICTURE_VERTEX, PICTURE_PIXEL)
+    if p == 0 { return }
+    Gl.use_program(p)
+    Gl.set_int(Sys.uniform(p, "iPicture"), 0)
+    r.picture_program = p
+    r.picture_size = Sys.uniform(p, "iResolution")
+    r.picture_box = Sys.uniform(p, "iBox")
+    r.picture_part = Sys.uniform(p, "iPart")
+}
+
+priv fn Renderer.ensure_back(mut r: Renderer) needs { Host } {
+    if r.back_program.id == 0 { let (p, _) = new_program(BACK, false); r.back_program = move p }
+}
+
+priv fn Renderer.ensure_glow(mut r: Renderer) needs { Host } {
+    if r.glow_program.id == 0 { let (p, _) = new_program(GLOW, false); r.glow_program = move p }
+}
+
+priv fn Renderer.ensure_blur(mut r: Renderer) needs { Host } {
+    if r.blur_program.id == 0 { let (p, _) = new_program(BLUR, false); r.blur_program = move p }
+}
+
+priv fn Renderer.ensure_fade(mut r: Renderer) needs { Host } {
+    if r.fade_program.id == 0 { let (p, _) = new_program(FADE, false); r.fade_program = move p }
 }
 
 /// Use a shader. The result is empty, or the message of the graphics driver.
@@ -576,6 +590,7 @@ pub fn Renderer.content(mut r: Renderer, mut t: Term, s: Scene, l: Layout, cfg: 
     Gl.disable(0x0be2)
 
     if !r.back_ready {
+        r.ensure_back()
         let _ = r.back.fit(l.sw, l.sh, 0x8058, true)
         r.back.use_it()
         Gl.use_program(r.back_program.id)
@@ -588,6 +603,7 @@ pub fn Renderer.content(mut r: Renderer, mut t: Term, s: Scene, l: Layout, cfg: 
         r.back_ready = true
     }
     if r.looks[look].glow || r.looks[look].wide {
+        r.ensure_glow()
         let _ = r.glow.fit((l.sw + 1) / 2, (l.sh + 1) / 2, 0x881a, true)
         r.glow.use_it()
         Gl.use_program(r.glow_program.id)
@@ -598,6 +614,7 @@ pub fn Renderer.content(mut r: Renderer, mut t: Term, s: Scene, l: Layout, cfg: 
         r.cover()
     }
     if r.looks[look].wide {
+        r.ensure_blur()
         let w = std.num.max(l.sw / 8, 1)
         let h = std.num.max(l.sh / 8, 1)
         let _ = r.wide_half.fit(w, h, 0x881a, true)
@@ -620,6 +637,7 @@ pub fn Renderer.content(mut r: Renderer, mut t: Term, s: Scene, l: Layout, cfg: 
 
 /// Put the text and the background into one picture, for shaders from other terminals.
 priv fn Renderer.flatten(mut r: Renderer, l: Layout) needs { Host } {
+    r.ensure_picture()
     let _ = r.flat.fit(l.sw, l.sh, 0x8058, true)
     Gl.bind_frame(0x8ca8, r.back.frame)
     Gl.bind_frame(0x8ca9, r.flat.frame)
@@ -666,6 +684,7 @@ priv fn Renderer.draw_signs(mut r: Renderer) needs { Host } {
 /// Move the light that stays one step. `delta` is the time since the last step.
 pub fn Renderer.fade_step(mut r: Renderer, t: Term, l: Layout, delta: f32) needs { Host } {
     if !r.looks[r.look].fade { return }
+    r.ensure_fade()
     let _ = r.fade.fit(l.sw, l.sh, 0x822d, true)
     let _ = r.fade_next.fit(l.sw, l.sh, 0x822d, true)
     r.fade_next.use_it()
@@ -766,6 +785,7 @@ priv fn Renderer.pictures(mut r: Renderer, mut t: Term, l: Layout, behind: bool)
         if t.images.list[k].texture == 0 { r.upload(mut t.images.list[k]) }
         if !started {
             started = true
+            r.ensure_picture()
             Gl.use_program(r.picture_program)
             Gl.set2(r.picture_size, l.sw.to_f32(), l.sh.to_f32())
             Gl.enable(0x0c11)

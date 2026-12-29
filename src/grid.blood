@@ -130,12 +130,16 @@ pub fn Grid.write_ascii_line(mut g: Grid, d: [u8], pen: u64) {
     let base = slot * g.cols
     let row = g.cells.slice_mut(base, base + n)
     let k: u64 = 0
-    while k + 4 <= n {
+    while k + 8 <= n {
         row[k] = pen | d[k].to_u64()
         row[k + 1] = pen | d[k + 1].to_u64()
         row[k + 2] = pen | d[k + 2].to_u64()
         row[k + 3] = pen | d[k + 3].to_u64()
-        k += 4
+        row[k + 4] = pen | d[k + 4].to_u64()
+        row[k + 5] = pen | d[k + 5].to_u64()
+        row[k + 6] = pen | d[k + 6].to_u64()
+        row[k + 7] = pen | d[k + 7].to_u64()
+        k += 8
     }
     while k < n { row[k] = pen | d[k].to_u64(); k += 1 }
     g.clock += 1

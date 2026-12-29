@@ -471,26 +471,37 @@ pub fn Term.ascii(mut t: Term, d: [u8]) {
         let end = t.edge_right() + 1
         let n = std.num.min(end - x, total - i)
         let slot = t.grid.line(t.cur.y)
+        let was_clean = x == 0 && t.grid.info[slot].used == 0
         if t.modes.insert { t.open_gap(slot, x, end, n) }
-        t.split(slot, x, x + n)
+        if !was_clean { t.split(slot, x, x + n) }
         let base = slot * t.cols + x
         let pen = t.cur.pen
         let row = t.grid.cells.slice_mut(base, base + n)
         let from = d[i..i + n]
         if set == 'B' {
             let k: u64 = 0
-            while k + 4 <= n {
+            while k + 8 <= n {
                 row[k] = pen | from[k].to_u64()
                 row[k + 1] = pen | from[k + 1].to_u64()
                 row[k + 2] = pen | from[k + 2].to_u64()
                 row[k + 3] = pen | from[k + 3].to_u64()
-                k += 4
+                row[k + 4] = pen | from[k + 4].to_u64()
+                row[k + 5] = pen | from[k + 5].to_u64()
+                row[k + 6] = pen | from[k + 6].to_u64()
+                row[k + 7] = pen | from[k + 7].to_u64()
+                k += 8
             }
             while k < n { row[k] = pen | from[k].to_u64(); k += 1 }
         } else {
             for k in 0..n { row[k] = pen | charset(set, from[k]).to_u64() }
         }
-        t.grid.touch(slot)
+        if was_clean && !t.modes.insert {
+            t.grid.clock += 1
+            t.grid.info[slot].gen = t.grid.clock
+            t.grid.info[slot].used = n.to_u32()
+        } else {
+            t.grid.touch(slot)
+        }
         i += n
         if x + n == end {
             t.cur.x = end - 1
@@ -653,8 +664,15 @@ pub fn Term.erase_cells(mut t: Term, y: u64, from: u64, to: u64, keep: bool) {
         }
         t.grid.touch(slot)
     } else {
+        let used = t.grid.info[slot].used.to_u64()
+        if t.blank == 0 && to == t.cols && used <= from {
+            t.grid.info[slot].flags &= PROMPT | OUTPUT
+            return
+        }
         t.split(slot, from, to)
-        t.grid.fill(slot, from, to, t.blank)
+        let fill_to = if t.blank == 0 && to == t.cols { std.num.min(to, std.num.max(used, from)) } else { to }
+        if fill_to > from { t.grid.fill(slot, from, fill_to, t.blank) }
+        if t.blank == 0 && to == t.cols { t.grid.info[slot].used = from.to_u32() }
     }
     if to == t.cols { t.grid.info[slot].flags &= PROMPT | OUTPUT }
 }

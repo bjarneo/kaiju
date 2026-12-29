@@ -61,59 +61,69 @@ pub fn Term.feed_some(mut t: Term, d: [u8]) -> u64 {
     let n = d.len()
     while i < n {
         if t.p.state == GROUND {
-            let b = d[i]
             if t.p.need > 0 {
-                if t.utf8_more(b) { i += 1 }
+                if t.utf8_more(d[i]) { i += 1 }
                 continue
             }
-            if b >= 32 && b < 127 {
-                // Fast path: full ASCII lines scrolling on a clean bottom row.
-                if t.cur.x == 0 && !t.cur.wrap && t.cur.sets[t.cur.gl] == 'B' && !t.modes.insert && t.left == 0 && t.right + 1 == t.cols && t.top == 0 && t.bottom + 1 == t.rows && t.cur.y == t.bottom && t.view == 0 && t.blank == 0 && t.grid.max > t.grid.rows && t.grid.info[t.grid.line(t.cur.y)].used == 0 {
-                    let pen = t.cur.pen
-                    let cols = t.cols
-                    while i < n && d[i] >= 32 && d[i] < 127 {
-                        let run = ascii_run(d, i)
-                        if run < cols && i + run + 1 < n && d[i + run] == 13 && d[i + run + 1] == 10 {
-                            t.grid.write_ascii_line(d[i..i + run], pen)
-                            t.last = d[i + run - 1].to_u32()
-                            i += run + 2
-                        } else {
-                            t.ascii(d[i..i + run])
-                            i += run
-                            break
+            while i < n {
+                let b = d[i]
+                if b >= 32 && b < 127 {
+                    // Fast path: full ASCII lines scrolling on a clean bottom row.
+                    if t.cur.x == 0 && !t.cur.wrap && t.cur.sets[t.cur.gl] == 'B' && !t.modes.insert && t.left == 0 && t.right + 1 == t.cols && t.top == 0 && t.bottom + 1 == t.rows && t.cur.y == t.bottom && t.view == 0 && t.blank == 0 && t.grid.max > t.grid.rows && t.grid.info[t.grid.line(t.cur.y)].used == 0 {
+                        let pen = t.cur.pen
+                        let cols = t.cols
+                        while i < n && d[i] >= 32 && d[i] < 127 {
+                            let run = ascii_run(d, i)
+                            if run < cols && i + run + 1 < n && d[i + run] == 13 && d[i + run + 1] == 10 {
+                                t.grid.write_ascii_line(d[i..i + run], pen)
+                                t.last = d[i + run - 1].to_u32()
+                                i += run + 2
+                            } else {
+                                t.ascii(d[i..i + run])
+                                i += run
+                                break
+                            }
                         }
+                        continue
                     }
-                    continue
-                }
-                let run = ascii_run(d, i)
-                t.ascii(d[i..i + run])
-                i += run
-            } else if b == 27 {
-                if i + 1 < n && d[i + 1] == '[' {
-                    t.p.state = CSI
-                    t.p.prefix = 0
-                    t.p.inter = 0
-                    t.p.inter2 = 0
-                    t.p.params[0] = 0
-                    t.p.colons = 0
-                    t.p.count = 0
-                    i = t.read_csi(d, i + 2)
-                } else {
-                    t.start_escape()
+                    let run = ascii_run(d, i)
+                    t.ascii(d[i..i + run])
+                    i += run
+                } else if b == 27 {
+                    if i + 1 < n && d[i + 1] == '[' {
+                        t.p.state = CSI
+                        t.p.prefix = 0
+                        t.p.inter = 0
+                        t.p.inter2 = 0
+                        t.p.params[0] = 0
+                        t.p.colons = 0
+                        t.p.count = 0
+                        i = t.read_csi(d, i + 2)
+                        if t.p.state != GROUND { break }
+                    } else {
+                        t.start_escape()
+                        i += 1
+                        break
+                    }
+                } else if b == 13 {
+                    t.carriage_return()
                     i += 1
+                } else if b == 10 {
+                    t.index()
+                    if t.modes.newline { t.carriage_return() }
+                    i += 1
+                } else if b >= 128 {
+                    if !t.modes.insert && !t.cur.wrap {
+                        let next = t.utf8_run(d, i)
+                        if next > i { i = next; continue }
+                    }
+                    i += t.utf8(d, i)
+                    if t.p.need > 0 { break }
+                } else {
+                    t.control(b)
+                    i += 1
+                    if t.p.state != GROUND { break }
                 }
-            } else if b == 13 {
-                t.carriage_return()
-                i += 1
-            } else if b == 10 {
-                t.index()
-                if t.modes.newline { t.carriage_return() }
-                i += 1
-            } else if b >= 128 {
-                i += t.utf8(d, i)
-            } else {
-                t.control(b)
-                i += 1
             }
         } else if t.p.state == CSI {
             i = t.read_csi(d, i)
@@ -123,6 +133,88 @@ pub fn Term.feed_some(mut t: Term, d: [u8]) -> u64 {
         } else {
             t.escape(d[i])
             i += 1
+        }
+    }
+    i
+}
+
+/// Fast-path a contiguous run of simple non-combining, non-emoji UTF-8 characters (box/blocks, CJK, Hangul, Latin).
+priv fn Term.utf8_run(mut t: Term, d: [u8], from: u64) -> u64 {
+    let first_b = d[from].to_u32()
+    if first_b >= 0xf0 || first_b < 0xc2 { return from }
+    let i = from
+    let n = d.len()
+    let slot = t.grid.line(t.cur.y)
+    let base = slot * t.cols
+    let end = if t.cur.x > t.right { t.cols } else { t.right + 1 }
+    let pen = t.cur.pen
+    let x = t.cur.x
+    let wrote = false
+    let last_cp: u32 = 0
+    let clean_tail = t.grid.info[slot].used.to_u64() <= x
+    while i < n {
+        let a = d[i].to_u32()
+        if a < 128 { break }
+        let cp: u32 = 0
+        let step: u64 = 0
+        if a >= 0xe1 && a < 0xf0 && a != 0xed && i + 3 <= n {
+            let b = d[i + 1].to_u32()
+            let c = d[i + 2].to_u32()
+            if (b & 0xc0) != 0x80 || (c & 0xc0) != 0x80 { break }
+            cp = ((a & 15) << 12) | ((b & 63) << 6) | (c & 63)
+            step = 3
+        } else if a >= 0xc2 && a < 0xe0 && i + 2 <= n {
+            let b = d[i + 1].to_u32()
+            if (b & 0xc0) != 0x80 { break }
+            cp = ((a & 31) << 6) | (b & 63)
+            step = 2
+        } else {
+            break
+        }
+        let class = if cp < 0x300 { 1u8 } else { width_class(cp) }
+        if class == 1 {
+            if x >= end { break }
+            if !wrote {
+                if !clean_tail && x > 0 && x < t.cols && t.grid.cells[base + x] & TAIL != 0 {
+                    t.grid.cells[base + x - 1] &= STYLE_MASK << STYLE_SHIFT
+                }
+                wrote = true
+            }
+            t.grid.cells[base + x] = pen | cp.to_u64()
+            x += 1
+            i += step
+            last_cp = cp
+            if x == end { t.cur.x = end - 1; t.cur.wrap = true; break }
+        } else if class == 2 {
+            if x + 2 > end { break }
+            if !wrote {
+                if !clean_tail && x > 0 && x < t.cols && t.grid.cells[base + x] & TAIL != 0 {
+                    t.grid.cells[base + x - 1] &= STYLE_MASK << STYLE_SHIFT
+                }
+                wrote = true
+            }
+            t.grid.cells[base + x] = pen | cp.to_u64() | WIDE
+            t.grid.cells[base + x + 1] = pen | TAIL
+            x += 2
+            i += step
+            last_cp = cp
+            if x == end { t.cur.x = end - 1; t.cur.wrap = true; break }
+        } else {
+            break
+        }
+    }
+    if wrote {
+        if !clean_tail && x < t.cols && t.grid.cells[base + x] & TAIL != 0 {
+            t.grid.cells[base + x] &= STYLE_MASK << STYLE_SHIFT
+        }
+        if !t.cur.wrap { t.cur.x = x }
+        t.last = last_cp
+        if clean_tail {
+            t.grid.clock += 1
+            t.grid.info[slot].gen = t.grid.clock
+            t.grid.info[slot].used = x.to_u32()
+        } else {
+            t.grid.touch(slot)
         }
     }
     i
@@ -286,25 +378,25 @@ priv fn Term.fill_screen(mut t: Term) {
 /// Read a CSI sequence. Return the place after the last byte that belongs to it.
 priv fn Term.read_csi(mut t: Term, d: [u8], from: u64) -> u64 {
     let i = from
-    while i < d.len() {
+    let n = d.len()
+    let count = t.p.count
+    let cur: u32 = if count > 0 && count <= MOST_PARAMS { t.p.params[count - 1] } else { 0 }
+    while i < n {
         let b = d[i]
         i += 1
         if b >= '0' && b <= '9' {
-            if t.p.count == 0 { t.p.count = 1; t.p.params[0] = (b - '0').to_u32() }
-            else {
-                let at = t.p.count - 1
-                if at < MOST_PARAMS { t.p.params[at] = std.num.min(t.p.params[at] * 10 + (b - '0').to_u32(), 9_999_999) }
-            }
+            if count == 0 { count = 1; cur = (b - '0').to_u32() }
+            else if count <= MOST_PARAMS { cur = std.num.min(cur * 10 + (b - '0').to_u32(), 9_999_999) }
         } else if b == ';' || b == ':' {
-            if t.p.count == 0 { t.p.count = 1; t.p.params[0] = 0 }
-            if t.p.count <= MOST_PARAMS {
-                if t.p.count < MOST_PARAMS { t.p.params[t.p.count] = 0 }
-                t.p.count += 1
-            }
-            if b == ':' && t.p.count <= MOST_PARAMS { t.p.colons |= 1u32 << (t.p.count - 1).to_u32() }
+            if count == 0 { count = 1; cur = 0 }
+            if count <= MOST_PARAMS { t.p.params[count - 1] = cur }
+            if count <= MOST_PARAMS { count += 1 }
+            cur = 0
+            if b == ':' && count <= MOST_PARAMS { t.p.colons |= 1u32 << (count - 1).to_u32() }
         } else if b >= 64 && b < 127 {
+            if count > 0 && count <= MOST_PARAMS { t.p.params[count - 1] = cur }
+            t.p.count = if count > MOST_PARAMS { MOST_PARAMS } else { count }
             t.p.state = GROUND
-            if t.p.count > MOST_PARAMS { t.p.count = MOST_PARAMS }
             if b == 'm' && t.p.prefix == 0 && t.p.inter == 0 { t.sgr() } else { t.csi(b) }
             return i
         } else if b >= 60 && b < 64 {
@@ -321,6 +413,8 @@ priv fn Term.read_csi(mut t: Term, d: [u8], from: u64) -> u64 {
             t.control(b)
         }
     }
+    if count > 0 && count <= MOST_PARAMS { t.p.params[count - 1] = cur }
+    t.p.count = count
     i
 }
 
@@ -799,8 +893,24 @@ pub fn is_dark(rgb: u32) -> bool {
 priv fn Term.sgr(mut t: Term) {
     let n = t.p.count
     if n == 0 || (n == 1 && t.p.params[0] == 0) { t.set_style(Style {}); return }
-    let s = t.cur.style
     let colons = t.p.colons
+    // Fast path for the most common truecolor fg/bg escape: `\x1b[38;2;r;g;bm` / `\x1b[48;2;r;g;bm`.
+    if n == 5 && colons == 0 && t.p.params[1] == 2 {
+        let cmd = t.p.params[0]
+        if cmd == 38 || cmd == 48 {
+            let r = t.p.params[2]
+            let g = t.p.params[3]
+            let b = t.p.params[4]
+            if r <= 255 && g <= 255 && b <= 255 {
+                let s = t.cur.style
+                let c = RGB | (r << 16) | (g << 8) | b
+                if cmd == 38 { s.fg = c } else { s.bg = c }
+                t.set_style(s)
+            }
+            return
+        }
+    }
+    let s = t.cur.style
     let i: u64 = 0
     while i < n {
         let v = t.p.params[i]
@@ -828,8 +938,30 @@ priv fn Term.sgr(mut t: Term) {
             27 => { s.attr &= INVERSE ^ 0xffffffff }
             28 => { s.attr &= HIDDEN ^ 0xffffffff }
             29 => { s.attr &= STRIKE ^ 0xffffffff }
-            38 => { let (c, next) = t.read_color(i, end); if c is .Some(x) { s.fg = x }; end = next }
-            48 => { let (c, next) = t.read_color(i, end); if c is .Some(x) { s.bg = x }; end = next }
+            38 => {
+                if colons == 0 {
+                    if i + 2 < n && t.p.params[i + 1] == 5 {
+                        if t.p.params[i + 2] < 256 { s.fg = INDEXED | t.p.params[i + 2] }
+                        end = i + 3
+                    } else if i + 4 < n && t.p.params[i + 1] == 2 {
+                        let (r, g, b) = (t.p.params[i + 2], t.p.params[i + 3], t.p.params[i + 4])
+                        if r <= 255 && g <= 255 && b <= 255 { s.fg = RGB | (r << 16) | (g << 8) | b }
+                        end = i + 5
+                    } else { end = n }
+                } else { let (c, next) = t.read_color(i, end); if c is .Some(x) { s.fg = x }; end = next }
+            }
+            48 => {
+                if colons == 0 {
+                    if i + 2 < n && t.p.params[i + 1] == 5 {
+                        if t.p.params[i + 2] < 256 { s.bg = INDEXED | t.p.params[i + 2] }
+                        end = i + 3
+                    } else if i + 4 < n && t.p.params[i + 1] == 2 {
+                        let (r, g, b) = (t.p.params[i + 2], t.p.params[i + 3], t.p.params[i + 4])
+                        if r <= 255 && g <= 255 && b <= 255 { s.bg = RGB | (r << 16) | (g << 8) | b }
+                        end = i + 5
+                    } else { end = n }
+                } else { let (c, next) = t.read_color(i, end); if c is .Some(x) { s.bg = x }; end = next }
+            }
             58 => { let (c, next) = t.read_color(i, end); if c is .Some(x) { s.ul = x }; end = next }
             39 => { s.fg = 0 }
             49 => { s.bg = 0 }
