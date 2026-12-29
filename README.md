@@ -61,3 +61,7 @@ All open windows follow at once.
 | `ctrl+shift+f1` | Show all keys |
 
 [MANUAL.md](MANUAL.md) has all keys and settings. It also shows how to add your own shader.
+
+## License
+
+Kaiju has the [MIT license](LICENSE). The Wayland protocols in `native/protocol`, the fonts in `docs/fonts` and the music of the film keep their own licenses.

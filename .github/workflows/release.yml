@@ -84,7 +84,7 @@ jobs:
       - name: Make the archive
         run: |
           make install BLOOD=.toolchain/blood PREFIX= DESTDIR="$NAME"
-          install -Dm644 -t "$NAME/share/doc/kaiju" MANUAL.md
+          install -Dm644 -t "$NAME/share/doc/kaiju" MANUAL.md LICENSE
           install -Dm644 -t "$NAME/share/doc/kaiju/blood" .toolchain/LICENSE .toolchain/THIRD-PARTY-NOTICES.md .toolchain/UNICODE-LICENSE.txt
           # Add only the files. If the archive has the folders, tar changes the permissions of folders such as ~/.local/share.
           find "$NAME" -type f | sort | tar -czf "$NAME.tar.gz" --owner=0 --group=0 --files-from=-
