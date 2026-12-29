@@ -96,6 +96,8 @@ pub shareable extern service Sys {
     fn start() = "kj_start"
     fn connect() -> bool = "kj_connect"
     fn open(title: [u8], app_id: [u8], w: i32, h: i32) -> i32 = "kj_open"
+    fn open_surface(title: [u8], app_id: [u8], w: i32, h: i32) -> i32 = "kj_open_surface"
+    fn finish_gl() -> i32 = "kj_finish_gl"
     fn open_offscreen(w: i32, h: i32, scale: u32) -> i32 = "kj_open_offscreen"
     fn size(mut w: i32, mut h: i32, mut scale: u32) = "kj_size"
     fn wait(mut ptys: [Pty], timeout: i32) -> u32 = "kj_wait"

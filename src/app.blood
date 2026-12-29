@@ -106,6 +106,8 @@ pub struct App {
     quit: bool = false
     /// The compositor closed the connection.
     lost: bool = false
+    gl_ready: bool = false
+    gl_error: str = ""
     code: i32 = 0
 }
 
@@ -1190,6 +1192,36 @@ priv fn App.draw(mut a: App, now: f64) needs { Host } {
     a.last_frame = now
 }
 
+priv fn App.finish_gl(mut a: App) needs { Host, std.sys.Fs } {
+    if a.gl_ready { return }
+    let problem = Sys.finish_gl()
+    if problem != 0 {
+        a.gl_error = "Kaiju cannot open a window with OpenGL 3.3. Step $problem failed."
+        a.quit = true
+        return
+    }
+    match a.r.init_gl() {
+        .Ok(_) => {}
+        .Err(log) => {
+            a.gl_error = "The graphics driver does not accept a shader: $log"
+            a.quit = true
+            return
+        }
+    }
+    a.gl_ready = true
+    let name = a.cfg.shader.clone()
+    if !a.use_shader(name) { let _ = a.use_shader("kaiju") }
+    let background = a.cfg.background.clone()
+    a.use_background(background)
+    a.show_opacity()
+    a.show_title()
+    a.set_pointer()
+    // The first start writes a file with all settings and their default values.
+    if a.start.config.is_empty() && read_file(a.paths.config) is .None { let _ = write_config(a.paths, EXAMPLE) }
+    for dir in [config_folder(a.paths), "${a.paths.config_dir}/shaders", a.paths.omarchy.clone(), "${a.paths.home}/.config/fontconfig"] { Sys.watch(dir) }
+    a.dirty = true
+}
+
 priv fn App.run(mut a: App) needs { Host, std.sys.Fs } {
     let buffer: Vec<u8> = Vec.filled(1 << 18, 0u8)
     let ptys: Vec<Pty> = Vec.with_capacity(8)
@@ -1207,24 +1239,28 @@ priv fn App.run(mut a: App) needs { Host, std.sys.Fs } {
         let sync_held = a.tabs[a.at].term.modes.sync && now - a.tabs[a.at].synced < 0.15
         let burst_held = coalesce_until > 0.0 && now < coalesce_until && now - burst_start < 0.016
         let held = sync_held || burst_held
-        let next = a.next_frame(now)
-        let due = ((a.dirty || a.blink_dirty) && !held) || (next > 0.0 && now >= next && !burst_held)
-        if due && Sys.frame_ready() {
-            a.draw(now)
-            Sys.swap()
-            coalesce_until = 0.0
-            burst_start = 0.0
+        if a.gl_ready {
+            let next = a.next_frame(now)
+            let due = ((a.dirty || a.blink_dirty) && !held) || (next > 0.0 && now >= next && !burst_held)
+            if due && Sys.frame_ready() {
+                a.draw(now)
+                Sys.swap()
+                coalesce_until = 0.0
+                burst_start = 0.0
+            }
         }
 
         let wake: f64 = 1.0e18
-        if sync_held && a.dirty { wake = std.f64.min(wake, a.tabs[a.at].synced + 0.15) }
-        if burst_held && a.dirty { wake = std.f64.min(wake, std.f64.min(coalesce_until, burst_start + 0.016)) }
-        let next = a.next_frame(now)
-        if next > 0.0 && Sys.frame_ready() && !burst_held { wake = std.f64.min(wake, next) }
-        if a.toast_until > 0.0 { wake = std.f64.min(wake, a.toast_until) }
-        if a.reload_at > 0.0 { wake = std.f64.min(wake, a.reload_at) }
-        if a.drag_scroll != 0 { wake = std.f64.min(wake, a.drag_at) }
-        if a.tabs[a.at].term.blink && a.focus { wake = std.f64.min(wake, now + 0.3) }
+        if a.gl_ready {
+            if sync_held && a.dirty { wake = std.f64.min(wake, a.tabs[a.at].synced + 0.15) }
+            if burst_held && a.dirty { wake = std.f64.min(wake, std.f64.min(coalesce_until, burst_start + 0.016)) }
+            let next = a.next_frame(now)
+            if next > 0.0 && Sys.frame_ready() && !burst_held { wake = std.f64.min(wake, next) }
+            if a.toast_until > 0.0 { wake = std.f64.min(wake, a.toast_until) }
+            if a.reload_at > 0.0 { wake = std.f64.min(wake, a.reload_at) }
+            if a.drag_scroll != 0 { wake = std.f64.min(wake, a.drag_at) }
+            if a.tabs[a.at].term.blink && a.focus { wake = std.f64.min(wake, now + 0.3) }
+        }
         let timeout: i32 = if wake > 1.0e17 { -1 } else { std.f64.ceil(std.f64.clamp((wake - now) * 1000.0, 0.0, 60000.0)).to_i32() }
 
         ptys.clear()
@@ -1258,18 +1294,21 @@ priv fn App.run(mut a: App) needs { Host, std.sys.Fs } {
                 }
             }
         }
+        if bits & 4 != 0 && !a.gl_ready { a.finish_gl(); if a.quit { return } }
         while Sys.next(mut event) { a.event(event); if a.quit { return } }
         if bits & 1 != 0 { a.reap(mut buffer) }
         if a.quit { return }
-        let now = Sys.now()
-        if a.toast_until > 0.0 && now >= a.toast_until { a.toast_until = 0.0; a.dirty = true }
-        if a.reload_at > 0.0 && now >= a.reload_at { a.reload_at = 0.0; a.reload() }
-        if a.tabs[a.at].term.blink && a.focus && a.cursor_shown(now) != a.blink_on { a.blink_dirty = true }
-        if a.drag_scroll != 0 && now >= a.drag_at {
-            a.tabs[a.at].term.scroll_view(a.drag_scroll)
-            a.tabs[a.at].select.to = a.point()
-            a.drag_at = now + 0.03
-            a.dirty = true
+        if a.gl_ready {
+            let now = Sys.now()
+            if a.toast_until > 0.0 && now >= a.toast_until { a.toast_until = 0.0; a.dirty = true }
+            if a.reload_at > 0.0 && now >= a.reload_at { a.reload_at = 0.0; a.reload() }
+            if a.tabs[a.at].term.blink && a.focus && a.cursor_shown(now) != a.blink_on { a.blink_dirty = true }
+            if a.drag_scroll != 0 && now >= a.drag_at {
+                a.tabs[a.at].term.scroll_view(a.drag_scroll)
+                a.tabs[a.at].select.to = a.point()
+                a.drag_at = now + 0.03
+                a.dirty = true
+            }
         }
     }
 }
@@ -1287,18 +1326,23 @@ pub fn start_app(move start: Start, shot: Option<Shot>) -> Result<u8, str> needs
     let early_pty: i32 = -1
     let early_child: i32 = 0
     let (w, h, units): (i32, i32, u32) = (0, 0, 120)
+    let is_shot = shot is .Some(_)
     let problem = if shot is .Some(s) { Sys.open_offscreen(s.w, s.h, s.scale) } else {
         if !Sys.connect() { return .Err("Kaiju cannot connect to a Wayland compositor. It does not run on X11.") }
-        // Spawn the initial child in parallel with EGL/shader initialization; exact TIOCSWINSZ follows once configured.
-        let args = std.bytes.Bytes.new()
-        args.push_bytes(start.args)
-        if args.is_empty() && !cfg.command.is_empty() { args.push_str("/bin/sh\0-c\0${cfg.command}\0") }
-        early_pty = Sys.spawn(args, folder, VERSION, 80, 24, 640, 384, mut early_child)
-        if early_pty < 0 { return .Err("The system has no free PTY.") }
-        Sys.open(title, start.app_id, 0, 0)
+        let p = Sys.open_surface(title, start.app_id, 0, 0)
+        if p == 0 {
+            // Spawn the initial child in parallel with background EGL initialization.
+            let args = std.bytes.Bytes.new()
+            args.push_bytes(start.args)
+            if args.is_empty() && !cfg.command.is_empty() { args.push_str("/bin/sh\0-c\0${cfg.command}\0") }
+            early_pty = Sys.spawn(args, folder, VERSION, 80, 24, 640, 384, mut early_child)
+            if early_pty < 0 { Sys.close(); return .Err("The system has no free PTY.") }
+        }
+        p
     }
     if problem != 0 {
         if early_pty >= 0 { Sys.hangup(early_child); Sys.close_pty(early_pty) }
+        Sys.close()
         return .Err("Kaiju cannot open a window with OpenGL 3.3. Step $problem failed.")
     }
     Sys.size(mut w, mut h, mut units)
@@ -1306,23 +1350,26 @@ pub fn start_app(move start: Start, shot: Option<Shot>) -> Result<u8, str> needs
     let fonts = Fonts.new(cfg.font, font_pixels(cfg.size, scale), cfg.line_height, false)
     if fonts is .None {
         if early_pty >= 0 { Sys.hangup(early_child); Sys.close_pty(early_pty) }
+        Sys.close()
         return .Err("The system has no font `${cfg.font}`.")
     }
     let .Some(fonts) = move fonts else {
         if early_pty >= 0 { Sys.hangup(early_child); Sys.close_pty(early_pty) }
+        Sys.close()
         return .Err("The system has no font.")
     }
     let list = load_looks(paths, cfg)
-    let renderer = match Renderer.new(move fonts, move list) {
-        .Ok(r) => r
-        .Err(log) => {
-            if early_pty >= 0 { Sys.hangup(early_child); Sys.close_pty(early_pty) }
-            return .Err("The graphics driver does not accept a shader: $log")
+    let renderer = if is_shot {
+        match Renderer.new(move fonts, move list) {
+            .Ok(r) => r
+            .Err(log) => return .Err("The graphics driver does not accept a shader: $log")
         }
+    } else {
+        Renderer.new_deferred(move fonts, move list)
     }
     let a = App {
         start, cfg, theme, paths, r: renderer, tabs: [], swallow: [], items: []
-        w: w.to_u64(), h: h.to_u64(), scale, focus: shot is .Some(_), began: Sys.now()
+        w: w.to_u64(), h: h.to_u64(), scale, focus: is_shot, gl_ready: is_shot, began: Sys.now()
     }
     a.l = place(a.cfg, a.r.fonts.cell, a.w, a.h, a.scale, a.has_bar())
     if early_pty >= 0 {
@@ -1332,20 +1379,20 @@ pub fn start_app(move start: Start, shot: Option<Shot>) -> Result<u8, str> needs
     } else if !a.open_tab(folder, true) {
         return .Err("The system has no free PTY.")
     }
-    let name = a.cfg.shader.clone()
-    if !a.use_shader(name) { let _ = a.use_shader("kaiju") }
-    let background = a.cfg.background.clone()
-    a.use_background(background)
-    a.show_opacity()
     if !a.cfg.problems.is_empty() { a.say(a.cfg.problems[0]); a.toast_until += 4.0 }
-    if shot is .Some(s) { return a.take(s) }
-    // The first start writes a file with all settings and their default values.
-    if a.start.config.is_empty() && read_file(a.paths.config) is .None { let _ = write_config(a.paths, EXAMPLE) }
-    for dir in [config_folder(a.paths), "${a.paths.config_dir}/shaders", a.paths.omarchy.clone(), "${a.paths.home}/.config/fontconfig"] { Sys.watch(dir) }
+    if shot is .Some(s) {
+        let name = a.cfg.shader.clone()
+        if !a.use_shader(name) { let _ = a.use_shader("kaiju") }
+        let background = a.cfg.background.clone()
+        a.use_background(background)
+        a.show_opacity()
+        return a.take(s)
+    }
     a.run()
     for tab in a.tabs { Sys.hangup(tab.child) }
-    if a.lost { return .Err("The connection to the compositor ended.") }
     Sys.close()
+    if !a.gl_error.is_empty() { return .Err(a.gl_error) }
+    if a.lost { return .Err("The connection to the compositor ended.") }
     .Ok((a.code & 255).to_u8())
 }
 

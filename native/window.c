@@ -13,10 +13,13 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/signalfd.h>
 #include <sys/timerfd.h>
@@ -111,6 +114,13 @@ static struct wl_callback *frame;
 static EGLDisplay egl = EGL_NO_DISPLAY;
 static EGLContext context = EGL_NO_CONTEXT;
 static EGLSurface egl_surface = EGL_NO_SURFACE;
+static EGLConfig egl_config;
+static pthread_t egl_thread;
+static int egl_done_fd = -1;
+static int32_t egl_init_err;
+static bool egl_pending;
+static _Atomic bool egl_done;
+static bool gl_ready;
 
 static int32_t width = 960, height = 600, next_width, next_height;
 static uint32_t scale = 120;
@@ -343,7 +353,7 @@ static void set_shape(void) {
 void kj_pointer(uint32_t shape) {
     if (shape == pointer_shape) return;
     pointer_shape = shape;
-    set_shape();
+    if (!egl_pending) set_shape();
 }
 
 static void motion(wl_fixed_t x, wl_fixed_t y) {
@@ -421,6 +431,7 @@ static const struct zwp_text_input_v3_listener input_listener = {on_input_enter,
 
 // Tell the input method where the cursor is, in pixels.
 void kj_input_at(int32_t x, int32_t y, int32_t w, int32_t h) {
+    if (egl_pending) return;
     static int32_t old[4];
     int32_t now[4] = {x, y, w, h};
     if (!text_input || !memcmp(old, now, sizeof old)) return;
@@ -516,6 +527,7 @@ static const struct zwp_primary_selection_device_v1_listener primary_listener = 
 
 // Ask for the clipboard. The text comes later as EV_PASTE.
 bool kj_paste(bool from_primary) {
+    if (egl_pending) return false;
     Offer *mimes = from_primary ? (primary ? zwp_primary_selection_offer_v1_get_user_data(primary) : NULL) : (selection ? wl_data_offer_get_user_data(selection) : NULL);
     if (!mimes || !(mimes->utf8 || mimes->text)) return false;
     const char *mime = mimes->utf8 ? "text/plain;charset=utf-8" : "text/plain";
@@ -560,6 +572,7 @@ static void on_primary_cancelled(void *d, struct zwp_primary_selection_source_v1
 static const struct zwp_primary_selection_source_v1_listener primary_source_listener = {on_primary_send, on_primary_cancelled};
 
 void kj_copy(const uint8_t *text, size_t len, bool to_primary) {
+    if (egl_pending) return;
     static const char *mimes[] = {"text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING", "TEXT"};
     if (to_primary ? !primary_device : !data_device) return;
     Source *s = calloc(1, sizeof *s);
@@ -659,8 +672,28 @@ static bool choose(EGLConfig *config, EGLint kind) {
     return true;
 }
 
-// Open the window. Return 0, or the step that failed.
-int32_t kj_open(const uint8_t *title, size_t title_len, const uint8_t *app_id, size_t app_len, int32_t w, int32_t h) {
+static void *egl_init_worker(void *arg) {
+    (void)arg;
+    egl = eglGetPlatformDisplay(EGL_PLATFORM_WAYLAND_KHR, display, NULL);
+    if (egl == EGL_NO_DISPLAY || !choose(&egl_config, EGL_WINDOW_BIT)) {
+        egl_init_err = 1;
+    } else if (!make_context(egl_config)) {
+        egl_init_err = 2;
+    } else {
+        egl_init_err = 0;
+    }
+    atomic_store_explicit(&egl_done, true, memory_order_release);
+    if (egl_done_fd >= 0) {
+        uint64_t one = 1;
+        if (write(egl_done_fd, &one, sizeof one) < 0) {}
+    }
+    return NULL;
+}
+
+int32_t kj_finish_gl(void);
+
+// Create the Wayland surface, wait for initial configure, and kick off EGL init on a background thread.
+int32_t kj_open_surface(const uint8_t *title, size_t title_len, const uint8_t *app_id, size_t app_len, int32_t w, int32_t h) {
     if (w > 0) width = w;
     if (h > 0) height = h;
     char *name = strndup((const char *)title, title_len), *id = strndup((const char *)app_id, app_len);
@@ -684,23 +717,52 @@ int32_t kj_open(const uint8_t *title, size_t title_len, const uint8_t *app_id, s
     if (activation && token) xdg_activation_v1_activate(activation, token, surface);
     wl_surface_commit(surface);
     wl_display_flush(display);
-
-    egl = eglGetPlatformDisplay(EGL_PLATFORM_WAYLAND_KHR, display, NULL);
-    EGLConfig config;
-    if (egl == EGL_NO_DISPLAY || !choose(&config, EGL_WINDOW_BIT)) return 1;
-    if (!make_context(config)) return 2;
+    free(name); free(id);
     while (!configured) if (wl_display_dispatch(display) < 0) return 3;
+    wl_display_flush(display);
+
+    egl_done_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    atomic_store_explicit(&egl_done, false, memory_order_relaxed);
+    egl_init_err = 0;
+    gl_ready = false;
+    if (egl_done_fd >= 0 && pthread_create(&egl_thread, NULL, egl_init_worker, NULL) == 0) {
+        egl_pending = true;
+        return 0;
+    }
+    if (egl_done_fd >= 0) { close(egl_done_fd); egl_done_fd = -1; }
+    // Fallback to synchronous init if thread creation failed.
+    egl_init_worker(NULL);
+    return kj_finish_gl();
+}
+
+// Complete EGL window surface binding on the main thread after background EGL initialization finishes.
+int32_t kj_finish_gl(void) {
+    if (gl_ready) return 0;
+    if (egl_pending) {
+        pthread_join(egl_thread, NULL);
+        egl_pending = false;
+    }
+    if (egl_done_fd >= 0) { close(egl_done_fd); egl_done_fd = -1; }
+    if (egl_init_err != 0) return egl_init_err;
     egl_window = wl_egl_window_create(surface, pixels(width), pixels(height));
-    egl_surface = eglCreatePlatformWindowSurface(egl, config, egl_window, NULL);
+    egl_surface = eglCreatePlatformWindowSurface(egl, egl_config, egl_window, NULL);
     if (egl_surface == EGL_NO_SURFACE || !eglMakeCurrent(egl, egl_surface, egl_surface, context)) return 4;
     eglSwapInterval(egl, 0);
-    free(name); free(id);
+    gl_ready = true;
     return 0;
+}
+
+// Open the window synchronously. Return 0, or the step that failed.
+int32_t kj_open(const uint8_t *title, size_t title_len, const uint8_t *app_id, size_t app_len, int32_t w, int32_t h) {
+    int32_t r = kj_open_surface(title, title_len, app_id, app_len, w, h);
+    if (r != 0) return r;
+    return kj_finish_gl();
 }
 
 // Make an OpenGL context without a window, for the tests and for pictures.
 int32_t kj_open_offscreen(int32_t w, int32_t h, uint32_t s) {
     offscreen = true;
+    gl_ready = true;
     width = w; height = h; scale = s;
     egl = eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL);
     EGLConfig config;
@@ -716,7 +778,7 @@ void kj_size(int32_t *w, int32_t *h, uint32_t *s) { *w = pixels(width); *h = pix
 typedef struct { int32_t fd; uint32_t want_write, ready; } KjPty;
 
 // Wait for something to happen, and set `ready` of each PTY: 1 it has output, 2 it takes input, 4 it closed.
-// Return bits: 1 a program ended, 2 the window is gone.
+// Return bits: 1 a program ended, 2 the window is gone, 4 background EGL init finished.
 uint32_t kj_wait(KjPty *ptys, size_t pty_count, int32_t timeout) {
     static struct pollfd *fds;
     static size_t room;
@@ -724,12 +786,14 @@ uint32_t kj_wait(KjPty *ptys, size_t pty_count, int32_t timeout) {
     if (room < first + n) { room = first + n + 16; fds = realloc(fds, room * sizeof *fds); }
     if (queue_at < queue_len) timeout = 0;
     for (size_t i = 0; i < pty_count; i++) if (kj_pty_has_data(ptys[i].fd)) timeout = 0;
-    if (display) {
+    bool use_wl = display && !egl_pending;
+    if (egl_pending && atomic_load_explicit(&egl_done, memory_order_acquire)) timeout = 0;
+    if (use_wl) {
         while (wl_display_prepare_read(display) != 0) if (wl_display_dispatch_pending(display) < 0) return 2;
         if (queue_at < queue_len) timeout = 0;
         wl_display_flush(display);
     }
-    fds[0] = (struct pollfd){display ? wl_display_get_fd(display) : -1, POLLIN, 0};
+    fds[0] = (struct pollfd){use_wl ? wl_display_get_fd(display) : (egl_pending ? egl_done_fd : -1), POLLIN, 0};
     for (size_t i = 0; i < pty_count; i++) {
         int rfd = ptys[i].fd >= 0 ? kj_pty_read_fd(ptys[i].fd) : -1;
         fds[1 + i * 2] = (struct pollfd){rfd, POLLIN, 0};
@@ -739,7 +803,7 @@ uint32_t kj_wait(KjPty *ptys, size_t pty_count, int32_t timeout) {
     memcpy(now, watches, n * sizeof *now);
     for (size_t i = 0; i < n; i++) fds[first + i] = (struct pollfd){now[i].fd, now[i].events, 0};
     int got = poll(fds, first + n, timeout);
-    if (display) {
+    if (use_wl) {
         if (got > 0 && fds[0].revents & POLLIN) { if (wl_display_read_events(display) < 0) return 2; }
         else wl_display_cancel_read(display);
         if (wl_display_dispatch_pending(display) < 0 || (got > 0 && fds[0].revents & (POLLHUP | POLLERR))) return 2;
@@ -752,6 +816,7 @@ uint32_t kj_wait(KjPty *ptys, size_t pty_count, int32_t timeout) {
     }
     if (got > 0) for (size_t i = 0; i < n; i++) if (fds[first + i].revents) now[i].ready(now[i].fd, now[i].data);
     uint32_t out = child_ended ? 1 : 0;
+    if (egl_pending && ((got > 0 && (fds[0].revents & POLLIN)) || atomic_load_explicit(&egl_done, memory_order_acquire))) out |= 4;
     child_ended = false;
     return out;
 }
@@ -762,7 +827,7 @@ double kj_now(void) {
     return t.tv_sec + t.tv_nsec * 1e-9;
 }
 
-bool kj_frame_ready(void) { return offscreen || (configured && !frame); }
+bool kj_frame_ready(void) { return offscreen || (gl_ready && configured && !frame); }
 
 void kj_swap(void) {
     if (offscreen) return;
@@ -776,16 +841,16 @@ void *kj_gl(const char *name) { return eglGetProcAddress(name); }
 // ---- Requests to the compositor ----
 
 void kj_title(const uint8_t *title, size_t len) {
-    if (!toplevel) return;
+    if (!toplevel || egl_pending) return;
     char *t = strndup((const char *)title, len > 1024 ? 1024 : len);
     xdg_toplevel_set_title(toplevel, t);
     free(t);
 }
-void kj_fullscreen(bool on) { if (toplevel) { if (on) xdg_toplevel_set_fullscreen(toplevel, NULL); else xdg_toplevel_unset_fullscreen(toplevel); } }
+void kj_fullscreen(bool on) { if (toplevel && !egl_pending) { if (on) xdg_toplevel_set_fullscreen(toplevel, NULL); else xdg_toplevel_unset_fullscreen(toplevel); } }
 
 // An opaque window costs the compositor less.
 void kj_opaque(bool on) {
-    if (!surface) return;
+    if (!surface || egl_pending) return;
     if (!on) { wl_surface_set_opaque_region(surface, NULL); return; }
     struct wl_region *all = wl_compositor_create_region(compositor);
     wl_region_add(all, 0, 0, INT32_MAX, INT32_MAX);
@@ -800,7 +865,7 @@ static void on_token(void *d, struct xdg_activation_token_v1 *t, const char *tok
 static const struct xdg_activation_token_v1_listener token_listener = {on_token};
 // Ask for attention.
 void kj_urgent(void) {
-    if (!activation || !surface) return;
+    if (!activation || !surface || egl_pending) return;
     struct xdg_activation_token_v1 *t = xdg_activation_v1_get_activation_token(activation);
     xdg_activation_token_v1_add_listener(t, &token_listener, NULL);
     xdg_activation_token_v1_set_surface(t, surface);
@@ -808,6 +873,8 @@ void kj_urgent(void) {
 }
 
 void kj_close(void) {
+    if (egl_pending) { pthread_join(egl_thread, NULL); egl_pending = false; }
+    if (egl_done_fd >= 0) { close(egl_done_fd); egl_done_fd = -1; }
     free(pending_keymap); pending_keymap = NULL; pending_keymap_len = 0; pending_keymap_dirty = false;
     if (egl != EGL_NO_DISPLAY) { eglMakeCurrent(egl, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT); if (egl_surface != EGL_NO_SURFACE) eglDestroySurface(egl, egl_surface); eglTerminate(egl); }
     if (toplevel) xdg_toplevel_destroy(toplevel);

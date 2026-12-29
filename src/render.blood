@@ -184,8 +184,20 @@ pub fn mix_rgb(a: u32, b: u32, k: f32) -> u32 {
     out
 }
 
-/// Make the renderer. Helper shaders compile lazily on first use for fast startup.
-pub fn Renderer.new(move fonts: Fonts, move looks: Vec<Look>) -> Result<Renderer, str> needs { Host } {
+/// Create a renderer shell without issuing OpenGL calls yet (used until background EGL init completes).
+pub fn Renderer.new_deferred(move fonts: Fonts, move looks: Vec<Look>) -> Renderer {
+    Renderer {
+        fonts: move fonts, looks: move looks
+        quad_program: 0, quad_size: -1
+        plain_array: 0, quad_array: 0, quad_buffer: 0
+        under: [], over: [], batch: [], cursor_quads: [], palette_buf: Vec.filled(768, 0.0f32)
+        row_gen: [], row_slot: [], row_under: [], row_over: [], ui: []
+    }
+}
+
+/// Compile the core quad program and initialize VAOs/VBOs once the OpenGL context is current.
+pub fn Renderer.init_gl(mut r: Renderer) -> Result<(), str> needs { Host } {
+    if r.quad_program != 0 { return .Ok(()) }
     let (quad, log) = compile(QUAD_VERTEX, QUAD_PIXEL)
     if quad == 0 { return .Err(log) }
     let plain: u32 = 0
@@ -205,13 +217,18 @@ pub fn Renderer.new(move fonts: Fonts, move looks: Vec<Look>) -> Result<Renderer
     Gl.use_program(quad)
     Gl.set_int(Sys.uniform(quad, "iMask"), 0)
     Gl.set_int(Sys.uniform(quad, "iColor"), 1)
-    .Ok(Renderer {
-        fonts: move fonts, looks: move looks
-        quad_program: quad, quad_size: Sys.uniform(quad, "iResolution")
-        plain_array: plain, quad_array: array, quad_buffer: buffer
-        under: [], over: [], batch: [], cursor_quads: [], palette_buf: Vec.filled(768, 0.0f32)
-        row_gen: [], row_slot: [], row_under: [], row_over: [], ui: []
-    })
+    r.quad_program = quad
+    r.quad_size = Sys.uniform(quad, "iResolution")
+    r.plain_array = plain
+    r.quad_array = array
+    r.quad_buffer = buffer
+    .Ok(())
+}
+
+/// Make the renderer. Helper shaders compile lazily on first use for fast startup.
+pub fn Renderer.new(move fonts: Fonts, move looks: Vec<Look>) -> Result<Renderer, str> needs { Host } {
+    let r = Renderer.new_deferred(move fonts, move looks)
+    match r.init_gl() { .Ok(_) => .Ok(move r), .Err(log) => .Err(log) }
 }
 
 priv fn Renderer.ensure_picture(mut r: Renderer) needs { Host } {
@@ -825,6 +842,7 @@ priv fn Renderer.upload(r: Renderer, mut image: Image) needs { Host } {
 
 /// Delete the pictures of a terminal that is gone.
 pub fn Renderer.free_pictures(r: Renderer, t: Term) needs { Host } {
+    if r.quad_program == 0 { return }
     for image in t.images.list { if image.texture != 0 { Gl.delete_textures(1, image.texture) } }
     for texture in t.images.dead { Gl.delete_textures(1, texture) }
 }

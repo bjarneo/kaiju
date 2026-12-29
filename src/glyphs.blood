@@ -61,7 +61,7 @@ pub fn Fonts.new(name: str, size: f32, line_height: f32, fresh: bool) -> Option<
         fast: Vec.filled(0x3000 * 4, 0u32)
         slow: Map.new()
         shapes: Map.new()
-        mask: new_atlas(false)
+        mask: Atlas {}
         color: Atlas {}
     }
     .Some(move f)
@@ -103,6 +103,7 @@ pub fn Fonts.clear(mut f: Fonts) {
 /// Put pixels into a texture and return their place.
 priv fn Fonts.store(mut f: Fonts, w: u64, h: u64, pixels: [u8], color: bool) -> (u32, u32) needs { Host } {
     if color && f.color.texture == 0 { f.color = new_atlas(true) }
+    if !color && f.mask.texture == 0 { f.mask = new_atlas(false) }
     let a = if color { (f.color.x, f.color.y, f.color.tall) } else { (f.mask.x, f.mask.y, f.mask.tall) }
     let (x, y, tall) = a
     if x + w + 1 > ATLAS { x = 0; y += tall; tall = 0 }
