@@ -5,6 +5,7 @@ import Features from '../components/Features.astro'
 import Film from '../components/Film.astro'
 import Install from '../components/Install.astro'
 import Keys from '../components/Keys.astro'
+import Plugins from '../components/Plugins.astro'
 import Scripts from '../components/Scripts.astro'
 import Settings from '../components/Settings.astro'
 import Stage from '../components/Stage.astro'
@@ -14,12 +15,13 @@ import { LAYOUTS } from '../live/panes.js'
 
 <Page
   title="Kaiju: a terminal written in Blood"
-  description={`Kaiju is a terminal for Linux with Wayland. It has ${LOOKS.length - 1} shaders, split panes with ${LAYOUTS.length} layouts, transparent glass, and the colors of your Omarchy theme.`}
+  description={`Kaiju is a terminal for Linux with Wayland. It has ${LOOKS.length - 1} shaders, split panes with ${LAYOUTS.length} layouts, plugins, transparent glass, and the colors of your Omarchy theme.`}
 >
   <main>
     <Stage />
     <Film />
     <Features />
+    <Plugins />
     <Scripts />
     <Install />
     <Keys />

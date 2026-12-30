@@ -1,0 +1,28 @@
+---
+import Example from './Example.astro'
+import Fact from './Fact.astro'
+import Section from './Section.astro'
+
+const enable = `kaiju plugin list
+kaiju plugin enable palette`
+const pack = `kaiju plugin new tide
+kaiju plugin enable tide`
+---
+
+<Section title="Plugins">
+  <p>Kaiju has 6 plugins, and all are off at the start. One command turns a plugin on, and open windows follow.</p>
+  <Example code={enable} label="Commands to turn on a plugin" />
+  <dl class="mt-10 space-y-5">
+    <Fact name="palette">Press <code>ctrl+shift+p</code>, and find an action, a tab, a shader or a layout by its name.</Fact>
+    <Fact name="workspace">Save the tabs, folders and layouts as a session, and open it again later. The menu also lists your projects.</Fact>
+    <Fact name="broadcast">Press <code>ctrl+shift+i</code>, and type in all panes of the tab at the same time.</Fact>
+    <Fact name="context">The window gets a badge, a border or a shader when you work on a production server, as root or over SSH.</Fact>
+    <Fact name="agent-monitor">See which coding agent works and which one waits for you. One key goes to the agent that waits.</Fact>
+    <Fact name="reactive">The shader gets brighter with the load of your computer and with your typing.</Fact>
+  </dl>
+</Section>
+
+<Section title="Your own plugin">
+  <p>A pack is a folder with shaders, layouts, themes, commands, keys and scripts. Its scripts can run for each event. You can also <a href="https://github.com/bjarneo/kaiju/blob/main/docs/plugins.md#plugin-packs">install a pack</a> from GitHub.</p>
+  <Example code={pack} label="Commands to make a plugin pack" />
+</Section>

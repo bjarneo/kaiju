@@ -2,19 +2,62 @@
 import { LOOKS } from 'virtual:kaiju'
 import { LAYOUTS } from '../live/panes.js'
 import Fact from './Fact.astro'
+import Group from './Group.astro'
 import Section from './Section.astro'
+
+const docs = 'https://github.com/bjarneo/kaiju/blob/main/docs'
 ---
 
 <Section title="Features">
-  <dl class="space-y-7">
-    <Fact name="Panes">Split the window to the right or down, or use one of {LAYOUTS.length} layouts. Drag a gap to change the sizes.</Fact>
-    <Fact name="Tabs">Each tab has a kanji number and its own panes.</Fact>
-    <Fact name="Shaders">{LOOKS.length - 1} looks run on the graphics card. Kaiju starts without one. Press <code>ctrl+shift+s</code> to choose, or add your own.</Fact>
-    <Fact name="Window">Make it transparent, let the compositor blur the desktop behind it, or put a picture behind the text. Kaiju can also draw its own title bar.</Fact>
+  <Group title="Panes and tabs">
+    <Fact name="Splits">Open a pane at the right with <code>ctrl+shift+r</code>, or below with <code>ctrl+shift+d</code>. Drag a gap to change the sizes.</Fact>
+    <Fact name="Layouts">Choose one of {LAYOUTS.length} layouts, or write your own in one line. The window shows each layout while you choose.</Fact>
+    <Fact name="Zoom">Show only one pane, and go back with the same key.</Fact>
+    <Fact name="Tabs">Each tab has a kanji number and its own panes. You can also use Latin numbers.</Fact>
+  </Group>
+
+  <Group title="Look">
+    <Fact name="Shaders">{LOOKS.length - 1} looks run on the graphics card. Kaiju starts without one. Press <code>ctrl+shift+s</code> to choose.</Fact>
+    <Fact name="Your shaders">Shaders for Shadertoy and Ghostty work. Open windows load the file again when you save it.</Fact>
+    <Fact name="One window">Set a shader, a background or the opacity for one window only.</Fact>
     <Fact name="Colors">Kaiju uses the 16 colors of your Omarchy theme, and open windows follow when the theme changes. You can also set your own dark and light pair.</Fact>
-    <Fact name="Links and search">Press <code>ctrl+shift+y</code> and type a label to open a link. Press <code>ctrl+shift+f</code> to search the scrollback. A key can send the output to any command.</Fact>
+    <Fact name="Glass">Make the window transparent, and let the compositor blur the desktop behind it.</Fact>
+    <Fact name="Backgrounds">Put your wallpaper or a picture behind the text.</Fact>
+    <Fact name="Title bar">Kaiju draws its own title bar when the desktop does not.</Fact>
+  </Group>
+
+  <Group title="Text and pictures">
+    <Fact name="Fonts">Ligatures, OpenType features, fallback fonts, emoji and wide characters work.</Fact>
+    <Fact name="Drawn lines">Kaiju draws box lines, blocks, braille and Powerline characters itself, so they fit the cell at each size.</Fact>
+    <Fact name="Pictures">Programs show pictures with the Kitty protocol or with Sixel.</Fact>
+    <Fact name="Cursor">Block, beam, underline or hollow, with an optional blink and an optional trail.</Fact>
+    <Fact name="Unicode">Press <code>ctrl+shift+u</code> and type the number of a character.</Fact>
+  </Group>
+
+  <Group title="Search, links and copy">
+    <Fact name="Search">Press <code>ctrl+shift+f</code> to search the scrollback. It holds 10,000 lines, and you can set up to 1,000,000.</Fact>
+    <Fact name="Links">Press <code>ctrl+shift+y</code> and type a label to open a link.</Fact>
+    <Fact name="Patterns">Give Kaiju a pattern, for example for a commit. A key then opens or copies each match.</Fact>
+    <Fact name="Pipes">A key sends the screen, the selection or the output of the last command to a program.</Fact>
+    <Fact name="Prompts">Go to the previous or the next prompt with one key.</Fact>
+  </Group>
+
+  <Group title="Scripts and server">
+    <Fact name="Remote control"><code>kaiju ctl</code> opens panes, sends keys, reads text and changes the look.</Fact>
+    <Fact name="Events">A script gets one line of JSON when a command ends, the bell rings or the folder changes.</Fact>
+    <Fact name="Menus">A script shows its own list in the window, and gets your choice.</Fact>
+    <Fact name="Badges">A script puts a short text on a pane or at the top of the window.</Fact>
     <Fact name="Server mode">Run <code>kaiju --server</code>, and open windows with <code>kaijuclient</code>. They share one process and one set of fonts.</Fact>
-    <Fact name="Text and images">Ligatures, emoji, OpenType features and fallback fonts work. Programs show pictures with the Kitty protocol or with Sixel.</Fact>
-    <Fact name="Programs">The Kitty keyboard protocol, <code>OSC 99</code> notifications, <code>OSC 66</code> text sizes and <code>OSC 133</code> shell marks work. Touch screens and input methods work too.</Fact>
-  </dl>
+  </Group>
+
+  <Group title="Programs">
+    <Fact name="Keyboard">The Kitty keyboard protocol works, and you can change each key.</Fact>
+    <Fact name="Notifications"><code>OSC 9</code>, <code>OSC 777</code> and <code>OSC 99</code> with buttons. The bell can flash the window or run a command.</Fact>
+    <Fact name="Clipboard">Programs can copy. They cannot read your clipboard unless you permit it.</Fact>
+    <Fact name="Input">All mouse modes, touch screens and input methods work.</Fact>
+    <Fact name="SSH">Kaiju sets <code>xterm-256color</code>, so other computers know the terminal.</Fact>
+    <Fact name="Settings">One file. Open windows follow when you save it, and <code>kaiju -C</code> finds mistakes.</Fact>
+  </Group>
+
+  <p class="mt-14">The <a href={`${docs}/features.md`}>documentation</a> has the details of each feature.</p>
 </Section>

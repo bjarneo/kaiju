@@ -1,0 +1,9 @@
+---
+// A group of facts in a long list, with its own small title.
+const { title } = Astro.props
+---
+
+<div class="mt-14 first:mt-0">
+  <h3 class="mb-5 text-xl font-bold text-ember">{title}</h3>
+  <dl class="space-y-5"><slot /></dl>
+</div>
