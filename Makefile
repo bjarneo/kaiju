@@ -17,13 +17,16 @@ test:
 
 install: build/kaiju
 	install -Dm755 build/kaiju $(DESTDIR)$(PREFIX)/bin/kaiju
+	ln -sf kaiju $(DESTDIR)$(PREFIX)/bin/kaijuclient
 	install -Dm644 assets/$(ID).desktop $(DESTDIR)$(PREFIX)/share/applications/$(ID).desktop
 	install -Dm644 assets/$(ID).svg $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/$(ID).svg
+	@if command -v tic >/dev/null 2>&1; then mkdir -p $(DESTDIR)$(PREFIX)/share/terminfo && tic -x -o $(DESTDIR)$(PREFIX)/share/terminfo assets/kaiju.terminfo; fi
 
 uninstall:
-	rm -f $(DESTDIR)$(PREFIX)/bin/kaiju
+	rm -f $(DESTDIR)$(PREFIX)/bin/kaiju $(DESTDIR)$(PREFIX)/bin/kaijuclient
 	rm -f $(DESTDIR)$(PREFIX)/share/applications/$(ID).desktop
 	rm -f $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/$(ID).svg
+	rm -f $(DESTDIR)$(PREFIX)/share/terminfo/k/kaiju $(DESTDIR)$(PREFIX)/share/terminfo/k/kaiju-direct
 
 clean:
 	rm -rf build

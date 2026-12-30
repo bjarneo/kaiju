@@ -1,0 +1,279 @@
+/// Helpers for Kaiju App: command-line tokenization, template expansion, OSC 99 notifications,
+/// CSD hit-testing/rendering, URL/regex hint mode, Unicode input, and modal search editing.
+namespace kaiju
+
+/// Split a command string into argv tokens respecting single/double quotes and backslash escapes.
+pub fn split_argv(cmd: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let in_single = false
+    let in_double = false
+    let has_tok = false
+    let i: u64 = 0
+    let bytes: [u8] = cmd
+    while i < bytes.len() {
+        let b = bytes[i]
+        i += 1
+        if in_single {
+            if b == '\'' { in_single = false } else { cur.push_byte(b) }
+        } else if in_double {
+            if b == '"' { in_double = false }
+            else if b == '\\' && i < bytes.len() { cur.push_byte(bytes[i]); i += 1 }
+            else { cur.push_byte(b) }
+        } else {
+            if b == '\'' { in_single = true; has_tok = true }
+            else if b == '"' { in_double = true; has_tok = true }
+            else if b == '\\' && i < bytes.len() { cur.push_byte(bytes[i]); i += 1; has_tok = true }
+            else if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+                if has_tok { out.push(std.text.from_utf8_lossy(cur)); cur.clear(); has_tok = false }
+            } else {
+                cur.push_byte(b)
+                has_tok = true
+            }
+        }
+    }
+    if has_tok { out.push(std.text.from_utf8_lossy(cur)) }
+    out
+}
+
+/// Pack argv tokens into NUL-terminated bytes for `Sys.launch` / `Sys.pipe_cmd` / `Sys.notify_spawn`.
+pub fn pack_argv(args: Vec<str>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for a in args { out.push_str(a); out.push_byte(0) }
+    out
+}
+
+/// Expand `${placeholder}` variables in a command template and split into argv tokens.
+pub fn expand_template_argv(tmpl: str, vars: Vec<(str, str)>, action_tmpl: str, actions: Vec<(str, str)>) -> Vec<str> {
+    let tokens = split_argv(tmpl)
+    let out: Vec<str> = []
+    for tok in tokens {
+        if tok == "$${action-argument}" {
+            if !action_tmpl.is_empty() {
+                for (aname, alabel) in actions {
+                    for atok in split_argv(action_tmpl) {
+                        let s = atok.replace("$${action-name}", aname).replace("$${action-label}", alabel)
+                        out.push(s)
+                    }
+                }
+            }
+            continue
+        }
+        let s = tok.clone()
+        for (k, v) in vars { s = s.replace(k, v) }
+        out.push(s)
+    }
+    out
+}
+
+/// Active desktop notification tracked for OSC 99 activation/close/replace callbacks.
+pub struct ActiveNotify {
+    pub local_id: u32
+    pub osc_id: str
+    pub daemon_id: str
+    pub pane_id: u64
+    pub focus: bool
+    pub report_action: bool
+    pub report_close: bool
+    pub got_id: bool = false
+}
+
+/// Build `FontOpts` from `Config` and current display scale/DPI.
+pub fn build_font_opts(cfg: Config, scale: f32, dpi: f32) -> FontOpts {
+    let eff_dpi = if cfg.dpi_aware { dpi } else { 96.0 }
+    let eff_scale = if cfg.dpi_aware { 1.0 } else { scale }
+    FontOpts {
+        bold: cfg.font_bold.clone()
+        italic: cfg.font_italic.clone()
+        bold_italic: cfg.font_bold_italic.clone()
+        features: cfg.font_features.clone()
+        dpi: eff_dpi
+        scale: eff_scale
+        scale_filter: cfg.scaling_filter
+        ligatures: cfg.ligatures
+        letter_spacing: if cfg.letter_spacing.set { cfg.letter_spacing.pixels(eff_scale, eff_dpi) } else { 0.0 }
+        h_offset: if cfg.h_letter_offset.set { cfg.h_letter_offset.pixels(eff_scale, eff_dpi) } else { 0.0 }
+        v_offset: if cfg.v_letter_offset.set { cfg.v_letter_offset.pixels(eff_scale, eff_dpi) } else { 0.0 }
+        line_height_px: if cfg.line_height_abs.set { cfg.line_height_abs.pixels(eff_scale, eff_dpi) } else { 0.0 }
+        underline_offset: if cfg.underline_offset.set { cfg.underline_offset.pixels(eff_scale, eff_dpi) } else { 0.0 }
+        has_underline_offset: cfg.underline_offset.set
+        underline_thickness: if cfg.underline_thickness.set { cfg.underline_thickness.pixels(eff_scale, eff_dpi) } else { 0.0 }
+        has_underline_thickness: cfg.underline_thickness.set
+        strikeout_thickness: if cfg.strikeout_thickness.set { cfg.strikeout_thickness.pixels(eff_scale, eff_dpi) } else { 0.0 }
+        has_strikeout_thickness: cfg.strikeout_thickness.set
+        box_uses_font: cfg.box_uses_font
+        box_base_thickness: cfg.box_base_thickness
+        box_solid_shades: cfg.box_solid_shades
+    }
+}
+
+/// Compute font size in pixels respecting `dpi-aware`.
+pub fn effective_font_pixels(cfg: Config, zoom: f32, scale: f32, dpi: f32) -> f32 {
+    let pts = std.f32.clamp(cfg.size + zoom, 2.0, 200.0)
+    if cfg.dpi_aware { pts * dpi / 72.0 } else { pts * 96.0 / 72.0 * scale }
+}
+
+/// Compute the point delta for a single zoom step (+1 or -1) honoring `font-size-adjustment`.
+pub fn zoom_step(cfg: Config, cur_pts: f32, dir: f32, scale: f32, dpi: f32) -> f32 {
+    let adj = cfg.font_size_adjust
+    if adj.is_pct { return cur_pts * (adj.value / 100.0) * dir }
+    if adj.is_px {
+        let px_per_pt = if cfg.dpi_aware { dpi / 72.0 } else { 96.0 / 72.0 * scale }
+        return (adj.value / std.f32.max(px_per_pt, 0.1)) * dir
+    }
+    adj.value * dir
+}
+
+// ---- Search Box Line-Editing Helpers ----
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b >= 128
+}
+
+pub fn search_prev_char(s: str, cur: u64) -> u64 {
+    if cur == 0 { return 0 }
+    let at = std.num.min(cur, s.len())
+    s.prev_grapheme(at)
+}
+
+pub fn search_next_char(s: str, cur: u64) -> u64 {
+    let n = s.len()
+    if cur >= n { return n }
+    // Advance past one UTF-8 scalar + following combining/continuation bytes.
+    let i = cur + 1
+    while i < n && (s.byte(i) & 0xc0) == 0x80 { i += 1 }
+    i
+}
+
+pub fn search_prev_word(s: str, cur: u64) -> u64 {
+    let i = std.num.min(cur, s.len())
+    while i > 0 && !is_word_byte(s.byte(i - 1)) { i -= 1 }
+    while i > 0 && is_word_byte(s.byte(i - 1)) { i -= 1 }
+    i
+}
+
+pub fn search_next_word(s: str, cur: u64) -> u64 {
+    let n = s.len()
+    let i = std.num.min(cur, n)
+    while i < n && !is_word_byte(s.byte(i)) { i += 1 }
+    while i < n && is_word_byte(s.byte(i)) { i += 1 }
+    i
+}
+
+pub fn search_insert(s: str, cur: u64, ins: str) -> (str, u64) {
+    let at = std.num.min(cur, s.len())
+    let out = "${s[..at]}$ins${s[at..]}"
+    (out, at + ins.len())
+}
+
+pub fn search_delete_range(s: str, from: u64, to: u64) -> (str, u64) {
+    let a = std.num.min(from, s.len())
+    let b = std.num.min(to, s.len())
+    if a >= b { return (s.clone(), a) }
+    ("${s[..a]}${s[b..]}", a)
+}
+
+// ---- CSD Layout & Hit Testing ----
+
+pub const CSD_NONE: u32 = 0
+pub const CSD_TITLE: u32 = 1
+pub const CSD_MIN: u32 = 2
+pub const CSD_MAX: u32 = 3
+pub const CSD_CLOSE: u32 = 4
+// Wayland xdg_toplevel_resize_edge values: 1=top, 2=bottom, 4=left, 8=right (+ combos).
+pub const CSD_EDGE_BASE: u32 = 100
+
+pub fn csd_hit(x: f32, y: f32, w: u64, h: u64, title_h: u64, border: u64, btn_w: u64) -> u32 {
+    if title_h == 0 && border == 0 { return CSD_NONE }
+    let edge_hit = std.num.max(border, 5).to_f32()
+    let fw = w.to_f32()
+    let fh = h.to_f32()
+    let edge: u32 = 0
+    if border > 0 {
+        if y < edge_hit { edge |= 1 }
+        else if y >= fh - edge_hit { edge |= 2 }
+        if x < edge_hit { edge |= 4 }
+        else if x >= fw - edge_hit { edge |= 8 }
+        if edge != 0 { return CSD_EDGE_BASE + edge }
+    }
+    if title_h > 0 && y >= border.to_f32() && y < (border + title_h).to_f32() {
+        let right = (w.saturating_sub(border)).to_f32()
+        let bw = btn_w.to_f32()
+        if x >= right - bw { return CSD_CLOSE }
+        if x >= right - bw * 2.0 { return CSD_MAX }
+        if x >= right - bw * 3.0 { return CSD_MIN }
+        return CSD_TITLE
+    }
+    CSD_NONE
+}
+
+pub fn csd_edge_cursor(edge: u32) -> str {
+    match edge {
+        1 => "n-resize", 2 => "s-resize", 4 => "w-resize", 8 => "e-resize"
+        5 => "nw-resize", 9 => "ne-resize", 6 => "sw-resize", 10 => "se-resize"
+        _ => "default"
+    }
+}
+
+/// Pack env_set / env_unset pairs into NUL-separated bytes for `Sys.spawn_config`.
+pub fn pack_env_set(list: Vec<(str, str)>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for (k, v) in list { out.push_str("$k=$v"); out.push_byte(0) }
+    out
+}
+
+pub fn pack_env_unset(list: Vec<str>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for k in list { out.push_str(k); out.push_byte(0) }
+    out
+}
+
+/// Resolve any pending arbitrary XKB keysyms via `Sys.keysym` (if needed).
+pub fn resolve_key_sym_sys(name: str) -> u32 needs { Sys } {
+    let built = key_sym(name)
+    if built != 0 { return built }
+    Sys.keysym(name)
+}
+
+/// Resolve any deferred arbitrary XKB keysym bindings via libxkbcommon.
+pub fn resolve_xkb_keys(mut cfg: Config) needs { Host } {
+    if cfg.raw_keys.is_empty() { return }
+    let raw = std.mem.take(mut cfg.raw_keys)
+    for (mods, key_name, act_name) in raw {
+        let sym = Sys.keysym(key_name)
+        if sym == 0 { continue }
+        if parse_action(act_name) is .Some(action) {
+            cfg.keys.retain { old => old.mods != mods || old.sym != sym }
+            cfg.keys.push(Binding { mods, sym, action, name: act_name.clone() })
+        }
+    }
+}
+
+test "split_argv handles quotes, escapes, and UTF-8" {
+    let a = split_argv("sh -c \"cat - > /tmp/a b\" 'hello æøå 日本' x\\ y")
+    assert a.len() == 5
+    assert a[0] == "sh" && a[1] == "-c" && a[2] == "cat - > /tmp/a b" && a[3] == "hello æøå 日本" && a[4] == "x y"
+}
+
+test "expand_template_argv expands placeholders and actions" {
+    let argv = expand_template_argv(
+        "notify-send $${action-argument} -- $${title} $${body}",
+        [("$${title}", "Hi"), ("$${body}", "Done")],
+        "--action $${action-name}=$${action-label}",
+        [("default", "Activate"), ("1", "OK")]
+    )
+    assert argv.len() == 8
+    assert argv[0] == "notify-send" && argv[1] == "--action" && argv[2] == "default=Activate"
+    assert argv[3] == "--action" && argv[4] == "1=OK" && argv[5] == "--" && argv[6] == "Hi" && argv[7] == "Done"
+}
+
+test "search cursor word helpers" {
+    assert search_prev_word("hello world foo", 15) == 12
+    assert search_prev_word("hello world ", 12) == 6
+    assert search_next_word("hello world foo", 0) == 5
+    assert search_next_word("hello world foo", 5) == 11
+    let (s, c) = search_insert("hlo", 1, "el")
+    assert s == "hello" && c == 3
+    let (s2, c2) = search_delete_range("hello", 1, 4)
+    assert s2 == "ho" && c2 == 1
+}

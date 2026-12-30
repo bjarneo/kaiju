@@ -1,8 +1,37 @@
-/// The settings of the user, from `~/.config/kaiju/config`. Each line is `key = value`, and `#` starts a comment.
+/// The settings of the user, from `~/.config/kaiju/config`.
+/// Supports flat `key = value` lines as well as optional `[section]` INI headers and `include`.
 namespace kaiju
 
 @derive(Copy, Eq)
 pub enum When { Always, Auto, Never }
+
+/// A length value that may be in points, pixels (`px`), or percent (`%`).
+@derive(Copy)
+pub struct Length {
+    pub value: f32 = 0.0
+    pub is_px: bool = false
+    pub is_pct: bool = false
+    pub set: bool = false
+}
+
+pub fn Length.pixels(l: Length, scale: f32, dpi: f32) -> f32 {
+    if l.is_px { l.value * scale } else { l.value * dpi / 72.0 * scale }
+}
+
+pub fn parse_length(s: str) -> Option<Length> {
+    let v = s.trim()
+    if v.is_empty() { return .None }
+    if v.ends_with("px") {
+        let n = (std.num.parse_f64(v[..v.len() - 2].trim()) ?? return .None).to_f32()
+        return .Some(Length { value: n, is_px: true, set: true })
+    }
+    if v.ends_with("%") {
+        let n = (std.num.parse_f64(v[..v.len() - 1].trim()) ?? return .None).to_f32()
+        return .Some(Length { value: n, is_pct: true, set: true })
+    }
+    let n = (std.num.parse_f64(v) ?? return .None).to_f32()
+    .Some(Length { value: n, set: true })
+}
 
 /// What a key can do.
 pub enum Action {
@@ -38,24 +67,126 @@ pub enum Action {
     Zoom(f32)
     ZoomReset
     Fullscreen
+    Maximize
+    Minimize
+    Quit
     Scroll(i64)
+    ScrollHalfPage(i64)
     ScrollPage(i64)
     ScrollTop
     ScrollBottom
     Prompt(bool)
     Clear
     Help
+    ShowUrlsLaunch
+    ShowUrlsPersistent
+    ShowUrlsCopy
+    RegexLaunch(str)
+    RegexCopy(str)
+    PipeVisible(str)
+    PipeScrollback(str)
+    PipeSelected(str)
+    PipeCommandOutput(str)
+    UnicodeInput
+    ColorThemeDark
+    ColorThemeLight
+    ColorThemeToggle
     Text(str)
 }
 
 pub struct Binding { pub mods: u32, pub sym: u32, pub action: Action, pub name: str }
 
+@derive(Copy, Eq)
+pub enum SearchAction {
+    None
+    Cancel
+    Commit
+    FindPrev
+    FindNext
+    CursorLeft
+    CursorRight
+    CursorLeftWord
+    CursorRightWord
+    CursorHome
+    CursorEnd
+    DeletePrev
+    DeletePrevWord
+    DeleteNext
+    DeleteNextWord
+    DeleteToStart
+    DeleteToEnd
+    ExtendChar
+    ExtendBackChar
+    ExtendWord
+    ExtendBackWord
+    ExtendWhitespace
+    ExtendBackWhitespace
+    ExtendLineDown
+    ExtendLineUp
+    Paste
+    PastePrimary
+    UnicodeInput
+    ScrollPage(i64)
+    ScrollHalfPage(i64)
+    ScrollLine(i64)
+    ScrollTop
+    ScrollBottom
+}
+
+@derive(Copy)
+pub struct SearchBinding { pub mods: u32, pub sym: u32, pub action: SearchAction }
+
+pub enum MouseAction {
+    None
+    SelectBegin
+    SelectBeginBlock
+    SelectWord
+    SelectWordWhitespace
+    SelectQuote
+    SelectRow
+    SelectExtend
+    SelectExtendChar
+    PrimaryPaste
+    FontLarger
+    FontSmaller
+    ScrollUp
+    ScrollDown
+    Act(Action)
+}
+
+/// Mouse button numbers: 0=left, 1=middle, 2=right, 8=side, 9=extra, 64=wheel_up, 65=wheel_down, 66=wheel_left, 67=wheel_right.
+pub struct MouseBinding { pub mods: u32, pub button: u32, pub clicks: u32, pub action: MouseAction }
+
+pub struct RegexRule { pub name: str, pub pattern: str, pub launch: str }
+
+pub const DEFAULT_URL_REGEX: str = "(((https?://|mailto:|ftp://|file:|ssh:|ssh://|git://|tel:|magnet:|ipfs://|ipns://|gemini://|gopher://|news:)|www\\.)([0-9a-zA-Z:/?#@!$$&*+,;=.~_%^'\\-]+|\\([0-9a-zA-Z:/?#@!$$&'*+,;=.~_%^\\[\\]\\-]+\\)|\\[[0-9a-zA-Z:/?#@!$$&'*+,;=.~_%^()\\-]+\\])+)"
+
+pub const DEFAULT_NOTIFY_CMD: str = "notify-send --wait --app-name $${app-id} --icon $${app-id} --category $${category} --urgency $${urgency} --expire-time $${expire-time} --hint STRING:image-path:$${icon} --hint BOOLEAN:suppress-sound:$${muted} --hint STRING:sound-name:$${sound-name} --replace-id $${replace-id} $${action-argument} --print-id -- $${title} $${body}"
+
 pub struct Config {
     pub font: str = "monospace"
+    pub font_bold: str = ""
+    pub font_italic: str = ""
+    pub font_bold_italic: str = ""
+    pub font_features: str = ""
     /// The size of the font in points.
     pub size: f32 = 9.0
+    pub font_size_adjust: Length = Length { value: 1.0, set: true }
     pub line_height: f32 = 1.0
+    pub line_height_abs: Length = Length {}
+    pub letter_spacing: Length = Length {}
+    pub h_letter_offset: Length = Length {}
+    pub v_letter_offset: Length = Length {}
+    pub underline_offset: Length = Length {}
+    pub underline_thickness: Length = Length {}
+    pub strikeout_thickness: Length = Length {}
     pub ligatures: bool = true
+    pub dpi_aware: bool = false
+    pub box_uses_font: bool = false
+    pub box_base_thickness: f32 = 0.04
+    pub box_solid_shades: bool = true
+    pub scaling_filter: u32 = 4
+    pub font_monospace_warn: bool = true
     /// The space between the edge of the screen and the text: top, right, bottom and left.
     pub padding: [f32; 4] = [14.0; 4]
     /// The space between the edge of the window and the screen: top, right, bottom and left.
@@ -63,7 +194,24 @@ pub struct Config {
     /// Put the space that is left over on all sides of the text.
     pub balance: bool = true
     pub scrollback: u64 = 10000
+    pub scrollback_indicator_pos: u8 = 2
+    pub scrollback_indicator_fmt: str = ""
+    pub scrollback_indicator_fg: u32 = 0
+    pub scrollback_indicator_bg: u32 = 0
+    pub has_indicator_colors: bool = false
     pub theme: str = "omarchy"
+    pub theme_dark: str = ""
+    pub theme_light: str = ""
+    pub initial_color_theme: str = "dark"
+    pub has_theme_pair: bool = false
+    pub gamma_correct: bool = false
+    pub surface_depth: u32 = 0
+    pub alpha_mode: u8 = 0
+    pub bold_bright: u8 = 0
+    pub bold_bright_amount: f32 = 1.3
+    pub dim_blend_white: bool = false
+    pub dim_amount: f32 = 0.0
+    pub window_blur: bool = false
     pub shader: str = "none"
     pub glow: f32 = 1.0
     pub curve: f32 = 1.0
@@ -86,16 +234,103 @@ pub struct Config {
     /// The space between two panes.
     pub gap: f32 = 8.0
     pub cursor: CursorShape = .Block
+    pub cursor_unfocused: u8 = 1
     pub blink: bool = false
+    pub cursor_blink_rate: u64 = 500
+    pub cursor_beam_thickness: Length = Length {}
+    pub cursor_underline_thickness: Length = Length {}
     pub trail: bool = false
     pub copy_on_select: bool = false
+    pub selection_target: u8 = 1
+    pub selection_override_mods: u32 = SHIFT
+    pub word_delimiters: str = " \t'\"`|:;,()[]{}<>$│┃║"
     pub clipboard_read: bool = false
+    /// 0=disabled, 1=copy-enabled, 2=paste-enabled, 3=enabled
+    pub osc52: u8 = 1
+    pub hide_when_typing: bool = false
+    pub alt_scroll_mode: bool = true
+    pub touch_long_press_ms: u64 = 400
+    // Bell & Notifications
+    pub bell_system: bool = true
     pub bell_urgent: bool = true
+    pub bell_visual: bool = false
+    pub bell_notify: bool = false
+    pub bell_command: str = ""
+    pub bell_command_focused: bool = false
+    pub flash_color: u32 = 0x7f7f00
+    pub flash_alpha: f32 = 0.5
+    pub notify_command: str = DEFAULT_NOTIFY_CMD
+    pub notify_action_arg: str = "--action $${action-name}=$${action-label}"
+    pub notify_close_cmd: str = ""
+    pub notify_inhibit_focused: bool = true
+    // URL & Regex hints
+    pub url_launch: str = "xdg-open $${url}"
+    pub url_osc8_always: bool = false
+    pub url_style: u32 = 4
+    pub url_label_letters: str = "sadfjklewcmpgh"
+    pub url_regex: str = DEFAULT_URL_REGEX
+    pub url_toggle_sym: u32 = 't'
+    pub uppercase_regex_insert: bool = true
+    pub url_color: u32 = 0
+    pub jump_label_fg: u32 = 0
+    pub jump_label_bg: u32 = 0
+    pub has_jump_colors: bool = false
+    pub search_match_fg: u32 = 0
+    pub search_match_bg: u32 = 0
+    pub has_search_match_colors: bool = false
+    pub search_nomatch_fg: u32 = 0
+    pub search_nomatch_bg: u32 = 0
+    pub has_search_nomatch_colors: bool = false
+    // Windowing & CSD
+    pub csd_preferred: u32 = 0
+    pub csd_size: u64 = 26
+    pub csd_color: u32 = 0
+    pub has_csd_color: bool = false
+    pub csd_border_width: u64 = 0
+    pub csd_border_color: u32 = 0
+    pub has_csd_border_color: bool = false
+    pub csd_button_width: u64 = 26
+    pub csd_button_color: u32 = 0
+    pub has_csd_button_color: bool = false
+    pub csd_min_color: u32 = 0
+    pub has_csd_min_color: bool = false
+    pub csd_max_color: u32 = 0
+    pub has_csd_max_color: bool = false
+    pub csd_close_color: u32 = 0
+    pub has_csd_close_color: bool = false
+    pub csd_hide_maximized: bool = false
+    pub csd_dblclick_max: bool = true
+    pub initial_window_w: i32 = 0
+    pub initial_window_h: i32 = 0
+    pub initial_cols: u64 = 0
+    pub initial_rows: u64 = 0
+    pub initial_window_mode: u8 = 0
+    pub locked_title: bool = false
+    pub toplevel_tag: str = ""
+    pub resize_by_cells: bool = false
+    pub resize_keep_grid: bool = false
+    pub resize_delay_ms: u64 = 100
+    // Terminal & Shell
     pub scroll_speed: f32 = 0.95
     pub command: str = ""
+    pub term: str = "xterm-256color"
+    pub sixel: bool = true
+    pub grapheme_shaping: bool = true
+    pub grapheme_width: GraphemeWidth = .DoubleWidth
+    pub login_shell: bool = false
+    pub utmp_helper: str = "/usr/lib/utempter/utempter"
     /// Colors that replace the colors of the theme.
     pub fixed: Vec<(str, u32)>
+    pub fixed_dark: Vec<(str, u32)>
+    pub fixed_light: Vec<(str, u32)>
     pub keys: Vec<Binding>
+    pub raw_keys: Vec<(u32, str, str)>
+    pub search_keys: Vec<SearchBinding>
+    pub mouse_keys: Vec<MouseBinding>
+    pub regexes: Vec<RegexRule>
+    pub env_set: Vec<(str, str)>
+    pub env_unset: Vec<str>
+    pub includes: Vec<str>
     /// What is wrong in the file, one message for each line.
     pub problems: Vec<str>
 }
@@ -103,8 +338,10 @@ pub struct Config {
 /// The keys that work without a file.
 priv const KEYS: str = "ctrl+shift+c=copy
 ctrl+insert=copy
+XF86Copy=copy
 ctrl+shift+v=paste
-shift+insert=paste
+XF86Paste=paste
+shift+insert=paste-selection
 ctrl+shift+t=new-tab
 ctrl+tab=next-tab
 ctrl+shift+tab=previous-tab
@@ -138,6 +375,8 @@ ctrl+alt+shift+up=resize-up
 ctrl+alt+shift+down=resize-down
 ctrl+shift+n=new-window
 ctrl+shift+f=search
+ctrl+shift+y=show-urls-launch
+ctrl+shift+u=unicode-input
 ctrl+shift+s=shaders
 ctrl+shift+period=next-shader
 ctrl+shift+comma=previous-shader
@@ -147,17 +386,86 @@ ctrl+shift+o=transparent
 ctrl+shift+equal=font-larger
 ctrl+equal=font-larger
 ctrl+plus=font-larger
+ctrl+KP_Add=font-larger
 ctrl+minus=font-smaller
+ctrl+KP_Subtract=font-smaller
 ctrl+0=font-reset
+ctrl+KP_0=font-reset
 f11=fullscreen
 shift+page_up=scroll-page-up
+shift+KP_Page_Up=scroll-page-up
 shift+page_down=scroll-page-down
+shift+KP_Page_Down=scroll-page-down
 shift+home=scroll-top
 shift+end=scroll-bottom
 ctrl+shift+up=previous-prompt
 ctrl+shift+down=next-prompt
 ctrl+shift+k=clear
 ctrl+shift+f1=help"
+
+priv const SEARCH_KEYS: str = "escape=cancel
+ctrl+g=cancel
+ctrl+c=cancel
+enter=commit
+KP_Enter=commit
+ctrl+r=find-prev
+up=find-prev
+shift+enter=find-prev
+ctrl+s=find-next
+down=find-next
+left=cursor-left
+ctrl+b=cursor-left
+right=cursor-right
+ctrl+f=cursor-right
+ctrl+left=cursor-left-word
+alt+b=cursor-left-word
+ctrl+right=cursor-right-word
+alt+f=cursor-right-word
+home=cursor-home
+ctrl+a=cursor-home
+end=cursor-end
+ctrl+e=cursor-end
+backspace=delete-prev
+ctrl+backspace=delete-prev-word
+alt+backspace=delete-prev-word
+delete=delete-next
+ctrl+delete=delete-next-word
+alt+d=delete-next-word
+ctrl+u=delete-to-start
+ctrl+k=delete-to-end
+shift+right=extend-char
+shift+left=extend-backward-char
+ctrl+w=extend-to-word-boundary
+ctrl+shift+right=extend-to-word-boundary
+ctrl+shift+left=extend-backward-to-word-boundary
+ctrl+shift+w=extend-to-next-whitespace
+shift+down=extend-line-down
+shift+up=extend-line-up
+ctrl+v=clipboard-paste
+ctrl+shift+v=clipboard-paste
+ctrl+y=clipboard-paste
+XF86Paste=clipboard-paste
+shift+insert=primary-paste
+ctrl+shift+u=unicode-input
+shift+page_up=scrollback-up-page
+shift+page_down=scrollback-down-page
+shift+home=scrollback-home
+shift+end=scrollback-end"
+
+priv const MOUSE_KEYS: str = "BTN_LEFT=select-begin
+ctrl+BTN_LEFT=select-begin-block
+alt+BTN_LEFT=select-begin-block
+BTN_LEFT-2=select-word
+ctrl+BTN_LEFT-2=select-word-whitespace
+BTN_LEFT-3=select-quote
+BTN_LEFT-4=select-row
+BTN_RIGHT=select-extend
+ctrl+BTN_RIGHT=select-extend-character-wise
+BTN_MIDDLE=primary-paste
+BTN_WHEEL_BACK=scrollback-up-mouse
+BTN_WHEEL_FORWARD=scrollback-down-mouse
+ctrl+BTN_WHEEL_BACK=font-increase
+ctrl+BTN_WHEEL_FORWARD=font-decrease"
 
 /// The file that the first start writes. Each setting has its default value.
 pub const EXAMPLE: str = "# Settings of Kaiju. Remove the # in front of a line to change it.
@@ -210,7 +518,7 @@ pub const EXAMPLE: str = "# Settings of Kaiju. Remove the # in front of a line t
 # pane-gap = 8
 
 # ---- Cursor and mouse ----
-# block, beam or underline
+# block, beam, underline or hollow
 # cursor = block
 # cursor-blink = false
 # cursor-trail = false
@@ -225,42 +533,127 @@ pub const EXAMPLE: str = "# Settings of Kaiju. Remove the # in front of a line t
 "
 
 pub fn Config.new() -> Config {
-    let c = Config { fixed: [], keys: [], problems: [] }
+    let c = Config {
+        fixed: [], fixed_dark: [], fixed_light: [], keys: [], raw_keys: [], search_keys: [], mouse_keys: []
+        regexes: [], env_set: [], env_unset: [], includes: [], problems: []
+    }
     for line in KEYS.split("\n") {
         if parse_binding(line) is .Some(b) { c.keys.push(move b) }
+    }
+    for line in SEARCH_KEYS.split("\n") {
+        if parse_search_binding(line) is .Some(b) { c.search_keys.push(move b) }
+    }
+    for line in MOUSE_KEYS.split("\n") {
+        if parse_mouse_binding(line) is .Some(b) { c.mouse_keys.push(move b) }
     }
     c
 }
 
+/// Extract payload after `prefix:` or `prefix:[...]`.
+priv fn action_arg(name: str, prefix: str) -> Option<str> {
+    if !name.starts_with(prefix) { return .None }
+    let rest = name[prefix.len()..].trim()
+    if rest.starts_with("[") && rest.ends_with("]") && rest.len() >= 2 { return .Some(rest[1..rest.len() - 1].clone()) }
+    if rest.is_empty() { return .None }
+    .Some(rest)
+}
+
 pub fn parse_action(name: str) -> Option<Action> {
     if name.starts_with("text:") { return .Some(.Text(unescape(name[5..]))) }
+    if action_arg(name, "pipe-visible:") is .Some(cmd) { return .Some(.PipeVisible(cmd)) }
+    if action_arg(name, "pipe-scrollback:") is .Some(cmd) { return .Some(.PipeScrollback(cmd)) }
+    if action_arg(name, "pipe-selected:") is .Some(cmd) { return .Some(.PipeSelected(cmd)) }
+    if action_arg(name, "pipe-command-output:") is .Some(cmd) { return .Some(.PipeCommandOutput(cmd)) }
+    if action_arg(name, "regex-launch:") is .Some(rn) { return .Some(.RegexLaunch(rn)) }
+    if action_arg(name, "regex-copy:") is .Some(rn) { return .Some(.RegexCopy(rn)) }
     if name.starts_with("tab-") {
         let n = std.num.parse_u64(name[4..]) ?? 0
         return if n > 0 { .Some(.Tab(n - 1)) } else { .None }
     }
     .Some(match name {
-        "none" => .None, "copy" => .Copy, "paste" => .Paste, "paste-selection" => .PastePrimary
+        "none" | "noop" => .None
+        "copy" | "clipboard-copy" => .Copy
+        "paste" | "clipboard-paste" => .Paste
+        "paste-selection" | "primary-paste" => .PastePrimary
         "new-tab" => .NewTab, "close-tab" => .CloseTab, "next-tab" => .NextTab, "previous-tab" => .PreviousTab
-        "move-tab-left" => .MoveTab(-1), "move-tab-right" => .MoveTab(1), "new-window" => .NewWindow
+        "move-tab-left" => .MoveTab(-1), "move-tab-right" => .MoveTab(1), "new-window" | "spawn-terminal" => .NewWindow
         "new-pane" => .NewPane, "split-right" => .SplitRight, "split-down" => .SplitDown, "close-pane" => .ClosePane
         "focus-left" => .FocusPane(.Left), "focus-right" => .FocusPane(.Right), "focus-up" => .FocusPane(.Up), "focus-down" => .FocusPane(.Down)
         "resize-left" => .GrowPane(.Left), "resize-right" => .GrowPane(.Right), "resize-up" => .GrowPane(.Up), "resize-down" => .GrowPane(.Down)
         "swap-left" => .SwapPane(.Left), "swap-right" => .SwapPane(.Right), "swap-up" => .SwapPane(.Up), "swap-down" => .SwapPane(.Down)
         "zoom-pane" => .ZoomPane, "even-panes" => .EvenPanes
         "layouts" => .Layouts, "next-layout" => .NextLayout(1), "previous-layout" => .NextLayout(-1)
-        "search" => .Search, "shaders" => .Shaders, "next-shader" => .NextShader(1), "previous-shader" => .NextShader(-1)
+        "search" | "search-start" => .Search, "shaders" => .Shaders, "next-shader" => .NextShader(1), "previous-shader" => .NextShader(-1)
         "backgrounds" => .Backgrounds, "next-background" => .NextBackground(1), "previous-background" => .NextBackground(-1)
         "transparent" => .Transparent, "more-opaque" => .Opacity(0.05), "less-opaque" => .Opacity(-0.05)
-        "font-larger" => .Zoom(1.0), "font-smaller" => .Zoom(-1.0), "font-reset" => .ZoomReset, "fullscreen" => .Fullscreen
-        "scroll-up" => .Scroll(1), "scroll-down" => .Scroll(-1), "scroll-page-up" => .ScrollPage(1), "scroll-page-down" => .ScrollPage(-1)
-        "scroll-top" => .ScrollTop, "scroll-bottom" => .ScrollBottom, "previous-prompt" => .Prompt(true), "next-prompt" => .Prompt(false)
+        "font-larger" | "font-increase" => .Zoom(1.0), "font-smaller" | "font-decrease" => .Zoom(-1.0), "font-reset" => .ZoomReset
+        "fullscreen" => .Fullscreen, "maximize" => .Maximize, "minimize" => .Minimize, "quit" => .Quit
+        "scroll-up" | "scrollback-up-line" => .Scroll(1), "scroll-down" | "scrollback-down-line" => .Scroll(-1)
+        "scroll-half-page-up" | "scrollback-up-half-page" => .ScrollHalfPage(1)
+        "scroll-half-page-down" | "scrollback-down-half-page" => .ScrollHalfPage(-1)
+        "scroll-page-up" | "scrollback-up-page" => .ScrollPage(1), "scroll-page-down" | "scrollback-down-page" => .ScrollPage(-1)
+        "scroll-top" | "scrollback-home" => .ScrollTop, "scroll-bottom" | "scrollback-end" => .ScrollBottom
+        "previous-prompt" | "prompt-prev" => .Prompt(true), "next-prompt" | "prompt-next" => .Prompt(false)
         "clear" => .Clear, "help" => .Help
+        "show-urls-launch" => .ShowUrlsLaunch, "show-urls-persistent" => .ShowUrlsPersistent, "show-urls-copy" => .ShowUrlsCopy
+        "unicode-input" => .UnicodeInput
+        "color-theme-switch-dark" => .ColorThemeDark, "color-theme-switch-light" => .ColorThemeLight, "color-theme-toggle" => .ColorThemeToggle
         _ => return .None
     })
 }
 
+priv fn parse_search_action(name: str) -> Option<SearchAction> {
+    .Some(match name {
+        "none" => .None, "cancel" => .Cancel, "commit" => .Commit
+        "find-prev" => .FindPrev, "find-next" => .FindNext
+        "cursor-left" => .CursorLeft, "cursor-right" => .CursorRight
+        "cursor-left-word" => .CursorLeftWord, "cursor-right-word" => .CursorRightWord
+        "cursor-home" => .CursorHome, "cursor-end" => .CursorEnd
+        "delete-prev" => .DeletePrev, "delete-prev-word" => .DeletePrevWord
+        "delete-next" => .DeleteNext, "delete-next-word" => .DeleteNextWord
+        "delete-to-start" => .DeleteToStart, "delete-to-end" => .DeleteToEnd
+        "extend-char" => .ExtendChar, "extend-backward-char" => .ExtendBackChar
+        "extend-to-word-boundary" => .ExtendWord, "extend-backward-to-word-boundary" => .ExtendBackWord
+        "extend-to-next-whitespace" => .ExtendWhitespace, "extend-backward-to-next-whitespace" => .ExtendBackWhitespace
+        "extend-line-down" => .ExtendLineDown, "extend-line-up" => .ExtendLineUp
+        "clipboard-paste" | "paste" => .Paste, "primary-paste" => .PastePrimary
+        "unicode-input" => .UnicodeInput
+        "scrollback-up-page" | "scroll-page-up" => .ScrollPage(1)
+        "scrollback-down-page" | "scroll-page-down" => .ScrollPage(-1)
+        "scrollback-up-half-page" | "scroll-half-page-up" => .ScrollHalfPage(1)
+        "scrollback-down-half-page" | "scroll-half-page-down" => .ScrollHalfPage(-1)
+        "scrollback-up-line" | "scroll-up" => .ScrollLine(1)
+        "scrollback-down-line" | "scroll-down" => .ScrollLine(-1)
+        "scrollback-home" | "scroll-top" => .ScrollTop
+        "scrollback-end" | "scroll-bottom" => .ScrollBottom
+        _ => return .None
+    })
+}
+
+priv fn parse_mouse_action(name: str) -> Option<MouseAction> {
+    match name {
+        "none" => return .Some(.None)
+        "select-begin" => return .Some(.SelectBegin)
+        "select-begin-block" => return .Some(.SelectBeginBlock)
+        "select-word" => return .Some(.SelectWord)
+        "select-word-whitespace" => return .Some(.SelectWordWhitespace)
+        "select-quote" => return .Some(.SelectQuote)
+        "select-row" => return .Some(.SelectRow)
+        "select-extend" => return .Some(.SelectExtend)
+        "select-extend-character-wise" => return .Some(.SelectExtendChar)
+        "primary-paste" => return .Some(.PrimaryPaste)
+        "font-increase" | "font-larger" => return .Some(.FontLarger)
+        "font-decrease" | "font-smaller" => return .Some(.FontSmaller)
+        "scrollback-up-mouse" => return .Some(.ScrollUp)
+        "scrollback-down-mouse" => return .Some(.ScrollDown)
+        _ => {}
+    }
+    if parse_action(name) is .Some(a) { return .Some(.Act(a)) }
+    .None
+}
+
 /// Read `\n`, `\r`, `\t`, `\e`, `\\` and `\xNN`.
-priv fn unescape(s: str) -> str {
+pub fn unescape(s: str) -> str {
     let out: Vec<u8> = []
     let i: u64 = 0
     while i < s.len() {
@@ -276,51 +669,191 @@ priv fn unescape(s: str) -> str {
     std.text.from_utf8_lossy(out)
 }
 
-/// The XKB symbol of a key name.
-priv fn key_sym(name: str) -> u32 {
+/// Pure XKB keysym lookup for common names + single characters + keypad/XF86 symbols.
+pub fn key_sym(name: str) -> u32 {
     if name.char_count() == 1 { for c in name.chars() { return c + 0 } }
-    if name.starts_with("f") {
-        let n = std.num.parse_u64(name[1..]) ?? 0
-        if n >= 1 && n <= 24 { return 0xffbd + n.to_u32() }
+    let lo = name.lower()
+    if lo.starts_with("f") {
+        let n = std.num.parse_u64(lo[1..]) ?? 0
+        if n >= 1 && n <= 35 { return 0xffbd + n.to_u32() }
     }
-    match name {
-        "enter" => 0xff0d, "tab" => 0xff09, "escape" => 0xff1b, "backspace" => 0xff08, "space" => 32, "insert" => 0xff63, "delete" => 0xffff
-        "home" => 0xff50, "end" => 0xff57, "page_up" => 0xff55, "page_down" => 0xff56, "up" => 0xff52, "down" => 0xff54, "left" => 0xff51, "right" => 0xff53
-        "plus" => 43, "minus" => 45, "equal" => 61, "comma" => 44, "period" => 46, "slash" => 47, "backslash" => 92, "semicolon" => 59, "apostrophe" => 39
-        "bracket_left" => 91, "bracket_right" => 93, "grave" => 96
+    match lo {
+        "enter" | "return" => 0xff0d, "tab" => 0xff09, "iso_left_tab" => 0xfe20, "escape" => 0xff1b
+        "backspace" => 0xff08, "space" => 32, "insert" => 0xff63, "delete" => 0xffff, "print" => 0xff61
+        "pause" => 0xff13, "menu" => 0xff67, "home" => 0xff50, "end" => 0xff57
+        "page_up" | "prior" => 0xff55, "page_down" | "next" => 0xff56
+        "up" => 0xff52, "down" => 0xff54, "left" => 0xff51, "right" => 0xff53
+        "plus" => 43, "minus" => 45, "equal" => 61, "comma" => 44, "period" => 46, "slash" => 47, "backslash" => 92
+        "semicolon" => 59, "colon" => 58, "apostrophe" => 39, "quotedbl" => 34
+        "bracket_left" | "bracketleft" => 91, "bracket_right" | "bracketright" => 93
+        "braceleft" => 123, "braceright" => 125, "grave" => 96, "asciitilde" => 126, "underscore" => 95
+        "kp_0" => 0xffb0, "kp_1" => 0xffb1, "kp_2" => 0xffb2, "kp_3" => 0xffb3, "kp_4" => 0xffb4
+        "kp_5" => 0xffb5, "kp_6" => 0xffb6, "kp_7" => 0xffb7, "kp_8" => 0xffb8, "kp_9" => 0xffb9
+        "kp_add" => 0xffab, "kp_subtract" => 0xffad, "kp_multiply" => 0xffaa, "kp_divide" => 0xffaf
+        "kp_decimal" => 0xffae, "kp_enter" => 0xff8d, "kp_equal" => 0xffbd, "kp_space" => 0xff80
+        "kp_home" => 0xff95, "kp_left" => 0xff96, "kp_up" => 0xff97, "kp_right" => 0xff98, "kp_down" => 0xff99
+        "kp_page_up" | "kp_prior" => 0xff9a, "kp_page_down" | "kp_next" => 0xff9b, "kp_end" => 0xff9c
+        "kp_begin" => 0xff9d, "kp_insert" => 0xff9e, "kp_delete" => 0xff9f
+        "xf86copy" => 0x1008ff57, "xf86paste" => 0x1008ff6d, "xf86cut" => 0x1008ff58
+        "xf86search" => 0x1008ff1b, "xf86back" => 0x1008ff26, "xf86forward" => 0x1008ff27
         _ => 0
     }
+}
+
+/// Parse modifiers, known keysym, and raw key name from a combo like `ctrl+shift+t` or `Control+XF86AudioMute`.
+priv fn parse_combo_raw(combo: str) -> (u32, u32, str) {
+    let mods: u32 = 0
+    let sym: u32 = 0
+    let raw = ""
+    for part in combo.split("+") {
+        let word = part.trim()
+        let lo = word.lower()
+        match lo {
+            "ctrl" | "control" => { mods |= CTRL }
+            "shift" => { mods |= SHIFT }
+            "alt" | "mod1" => { mods |= ALT }
+            "super" | "mod4" | "logo" => { mods |= SUPER }
+            _ => {
+                sym = key_sym(word)
+                raw = word.clone()
+            }
+        }
+    }
+    (mods, sym, raw)
+}
+
+priv fn parse_combo(combo: str) -> (u32, u32) {
+    let (m, s, _) = parse_combo_raw(combo)
+    (m, s)
+}
+
+priv fn looks_like_xkb_name(s: str) -> bool {
+    if s.len() < 2 || s.len() > 64 { return false }
+    let bytes: [u8] = s
+    for b in bytes {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Parse modifier mask from strings like `Shift`, `Control+Mod1`, `none`.
+pub fn parse_mods(s: str) -> Option<u32> {
+    let lo = s.trim().lower()
+    if lo == "none" { return .Some(0) }
+    let m: u32 = 0
+    for part in lo.split("+") {
+        match part.trim() {
+            "ctrl" | "control" => { m |= CTRL }
+            "shift" => { m |= SHIFT }
+            "alt" | "mod1" => { m |= ALT }
+            "super" | "mod4" | "logo" => { m |= SUPER }
+            _ => return .None
+        }
+    }
+    .Some(m)
 }
 
 /// Read a key and its action, such as `ctrl+shift+t=new-tab`.
 pub fn parse_binding(line: str) -> Option<Binding> {
     let at = line.find_from("=", 1) ?? return .None
-    let mods: u32 = 0
-    let sym: u32 = 0
     let combo = line[..at].clone()
-    for part in combo.split("+") {
-        let word = part.trim().lower()
-        match word {
-            "ctrl" | "control" => { mods |= CTRL }
-            "shift" => { mods |= SHIFT }
-            "alt" => { mods |= ALT }
-            "super" => { mods |= SUPER }
-            _ => { sym = key_sym(word) }
-        }
-    }
+    let (mods, sym) = parse_combo(combo)
     let name = line[at + 1..].trim()
     if sym == 0 { return .None }
     if parse_action(name) is .Some(action) { return .Some(Binding { mods, sym, action, name }) }
     .None
 }
 
-priv fn yes_no(v: str) -> Option<bool> { match v { "true" | "yes" | "on" => .Some(true), "false" | "no" | "off" => .Some(false), _ => .None } }
+pub fn parse_search_binding(line: str) -> Option<SearchBinding> {
+    let at = line.find_from("=", 1) ?? return .None
+    let (mods, sym) = parse_combo(line[..at])
+    let name = line[at + 1..].trim()
+    if sym == 0 { return .None }
+    if parse_search_action(name) is .Some(action) { return .Some(SearchBinding { mods, sym, action }) }
+    .None
+}
 
-priv fn when(v: str) -> Option<When> { match v { "always" => .Some(.Always), "auto" => .Some(.Auto), "never" => .Some(.Never), _ => .None } }
+priv fn mouse_button_num(name: str) -> Option<u32> {
+    match name.upper() {
+        "BTN_LEFT" | "LEFT" => .Some(0)
+        "BTN_MIDDLE" | "MIDDLE" => .Some(1)
+        "BTN_RIGHT" | "RIGHT" => .Some(2)
+        "BTN_SIDE" | "SIDE" => .Some(8)
+        "BTN_EXTRA" | "EXTRA" => .Some(9)
+        "BTN_WHEEL_BACK" | "WHEEL_UP" => .Some(64)
+        "BTN_WHEEL_FORWARD" | "WHEEL_DOWN" => .Some(65)
+        "BTN_WHEEL_LEFT" | "WHEEL_LEFT" => .Some(66)
+        "BTN_WHEEL_RIGHT" | "WHEEL_RIGHT" => .Some(67)
+        _ => .None
+    }
+}
+
+/// Read a mouse binding such as `ctrl+BTN_LEFT-2=select-word-whitespace`.
+pub fn parse_mouse_binding(line: str) -> Option<MouseBinding> {
+    let at = line.find_from("=", 1) ?? return .None
+    let combo = line[..at].trim()
+    let act_name = line[at + 1..].trim()
+    let .Some(action) = parse_mouse_action(act_name) else { return .None }
+    let mods: u32 = 0
+    let btn: Option<u32> = .None
+    let clicks: u32 = 1
+    for part in combo.split("+") {
+        let word = part.trim()
+        let lo = word.lower()
+        match lo {
+            "ctrl" | "control" => { mods |= CTRL }
+            "shift" => { mods |= SHIFT }
+            "alt" | "mod1" => { mods |= ALT }
+            "super" | "mod4" | "logo" => { mods |= SUPER }
+            _ => {
+                let d = word.rfind("-") ?? word.len()
+                let bname = word.clone()
+                if d < word.len() {
+                    let n = std.num.parse_u64(word[d + 1..]) ?? 0
+                    if n > 0 {
+                        clicks = std.num.clamp(n, 1, 4).to_u32()
+                        bname = word[..d].clone()
+                    }
+                }
+                btn = mouse_button_num(bname)
+            }
+        }
+    }
+    let .Some(button) = btn else { return .None }
+    .Some(MouseBinding { mods, button, clicks, action })
+}
+
+priv fn yes_no(v: str) -> Option<bool> { match v.lower() { "true" | "yes" | "on" => .Some(true), "false" | "no" | "off" => .Some(false), _ => .None } }
+
+priv fn when(v: str) -> Option<When> { match v.lower() { "always" => .Some(.Always), "auto" => .Some(.Auto), "never" => .Some(.Never), _ => .None } }
 
 priv fn between(v: str, low: f32, high: f32) -> Option<f32> {
     let n = (std.num.parse_f64(v) ?? return .None).to_f32()
     if n >= low && n <= high { .Some(n) } else { .None }
+}
+
+priv fn parse_pair_u64(v: str) -> Option<(u64, u64)> {
+    let x = v.find("x") ?? v.find("X") ?? return .None
+    let a = std.num.parse_u64(v[..x].trim()) ?? return .None
+    let b = std.num.parse_u64(v[x + 1..].trim()) ?? return .None
+    .Some((a, b))
+}
+
+priv fn parse_color_pair(v: str) -> Option<(u32, u32)> {
+    let parts: Vec<str> = []
+    for p in v.split_whitespace() { parts.push(p.clone()) }
+    if parts.len() != 2 { return .None }
+    let a = parse_color(parts[0]) ?? return .None
+    let b = parse_color(parts[1]) ?? return .None
+    .Some((a, b))
+}
+
+priv fn parse_argb(v: str) -> Option<u32> {
+    let s = v.trim()
+    let from: u64 = if s.starts_with("#") { 1 } else { 0 }
+    if s.len() - from == 8 { return parse_color(s[from + 2..]) }
+    parse_color(s)
 }
 
 /// Read 1, 2 or 4 lengths in the order of CSS.
@@ -335,18 +868,326 @@ priv fn sides(v: str) -> Option<[f32; 4]> {
     }
 }
 
+priv fn parse_ul_style(v: str) -> Option<u32> {
+    match v.lower() {
+        "none" => .Some(0), "single" => .Some(1), "double" => .Some(2)
+        "curly" => .Some(3), "dotted" => .Some(4), "dashed" => .Some(5)
+        _ => .None
+    }
+}
+
+priv fn parse_scale_filter(v: str) -> Option<u32> {
+    match v.lower() {
+        "none" | "box" => .Some(0)
+        "nearest" => .Some(1)
+        "bilinear" | "linear" | "impulse" => .Some(0)
+        "cubic" | "bicubic" | "gaussian" => .Some(2)
+        "lanczos2" => .Some(3)
+        "lanczos3" | "lanczos3-stretched" => .Some(4)
+        _ => .None
+    }
+}
+
+priv fn Config.upsert_regex(mut c: Config, name: str, is_launch: bool, val: str) {
+    for i in 0..c.regexes.len() {
+        if c.regexes[i].name == name {
+            if is_launch { c.regexes[i].launch = val.clone() } else { c.regexes[i].pattern = val.clone() }
+            return
+        }
+    }
+    c.regexes.push(RegexRule {
+        name: name.clone()
+        pattern: if is_launch { "" } else { val.clone() }
+        launch: if is_launch { val.clone() } else { "" }
+    })
+}
+
+priv fn Config.set_key_binding(mut c: Config, move b: Binding) {
+    c.keys.retain { old => old.mods != b.mods || old.sym != b.sym }
+    c.keys.push(move b)
+}
+
+priv fn Config.set_search_binding(mut c: Config, move b: SearchBinding) {
+    c.search_keys.retain { old => old.mods != b.mods || old.sym != b.sym }
+    c.search_keys.push(move b)
+}
+
+priv fn Config.set_mouse_binding(mut c: Config, move b: MouseBinding) {
+    c.mouse_keys.retain { old => old.mods != b.mods || old.button != b.button || old.clicks != b.clicks }
+    c.mouse_keys.push(move b)
+}
+
+/// Set one key in an optional section (empty or `"main"` for default). Return false when invalid.
+pub fn Config.set_in(mut c: Config, section: str, key: str, v: str) -> bool {
+    if section == "environment" {
+        if v.is_empty() { c.env_unset.push(key.clone()) } else { c.env_set.push((key.clone(), v.clone())) }
+        return true
+    }
+    if section.starts_with("regex:") {
+        let rname = section[6..].trim()
+        if rname.is_empty() { return false }
+        if key == "regex" { c.upsert_regex(rname, false, v); return true }
+        if key == "launch" { c.upsert_regex(rname, true, v); return true }
+        return false
+    }
+    if section == "colors-dark" || section == "colors-light" || section == "colors" {
+        let dark = section != "colors-light"
+        if section == "colors-dark" || section == "colors-light" { c.has_theme_pair = true }
+        return c.set_color_entry(section, dark, key, v)
+    }
+    if section == "key-bindings" {
+        return c.set_foot_key_binding(key, v)
+    }
+    if section == "search-bindings" {
+        let .Some(act) = parse_search_action(key) else { return false }
+        if v == "none" { c.search_keys.retain { old => old.action != act }; return true }
+        let any = false
+        for combo in v.split_whitespace() {
+            let (mods, sym) = parse_combo(combo)
+            if sym != 0 { c.set_search_binding(SearchBinding { mods, sym, action: act }); any = true }
+        }
+        return any
+    }
+    if section == "url-bindings" {
+        if key == "toggle-url-visible" {
+            let (_, sym) = parse_combo(v)
+            if sym != 0 { c.url_toggle_sym = sym; return true }
+            return false
+        }
+        return key == "cancel"
+    }
+    if section == "text-bindings" {
+        let txt = unescape(key)
+        let any = false
+        for combo in v.split_whitespace() {
+            let (mods, sym) = parse_combo(combo)
+            if sym != 0 { c.set_key_binding(Binding { mods, sym, action: .Text(txt.clone()), name: "text:$key" }); any = true }
+        }
+        return any
+    }
+    if section == "mouse-bindings" {
+        if key == "selection-override-modifiers" {
+            if parse_mods(v) is .Some(m) { c.selection_override_mods = m; return true }
+            return false
+        }
+        let .Some(act) = parse_mouse_action(key) else { return false }
+        let any = false
+        for combo in v.split_whitespace() {
+            if parse_mouse_binding("$combo=$key") is .Some(mb) { c.set_mouse_binding(move mb); any = true }
+        }
+        return any
+    }
+    if section == "bell" {
+        return match key {
+            "system" => c.set("bell-system", v), "urgent" => c.set("bell-urgent", v)
+            "notify" => c.set("bell-notify", v), "visual" => c.set("bell-visual", v)
+            "command" => c.set("bell-command", v), "command-focused" => c.set("bell-command-focused", v)
+            _ => false
+        }
+    }
+    if section == "desktop-notifications" {
+        return match key {
+            "command" => c.set("notify-command", v), "command-action-argument" => c.set("notify-action-argument", v)
+            "close" => c.set("notify-close", v), "inhibit-when-focused" => c.set("notify-inhibit-when-focused", v)
+            _ => false
+        }
+    }
+    if section == "scrollback" {
+        return match key {
+            "lines" => c.set("scrollback", v), "multiplier" => c.set("scroll-speed", v)
+            "indicator-position" => c.set("scrollback-indicator-position", v)
+            "indicator-format" => c.set("scrollback-indicator-format", v)
+            _ => false
+        }
+    }
+    if section == "url" {
+        return match key {
+            "launch" => c.set("url-launch", v), "osc8-underline" => c.set("osc8-underline", v)
+            "style" => c.set("url-style", v), "label-letters" => c.set("url-label-letters", v)
+            "regex" => c.set("url-regex", v)
+            _ => false
+        }
+    }
+    if section == "cursor" {
+        return match key {
+            "style" => c.set("cursor", v), "unfocused-style" => c.set("cursor-unfocused", v)
+            "blink" => c.set("cursor-blink", v), "blink-rate" => c.set("cursor-blink-rate", v)
+            "beam-thickness" => c.set("cursor-beam-thickness", v)
+            "underline-thickness" => c.set("cursor-underline-thickness", v)
+            _ => false
+        }
+    }
+    if section == "mouse" {
+        return match key {
+            "hide-when-typing" => c.set("hide-when-typing", v)
+            "alternate-scroll-mode" => c.set("alternate-scroll-mode", v)
+            _ => false
+        }
+    }
+    if section == "touch" {
+        return if key == "long-press-delay" { c.set("touch-long-press-delay", v) } else { false }
+    }
+    if section == "csd" {
+        return c.set("csd-$key", v)
+    }
+    if section == "security" {
+        return if key == "osc52" { c.set("osc52", v) } else { false }
+    }
+    c.set(key, v)
+}
+
+priv fn Config.set_foot_key_binding(mut c: Config, action_key: str, val: str) -> bool {
+    let act_name = action_key.clone()
+    let combos_str = val.trim()
+    if combos_str.starts_with("[") {
+        let close = combos_str.find("]") ?? return false
+        let arg = combos_str[1..close].clone()
+        act_name = "$action_key:$arg"
+        combos_str = combos_str[close + 1..].trim()
+    }
+    if combos_str == "none" {
+        if parse_action(act_name) is .Some(_) {
+            c.keys.retain { old => old.name != act_name }
+            return true
+        }
+        return false
+    }
+    let any = false
+    for combo in combos_str.split_whitespace() {
+        if parse_binding("$combo=$act_name") is .Some(b) { c.set_key_binding(move b); any = true }
+        else if parse_action(act_name) is .Some(_) {
+            let (mods, sym, raw) = parse_combo_raw(combo)
+            if sym == 0 && looks_like_xkb_name(raw) { c.raw_keys.push((mods, raw, act_name.clone())); any = true }
+        }
+    }
+    any
+}
+
+priv fn Config.set_color_entry(mut c: Config, section: str, dark: bool, key: str, v: str) -> bool {
+    match key {
+        "alpha" => if between(v, 0.0, 1.0) is .Some(n) { c.opacity = n; return true } else { return false }
+        "alpha-mode" => return c.set("alpha-mode", v)
+        "blur" => return c.set("window-blur", v)
+        "dim-blend-towards" => return c.set("dim-blend-towards", v)
+        "flash" => if parse_color(v) is .Some(rgb) { c.flash_color = rgb; return true } else { return false }
+        "flash-alpha" => if between(v, 0.0, 1.0) is .Some(n) { c.flash_alpha = n; return true } else { return false }
+        "urls" => if parse_color(v) is .Some(rgb) { c.url_color = rgb; return true } else { return false }
+        "jump-labels" => if parse_color_pair(v) is .Some((fg, bg)) { c.jump_label_fg = fg; c.jump_label_bg = bg; c.has_jump_colors = true; return true } else { return false }
+        "scrollback-indicator" => if parse_color_pair(v) is .Some((fg, bg)) { c.scrollback_indicator_fg = fg; c.scrollback_indicator_bg = bg; c.has_indicator_colors = true; return true } else { return false }
+        "search-box-match" => if parse_color_pair(v) is .Some((fg, bg)) { c.search_match_fg = fg; c.search_match_bg = bg; c.has_search_match_colors = true; return true } else { return false }
+        "search-box-no-match" => if parse_color_pair(v) is .Some((fg, bg)) { c.search_nomatch_fg = fg; c.search_nomatch_bg = bg; c.has_search_nomatch_colors = true; return true } else { return false }
+        "cursor" => {
+            if parse_color_pair(v) is .Some((fg, bg)) {
+                if section == "colors-light" { c.fixed_light.push(("cursor-text", fg)); c.fixed_light.push(("cursor-color", bg)) }
+                else if section == "colors-dark" { c.fixed_dark.push(("cursor-text", fg)); c.fixed_dark.push(("cursor-color", bg)) }
+                else { c.fixed.push(("cursor-text", fg)); c.fixed.push(("cursor-color", bg)) }
+                return true
+            }
+            return false
+        }
+        _ => {}
+    }
+    let mapped = key.clone()
+    if key.starts_with("regular") {
+        let n = std.num.parse_u64(key[7..]) ?? 99
+        if n < 8 { mapped = "palette $n" } else { return false }
+    } else if key.starts_with("bright") {
+        let n = std.num.parse_u64(key[6..]) ?? 99
+        if n < 8 { mapped = "palette ${n + 8}" } else { return false }
+    } else if (std.num.parse_u64(key) ?? 999) < 256 {
+        let n = std.num.parse_u64(key) ?? 999
+        mapped = "palette $n"
+    } else if key.starts_with("dim") {
+        let n = std.num.parse_u64(key[3..]) ?? 99
+        if n >= 8 { return false }
+    } else if key.starts_with("sixel") {
+        let n = std.num.parse_u64(key[5..]) ?? 99
+        if n >= 16 { return false }
+    } else if key != "foreground" && key != "background" && key != "selection-foreground" && key != "selection-background" && key != "cursor-color" && key != "cursor-text" {
+        return false
+    }
+    let .Some(rgb) = parse_color(v) else { return false }
+    if section == "colors-light" { c.fixed_light.push((mapped, rgb)) }
+    else if section == "colors-dark" { c.fixed_dark.push((mapped, rgb)) }
+    else { c.fixed.push((mapped, rgb)) }
+    true
+}
+
 /// Set one key. Return false when the key or the value is not valid.
 pub fn Config.set(mut c: Config, key: str, v: str) -> bool {
+    // Support `section.key` override format (e.g. `-o bell.visual=yes`).
+    let dot = key.find(".") ?? key.len()
+    if dot < key.len() {
+        let sec = key[..dot].clone()
+        let sub = key[dot + 1..].clone()
+        if sec.starts_with("regex:") || sec == "main" || sec == "bell" || sec == "desktop-notifications" || sec == "scrollback" || sec == "url" || sec == "cursor" || sec == "mouse" || sec == "touch" || sec == "csd" || sec == "security" || sec == "colors-dark" || sec == "colors-light" || sec == "colors" || sec == "environment" || sec == "tweak" {
+            return c.set_in(sec, sub, v)
+        }
+    }
     match key {
+        // Fonts & Typography
         "font" | "font-family" => { c.font = v.clone(); !v.is_empty() }
+        "font-bold" => { c.font_bold = v.clone(); true }
+        "font-italic" => { c.font_italic = v.clone(); true }
+        "font-bold-italic" => { c.font_bold_italic = v.clone(); true }
+        "font-features" => { c.font_features = v.clone(); true }
         "font-size" => if between(v, 2.0, 200.0) is .Some(n) { c.size = n; true } else { false }
-        "line-height" => if between(v, 0.5, 3.0) is .Some(n) { c.line_height = n; true } else { false }
+        "font-size-adjustment" => if parse_length(v) is .Some(l) { if l.value > 0.0 { c.font_size_adjust = l; true } else { false } } else { false }
+        "line-height" => {
+            if v.ends_with("px") {
+                if parse_length(v) is .Some(l) { if l.value >= 4.0 && l.value <= 400.0 { c.line_height_abs = l; return true } }
+                return false
+            }
+            if between(v, 0.5, 3.0) is .Some(n) { c.line_height = n; c.line_height_abs = Length {}; true }
+            else if between(v, 4.0, 400.0) is .Some(n) { c.line_height_abs = Length { value: n, set: true }; true }
+            else { false }
+        }
+        "letter-spacing" => if parse_length(v) is .Some(l) { c.letter_spacing = l; true } else { false }
+        "horizontal-letter-offset" => if parse_length(v) is .Some(l) { c.h_letter_offset = l; true } else { false }
+        "vertical-letter-offset" => if parse_length(v) is .Some(l) { c.v_letter_offset = l; true } else { false }
+        "underline-offset" => if parse_length(v) is .Some(l) { c.underline_offset = l; true } else { false }
+        "underline-thickness" => if parse_length(v) is .Some(l) { c.underline_thickness = l; true } else { false }
+        "strikeout-thickness" => if parse_length(v) is .Some(l) { c.strikeout_thickness = l; true } else { false }
         "ligatures" => if yes_no(v) is .Some(b) { c.ligatures = b; true } else { false }
+        "dpi-aware" => if yes_no(v) is .Some(b) { c.dpi_aware = b; true } else { false }
+        "box-drawings-uses-font-glyphs" => if yes_no(v) is .Some(b) { c.box_uses_font = b; true } else { false }
+        "box-drawing-base-thickness" => if between(v, 0.005, 1.0) is .Some(n) { c.box_base_thickness = n; true } else { false }
+        "box-drawing-solid-shades" => if yes_no(v) is .Some(b) { c.box_solid_shades = b; true } else { false }
+        "scaling-filter" => if parse_scale_filter(v) is .Some(f) { c.scaling_filter = f; true } else { false }
+        "font-monospace-warn" => if yes_no(v) is .Some(b) { c.font_monospace_warn = b; true } else { false }
+        // Space
         "padding" => if sides(v) is .Some(s) { c.padding = s; true } else { false }
+        "pad" => {
+            let parts: Vec<str> = []
+            for p in v.split_whitespace() { parts.push(p.clone()) }
+            if parts.is_empty() { return false }
+            let nums: Vec<f32> = []
+            for p in parts[0].split("x") { if between(p, 0.0, 500.0) is .Some(n) { nums.push(n) } else { return false } }
+            if nums.len() == 2 { c.padding = [nums[1], nums[0], nums[1], nums[0]] }
+            else if nums.len() == 4 { c.padding = [nums[1], nums[2], nums[3], nums[0]] }
+            else { return false }
+            if parts.len() >= 2 { c.balance = parts[1].starts_with("center") }
+            true
+        }
         "margin" => if sides(v) is .Some(s) { c.margin = s; true } else { false }
         "padding-balance" => if yes_no(v) is .Some(b) { c.balance = b; true } else { false }
+        // Scrollback
         "scrollback" => if between(v, 0.0, 1_000_000.0) is .Some(n) { c.scrollback = n.to_u64(); true } else { false }
+        "scrollback-indicator-position" => match v.lower() { "none" => { c.scrollback_indicator_pos = 0; true }, "fixed" => { c.scrollback_indicator_pos = 1; true }, "relative" => { c.scrollback_indicator_pos = 2; true }, _ => false }
+        "scrollback-indicator-format" => { c.scrollback_indicator_fmt = v.clone(); true }
+        // Theme, colors & rendering
         "theme" => { c.theme = v.clone(); true }
+        "theme-dark" => { c.theme_dark = v.clone(); c.has_theme_pair = true; true }
+        "theme-light" => { c.theme_light = v.clone(); c.has_theme_pair = true; true }
+        "initial-color-theme" => { let lo = v.lower(); if lo == "dark" || lo == "light" { c.initial_color_theme = lo; true } else { false } }
+        "gamma-correct-blending" => if yes_no(v) is .Some(b) { c.gamma_correct = b; true } else { false }
+        "surface-bit-depth" => match v.lower() { "auto" => { c.surface_depth = 0; true }, "8-bit" | "8" => { c.surface_depth = 8; true }, "10-bit" | "10" => { c.surface_depth = 10; true }, "16-bit" | "16" => { c.surface_depth = 16; true }, _ => false }
+        "alpha-mode" => match v.lower() { "default" => { c.alpha_mode = 0; true }, "matching" => { c.alpha_mode = 1; true }, "all" => { c.alpha_mode = 2; true }, _ => false }
+        "bold-text-in-bright" => match v.lower() { "no" | "false" | "off" => { c.bold_bright = 0; true }, "yes" | "true" | "on" => { c.bold_bright = 1; true }, "palette-based" => { c.bold_bright = 2; true }, _ => false }
+        "bold-text-in-bright-amount" => if between(v, 1.0, 4.0) is .Some(n) { c.bold_bright_amount = n; true } else { false }
+        "dim-blend-towards" => match v.lower() { "black" => { c.dim_blend_white = false; true }, "white" => { c.dim_blend_white = true; true }, _ => false }
+        "dim-amount" => if between(v, 0.0, 10.0) is .Some(n) { c.dim_amount = n; true } else { false }
+        "blur" | "window-blur" => if yes_no(v) is .Some(b) { c.window_blur = b; true } else { false }
         "shader" => { c.shader = v.clone(); true }
         "shader-glow" => if between(v, 0.0, 3.0) is .Some(n) { c.glow = n; true } else { false }
         "shader-curve" => if between(v, 0.0, 3.0) is .Some(n) { c.curve = n; true } else { false }
@@ -354,32 +1195,131 @@ pub fn Config.set(mut c: Config, key: str, v: str) -> bool {
         "shader-noise" => if between(v, 0.0, 3.0) is .Some(n) { c.noise = n; true } else { false }
         "animation" => if when(v) is .Some(w) { c.animation = w; true } else { false }
         "animation-fps" => if between(v, 1.0, 240.0) is .Some(n) { c.fps = n; true } else { false }
-        "opacity" => if between(v, 0.0, 1.0) is .Some(n) { c.opacity = n; true } else { false }
+        "opacity" | "alpha" => if between(v, 0.0, 1.0) is .Some(n) { c.opacity = n; true } else { false }
         "transparent-opacity" => if between(v, 0.0, 1.0) is .Some(n) { c.transparent = n; true } else { false }
         "background-image" => { c.background = v.clone(); true }
         "background-dim" => if between(v, 0.0, 1.0) is .Some(n) { c.dim = n; true } else { false }
         "background-blur" => if between(v, 0.0, 8.0) is .Some(n) { c.blur = n; true } else { false }
+        // Tabs & Panes
         "tabs" => if when(v) is .Some(w) { c.tabs = w; true } else { false }
         "tab-position" => { c.tabs_bottom = v == "bottom"; v == "bottom" || v == "top" }
         "tab-numbers" => { c.kanji = v == "kanji"; v == "kanji" || v == "latin" }
         "layout" => { c.layout = v.clone(); v == "none" || preset(v) is .Some(_) }
         "pane-gap" => if between(v, 0.0, 200.0) is .Some(n) { c.gap = n; true } else { false }
-        "cursor" => { c.cursor = match v { "bar" => .Bar, "underline" => .Underline, _ => .Block }; v == "block" || v == "bar" || v == "underline" }
-        "cursor-blink" => if yes_no(v) is .Some(b) { c.blink = b; true } else { false }
-        "cursor-trail" => if yes_no(v) is .Some(b) { c.trail = b; true } else { false }
-        "copy-on-select" => if yes_no(v) is .Some(b) { c.copy_on_select = b; true } else { false }
-        "clipboard-read" => if yes_no(v) is .Some(b) { c.clipboard_read = b; true } else { false }
-        "bell-urgent" => if yes_no(v) is .Some(b) { c.bell_urgent = b; true } else { false }
-        "scroll-speed" => if between(v, 0.05, 20.0) is .Some(n) { c.scroll_speed = n; true } else { false }
-        "command" => { c.command = v.clone(); true }
-        "key" => {
-            if parse_binding(v) is .Some(b) {
-                c.keys.retain { old => old.mods != b.mods || old.sym != b.sym }
-                c.keys.push(move b)
-                true
-            } else { false }
+        // Cursor & Mouse
+        "cursor" => {
+            let lo = v.lower()
+            c.cursor = match lo { "bar" | "beam" => .Bar, "underline" => .Underline, "hollow" => .Hollow, _ => .Block }
+            lo == "block" || lo == "bar" || lo == "beam" || lo == "underline" || lo == "hollow"
         }
-        "palette" | "foreground" | "background" | "cursor-color" | "selection-foreground" | "selection-background" => {
+        "cursor-unfocused" => match v.lower() { "unchanged" => { c.cursor_unfocused = 0; true }, "hollow" => { c.cursor_unfocused = 1; true }, "none" => { c.cursor_unfocused = 2; true }, _ => false }
+        "cursor-blink" => if yes_no(v) is .Some(b) { c.blink = b; true } else { false }
+        "cursor-blink-rate" => if between(v, 50.0, 10000.0) is .Some(n) { c.cursor_blink_rate = n.to_u64(); true } else { false }
+        "cursor-beam-thickness" => if parse_length(v) is .Some(l) { c.cursor_beam_thickness = l; true } else { false }
+        "cursor-underline-thickness" => if parse_length(v) is .Some(l) { c.cursor_underline_thickness = l; true } else { false }
+        "cursor-trail" => if yes_no(v) is .Some(b) { c.trail = b; true } else { false }
+        "copy-on-select" => if yes_no(v) is .Some(b) { c.copy_on_select = b; if b { c.selection_target = 3 } else if c.selection_target == 3 { c.selection_target = 1 }; true } else { false }
+        "selection-target" => match v.lower() {
+            "none" => { c.selection_target = 0; c.copy_on_select = false; true }
+            "primary" => { c.selection_target = 1; c.copy_on_select = false; true }
+            "clipboard" => { c.selection_target = 2; c.copy_on_select = true; true }
+            "both" => { c.selection_target = 3; c.copy_on_select = true; true }
+            _ => false
+        }
+        "selection-override-modifiers" => if parse_mods(v) is .Some(m) { c.selection_override_mods = m; true } else { false }
+        "word-delimiters" => { c.word_delimiters = " \t$v"; true }
+        "clipboard-read" => if yes_no(v) is .Some(b) { c.clipboard_read = b; c.osc52 = if b { 3 } else { 1 }; true } else { false }
+        "osc52" => match v.lower() {
+            "disabled" => { c.osc52 = 0; c.clipboard_read = false; true }
+            "copy-enabled" => { c.osc52 = 1; c.clipboard_read = false; true }
+            "paste-enabled" => { c.osc52 = 2; c.clipboard_read = true; true }
+            "enabled" => { c.osc52 = 3; c.clipboard_read = true; true }
+            _ => false
+        }
+        "hide-when-typing" => if yes_no(v) is .Some(b) { c.hide_when_typing = b; true } else { false }
+        "alternate-scroll-mode" => if yes_no(v) is .Some(b) { c.alt_scroll_mode = b; true } else { false }
+        "touch-long-press-delay" => if between(v, 50.0, 5000.0) is .Some(n) { c.touch_long_press_ms = n.to_u64(); true } else { false }
+        // Bell & Notifications
+        "bell-system" => if yes_no(v) is .Some(b) { c.bell_system = b; true } else { false }
+        "bell-urgent" => if yes_no(v) is .Some(b) { c.bell_urgent = b; true } else { false }
+        "bell-visual" => if yes_no(v) is .Some(b) { c.bell_visual = b; true } else { false }
+        "bell-notify" => if yes_no(v) is .Some(b) { c.bell_notify = b; true } else { false }
+        "bell-command" => { c.bell_command = if v == "none" { "" } else { v.clone() }; true }
+        "bell-command-focused" => if yes_no(v) is .Some(b) { c.bell_command_focused = b; true } else { false }
+        "flash-color" => if parse_color(v) is .Some(rgb) { c.flash_color = rgb; true } else { false }
+        "flash-alpha" => if between(v, 0.0, 1.0) is .Some(n) { c.flash_alpha = n; true } else { false }
+        "notify-command" => { c.notify_command = v.clone(); true }
+        "notify-action-argument" => { c.notify_action_arg = v.clone(); true }
+        "notify-close" => { c.notify_close_cmd = v.clone(); true }
+        "notify-inhibit-when-focused" => if yes_no(v) is .Some(b) { c.notify_inhibit_focused = b; true } else { false }
+        // URL & Regex
+        "url-launch" => { c.url_launch = v.clone(); !v.is_empty() }
+        "osc8-underline" => match v.lower() { "url-mode" => { c.url_osc8_always = false; true }, "always" => { c.url_osc8_always = true; true }, _ => false }
+        "url-style" => if parse_ul_style(v) is .Some(s) { c.url_style = s; true } else { false }
+        "url-label-letters" => { if v.char_count() >= 2 { c.url_label_letters = v.clone(); true } else { false } }
+        "url-regex" => { c.url_regex = v.clone(); !v.is_empty() }
+        "uppercase-regex-insert" => if yes_no(v) is .Some(b) { c.uppercase_regex_insert = b; true } else { false }
+        "url-color" => if parse_color(v) is .Some(rgb) { c.url_color = rgb; true } else { false }
+        // Windowing & CSD
+        "csd-preferred" => match v.lower() { "server" => { c.csd_preferred = 0; true }, "client" => { c.csd_preferred = 1; true }, "none" => { c.csd_preferred = 2; true }, _ => false }
+        "csd-size" => if between(v, 0.0, 200.0) is .Some(n) { c.csd_size = n.to_u64(); true } else { false }
+        "csd-color" => if parse_argb(v) is .Some(rgb) { c.csd_color = rgb; c.has_csd_color = true; true } else { false }
+        "csd-border-width" => if between(v, 0.0, 64.0) is .Some(n) { c.csd_border_width = n.to_u64(); true } else { false }
+        "csd-border-color" => if parse_argb(v) is .Some(rgb) { c.csd_border_color = rgb; c.has_csd_border_color = true; true } else { false }
+        "csd-button-width" => if between(v, 4.0, 128.0) is .Some(n) { c.csd_button_width = n.to_u64(); true } else { false }
+        "csd-button-color" => if parse_argb(v) is .Some(rgb) { c.csd_button_color = rgb; c.has_csd_button_color = true; true } else { false }
+        "csd-button-minimize-color" => if parse_argb(v) is .Some(rgb) { c.csd_min_color = rgb; c.has_csd_min_color = true; true } else { false }
+        "csd-button-maximize-color" => if parse_argb(v) is .Some(rgb) { c.csd_max_color = rgb; c.has_csd_max_color = true; true } else { false }
+        "csd-button-close-color" => if parse_argb(v) is .Some(rgb) { c.csd_close_color = rgb; c.has_csd_close_color = true; true } else { false }
+        "csd-hide-when-maximized" => if yes_no(v) is .Some(b) { c.csd_hide_maximized = b; true } else { false }
+        "csd-double-click-to-maximize" => if yes_no(v) is .Some(b) { c.csd_dblclick_max = b; true } else { false }
+        "initial-window-size-pixels" => if parse_pair_u64(v) is .Some((w, h)) { if w >= 64 && h >= 64 { c.initial_window_w = w.to_i32(); c.initial_window_h = h.to_i32(); c.initial_cols = 0; c.initial_rows = 0; true } else { false } } else { false }
+        "initial-window-size-chars" => if parse_pair_u64(v) is .Some((cols, rows)) { if cols >= 2 && rows >= 1 { c.initial_cols = cols; c.initial_rows = rows; c.initial_window_w = 0; c.initial_window_h = 0; true } else { false } } else { false }
+        "initial-window-mode" => match v.lower() { "windowed" => { c.initial_window_mode = 0; true }, "maximized" => { c.initial_window_mode = 1; true }, "fullscreen" => { c.initial_window_mode = 2; true }, _ => false }
+        "locked-title" => if yes_no(v) is .Some(b) { c.locked_title = b; true } else { false }
+        "toplevel-tag" => { c.toplevel_tag = v.clone(); true }
+        "resize-by-cells" => if yes_no(v) is .Some(b) { c.resize_by_cells = b; true } else { false }
+        "resize-keep-grid" => if yes_no(v) is .Some(b) { c.resize_keep_grid = b; true } else { false }
+        "resize-delay-ms" => if between(v, 0.0, 2000.0) is .Some(n) { c.resize_delay_ms = n.to_u64(); true } else { false }
+        // Terminal, Shell & Environment
+        "scroll-speed" => if between(v, 0.05, 20.0) is .Some(n) { c.scroll_speed = n; true } else { false }
+        "command" | "shell" => { c.command = v.clone(); true }
+        "term" => { c.term = v.clone(); !v.is_empty() }
+        "sixel" => if yes_no(v) is .Some(b) { c.sixel = b; true } else { false }
+        "grapheme-shaping" => if yes_no(v) is .Some(b) { c.grapheme_shaping = b; true } else { false }
+        "grapheme-width-method" => match v.lower() {
+            "double-width" => { c.grapheme_width = .DoubleWidth; true }
+            "wcswidth" => { c.grapheme_width = .WcsWidth; true }
+            "max" => { c.grapheme_width = .Max; true }
+            _ => false
+        }
+        "login-shell" => if yes_no(v) is .Some(b) { c.login_shell = b; true } else { false }
+        "utmp-helper" => { c.utmp_helper = v.clone(); true }
+        "include" => { if !v.is_empty() { c.includes.push(v.clone()); true } else { false } }
+        "env" => {
+            let at = v.find("=") ?? return false
+            if at == 0 { return false }
+            c.env_set.push((v[..at].trim(), v[at + 1..].clone()))
+            true
+        }
+        "unset-env" => { if !v.is_empty() { c.env_unset.push(v.clone()); true } else { false } }
+        "key" => {
+            if parse_binding(v) is .Some(b) { c.set_key_binding(move b); true }
+            else {
+                let at = v.find_from("=", 1) ?? return false
+                let act = v[at + 1..].trim()
+                if parse_action(act) is .None { return false }
+                let (mods, sym, raw) = parse_combo_raw(v[..at])
+                if sym == 0 && looks_like_xkb_name(raw) { c.raw_keys.push((mods, raw, act)); true } else { false }
+            }
+        }
+        "search-key" => {
+            if parse_search_binding(v) is .Some(b) { c.set_search_binding(move b); true } else { false }
+        }
+        "mouse-key" => {
+            if parse_mouse_binding(v) is .Some(b) { c.set_mouse_binding(move b); true } else { false }
+        }
+        "palette" | "foreground" | "background" | "cursor-color" | "cursor-text" | "selection-foreground" | "selection-background" => {
             let name = key.clone()
             let value = v.clone()
             if key == "palette" {
@@ -389,21 +1329,36 @@ pub fn Config.set(mut c: Config, key: str, v: str) -> bool {
             }
             if parse_color(value) is .Some(rgb) { c.fixed.push((name, rgb)); true } else { false }
         }
-        _ => false
+        _ => {
+            if key.starts_with("dim") {
+                let idx = std.num.parse_u64(key[3..]) ?? 99
+                if idx < 8 { if parse_color(v) is .Some(rgb) { c.fixed.push((key.clone(), rgb)); return true } }
+            } else if key.starts_with("sixel") {
+                let idx = std.num.parse_u64(key[5..]) ?? 99
+                if idx < 16 { if parse_color(v) is .Some(rgb) { c.fixed.push((key.clone(), rgb)); return true } }
+            }
+            false
+        }
     }
 }
 
-/// Read a file of settings into `c`.
+/// Read a file of settings into `c`. Supports optional `[section]` headers.
 pub fn Config.read(mut c: Config, text: str) {
     let n: u64 = 0
+    let section = ""
     for line in text.split("\n") {
         n += 1
         let line = line.trim()
         if line.is_empty() || line.starts_with("#") { continue }
+        if line.starts_with("[") && line.ends_with("]") && line.len() >= 2 {
+            let s = line[1..line.len() - 1].trim()
+            section = if s == "main" { "" } else { s }
+            continue
+        }
         let at = line.find("=") ?? { c.problems.push("line $n: `$line` has no `=`"); continue }
         let key = line[..at].trim()
         let value = unquote(line[at + 1..].trim())
-        if !c.set(key, value) { c.problems.push("line $n: `$key = $value` is not valid") }
+        if !c.set_in(section, key, value) { c.problems.push("line $n: `$key = $value` is not valid") }
     }
 }
 
@@ -462,6 +1417,12 @@ pub fn Colors.set(mut c: Colors, key: str, rgb: u32) {
             if key.starts_with("palette ") {
                 let i = std.num.parse_u64(key[8..]) ?? 256
                 if i < 256 { c.list[i] = rgb }
+            } else if key.starts_with("dim") {
+                let i = std.num.parse_u64(key[3..]) ?? 8
+                if i < 8 { c.dim[i] = rgb; c.has_dim[i] = true }
+            } else if key.starts_with("sixel") {
+                let i = std.num.parse_u64(key[5..]) ?? 16
+                if i < 16 { c.sixel[i] = rgb }
             }
         }
     }

@@ -33,7 +33,7 @@ pub struct Modes {
     pub insert: bool = false
     pub newline: bool = false
     pub margins: bool = false
-    /// 0, or the mouse mode 9, 1000, 1002 or 1003.
+    /// 0, or the mouse mode 9, 1000, 1001, 1002 or 1003.
     pub mouse: u32 = 0
     /// 0, or the mouse format 1005, 1006, 1015 or 1016.
     pub mouse_format: u32 = 0
@@ -44,24 +44,59 @@ pub struct Modes {
     pub scheme: bool = false
     pub size_reports: bool = false
     pub bell_urgent: bool = false
+    pub meta_escape: bool = true
+    pub eight_bit_meta: bool = false
+    pub numlock_override: bool = true
+    pub sixel_private_regs: bool = true
+    pub sixel_cursor_right: bool = false
+    pub grapheme_shaping: bool = true
+    pub visibility_reports: bool = false
+    pub ime_mode: bool = true
     /// The level of modifyOtherKeys, from 0 to 2.
     pub other_keys: u32 = 0
 }
 
 @derive(Copy, Eq)
-pub enum CursorShape { Block, Underline, Bar }
+pub enum CursorShape { Block, Underline, Bar, Hollow }
+
+@derive(Copy, Eq)
+pub enum GraphemeWidth { DoubleWidth, WcsWidth, Max }
+
+pub struct NotifyReq {
+    pub id: str = ""
+    pub kind: str = "show"
+    pub title: str = ""
+    pub body: str = ""
+    pub icon: str = ""
+    pub category: str = ""
+    pub urgency: u8 = 1
+    pub expire_ms: i32 = -1
+    pub muted: bool = false
+    pub sound: str = ""
+    pub focus: bool = true
+    pub report_action: bool = false
+    pub report_close: bool = false
+    pub occasion: u8 = 0
+    pub buttons: Vec<str>
+}
 
 /// Something that the terminal asks of the window.
 pub enum TermEvent {
     Title(str)
+    IconTitle(str)
     Bell
+    Flash
     Copy { text: str, primary: bool }
     /// The program wants to read the clipboard.
     AskPaste { primary: bool, bell: bool }
     Notify { title: str, body: str }
+    Notify99(NotifyReq)
     Pointer(str)
     Folder(str)
     Colors
+    Opacity(f32)
+    AppId(str)
+    Ime(bool)
     /// The number of columns and rows that the program wants.
     Size { cols: u64, rows: u64 }
 }
@@ -70,6 +105,11 @@ pub enum TermEvent {
 pub struct Kitty { pub flags: [u8; 16] = [0; 16], pub depth: u64 = 0 }
 
 pub fn Kitty.now(k: Kitty) -> u8 { k.flags[k.depth] }
+
+pub const DEFAULT_SIXEL: [u32; 16] = [
+    0x000000, 0x3333cc, 0xcc2121, 0x33cc33, 0xcc33cc, 0x33cccc, 0xcccc33, 0x878787
+    0x424242, 0x545499, 0x994242, 0x549954, 0x995499, 0x549999, 0x999954, 0xcccccc
+]
 
 pub struct Colors {
     pub list: Vec<u32>
@@ -80,6 +120,9 @@ pub struct Colors {
     pub select_fg: u32 = 0xf7f2e8
     pub select_bg: u32 = 0x3a2a2b
     pub accent: u32 = 0xe5484d
+    pub dim: [u32; 8] = [0; 8]
+    pub has_dim: [bool; 8] = [false; 8]
+    pub sixel: [u32; 16] = DEFAULT_SIXEL
 }
 
 pub struct Term {
@@ -88,6 +131,12 @@ pub struct Term {
     /// The size of one cell in pixels, for the programs that ask.
     pub cell_w: u64 = 8
     pub cell_h: u64 = 16
+    /// Window and monitor sizes in pixels, for CSI 14;2 / 15 / 19 t.
+    pub win_w: u64 = 0
+    pub win_h: u64 = 0
+    pub screen_w: u64 = 1920
+    pub screen_h: u64 = 1080
+    pub visible: bool = true
     pub grid: Grid
     /// The screen that the program does not use now.
     pub other: Grid
@@ -119,9 +168,19 @@ pub struct Term {
     pub colors: Colors
     /// The colors of the theme. `colors` goes back to them on a reset.
     pub theme: Colors
+    pub color_stack: Vec<Colors>
     pub title: str = ""
     pub titles: Vec<str>
+    pub icon_title: str = ""
+    pub icon_titles: Vec<str>
     pub folder: str = ""
+    pub term_name: str = "xterm-256color"
+    pub single_shift: u8 = 0
+    pub sixel_enabled: bool = true
+    pub sixel_max_colors: u32 = 1024
+    pub sixel_regs: Vec<u32>
+    pub grapheme_width: GraphemeWidth = .DoubleWidth
+    pub osc99_pending: Option<NotifyReq> = .None
     pub reply: std.bytes.Bytes
     pub events: Vec<TermEvent>
     /// How many rows the user scrolled back.
@@ -155,7 +214,11 @@ pub fn Colors.new() -> Colors {
 }
 
 pub fn Colors.copy_of(c: Colors) -> Colors {
-    Colors { list: c.list.clone(), fg: c.fg, bg: c.bg, cursor: c.cursor, cursor_text: c.cursor_text, select_fg: c.select_fg, select_bg: c.select_bg, accent: c.accent }
+    Colors {
+        list: c.list.clone(), fg: c.fg, bg: c.bg, cursor: c.cursor, cursor_text: c.cursor_text
+        select_fg: c.select_fg, select_bg: c.select_bg, accent: c.accent
+        dim: c.dim, has_dim: c.has_dim, sixel: c.sixel
+    }
 }
 
 /// The red, green and blue of a cell color.
@@ -181,7 +244,10 @@ pub fn Term.new(cols: u64, rows: u64, history: u64) -> Term {
         links: Links.new()
         colors: Colors.new()
         theme: Colors.new()
+        color_stack: []
         titles: []
+        icon_titles: []
+        sixel_regs: []
         reply: std.bytes.Bytes.new()
         events: []
         images: Images.new()
@@ -455,6 +521,8 @@ priv fn Term.next_row(mut t: Term) {
     t.cur.x = if t.cur.x >= t.left && t.cur.x <= t.right { t.left } else { 0 }
 }
 
+pub fn Term.next_row_pub(mut t: Term) { t.next_row() }
+
 priv const LINES: [u32; 32] = [
     0x20, 0x25c6, 0x2592, 0x2409, 0x240c, 0x240d, 0x240a, 0xb0, 0xb1, 0x2424, 0x240b, 0x2518, 0x2510, 0x250c, 0x2514, 0x253c
     0x23ba, 0x23bb, 0x2500, 0x23bc, 0x23bd, 0x251c, 0x2524, 0x2534, 0x252c, 0x2502, 0x2264, 0x2265, 0x3c0, 0x2260, 0xa3, 0xb7
@@ -462,9 +530,25 @@ priv const LINES: [u32; 32] = [
 
 /// Write printable ASCII. This is the fast path for almost all text.
 pub fn Term.ascii(mut t: Term, d: [u8]) {
-    let set = t.cur.sets[t.cur.gl]
     let i: u64 = 0
     let total = d.len()
+    if t.single_shift != 0 && total > 0 {
+        let ss = t.single_shift.to_u64()
+        t.single_shift = 0
+        let cp = charset(t.cur.sets[ss], d[0])
+        if cp < 128 {
+            let saved_gl = t.cur.gl
+            t.cur.gl = ss
+            t.ascii(d[0..1])
+            t.cur.gl = saved_gl
+        } else {
+            t.print(cp)
+        }
+        if total == 1 { return }
+        t.ascii(d[1..])
+        return
+    }
+    let set = t.cur.sets[t.cur.gl]
     while i < total {
         if t.cur.wrap && t.modes.wrap { t.next_row() }
         let x = t.cur.x
@@ -581,8 +665,12 @@ priv fn Term.attach(mut t: Term, cp: u32) -> bool {
     t.grid.cells[at] = (c & (std.u64.MAX ^ CP_MASK)) | CLUSTER | id
     let slot = t.grid.line(t.cur.y)
     t.grid.touch(slot)
-    // An emoji selector makes a narrow symbol wide.
-    if cp == 0xfe0f && c & (WIDE | CLUSTER) == 0 && width_class(cell_cp(c)) & W_EMOJI != 0 {
+    // An emoji selector makes a narrow symbol wide (unless grapheme-width-method is wcswidth).
+    let widen = t.grapheme_width != .WcsWidth && c & WIDE == 0 && (
+        (cp == 0xfe0f && c & CLUSTER == 0 && width_class(cell_cp(c)) & W_EMOJI != 0)
+        || (t.grapheme_width == .DoubleWidth && (width_class(cp) & (W_REGIONAL | W_MODIFIER) != 0))
+    )
+    if widen {
         let x = at - slot * t.cols
         if x + 1 <= t.edge_right() && !t.cur.wrap {
             t.split(slot, x + 1, x + 2)
@@ -606,14 +694,15 @@ priv fn last_scalar(s: str) -> u32 {
 
 /// Write one character that is not ASCII.
 pub fn Term.print(mut t: Term, cp: u32) {
+    t.single_shift = 0
     let class = if cp < 0x300 { 1u8 } else { width_class(cp) }
     let w = (class & 3).to_u64()
     if w == 0 {
         // Code points without a width and without meaning for a cluster have no effect at the start of a row.
-        let _ = t.attach(cp)
+        if t.modes.grapheme_shaping || (cp != 0x200d && cp != 0xfe0f) { let _ = t.attach(cp) }
         return
     }
-    if class & (W_EMOJI | W_REGIONAL | W_MODIFIER) != 0 {
+    if t.modes.grapheme_shaping && class & (W_EMOJI | W_REGIONAL | W_MODIFIER) != 0 {
         if t.before() is .Some(at) {
             let c = t.grid.cells[at]
             if class & W_MODIFIER != 0 {
@@ -673,7 +762,7 @@ pub fn Term.erase_cells(mut t: Term, y: u64, from: u64, to: u64, keep: bool) {
     } else {
         let used = t.grid.info[slot].used.to_u64()
         if t.blank == 0 && to == t.cols && used <= from {
-            t.grid.info[slot].flags &= PROMPT | OUTPUT
+            t.grid.info[slot].flags &= PROMPT | OUTPUT | OUTPUT_END
             return
         }
         t.split(slot, from, to)
@@ -681,7 +770,7 @@ pub fn Term.erase_cells(mut t: Term, y: u64, from: u64, to: u64, keep: bool) {
         if fill_to > from { t.grid.fill(slot, from, fill_to, t.blank) }
         if t.blank == 0 && to == t.cols { t.grid.info[slot].used = from.to_u32() }
     }
-    if to == t.cols { t.grid.info[slot].flags &= PROMPT | OUTPUT }
+    if to == t.cols { t.grid.info[slot].flags &= PROMPT | OUTPUT | OUTPUT_END }
 }
 
 pub fn Term.erase_line(mut t: Term, how: u32, keep: bool) {
@@ -785,7 +874,12 @@ pub fn Term.reset(mut t: Term) {
     t.shape = t.shape_default
     t.blink = t.blink_default
     t.colors = t.theme.copy_of()
+    t.color_stack.clear()
     t.titles = []
+    t.icon_titles = []
+    t.single_shift = 0
+    t.sixel_regs.clear()
+    t.osc99_pending = .None
     t.images.clear()
     for y in 0..t.rows { let slot = t.grid.line(y); t.grid.clear_row(slot, 0) }
     t.grid.clear_history()
@@ -858,6 +952,10 @@ pub fn Term.resize(mut t: Term, cols: u64, rows: u64) {
 pub fn Term.report_size(mut t: Term) {
     let text = "\x1b[48;${t.rows};${t.cols};${t.rows * t.cell_h};${t.cols * t.cell_w}t"
     t.reply.push_str(text)
+}
+
+pub fn Term.report_visibility(mut t: Term) {
+    t.reply.push_str(if t.visible { "\x1b[?999;1n" } else { "\x1b[?999;2n" })
 }
 
 // ---- The view of the user ----

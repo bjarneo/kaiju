@@ -1,6 +1,9 @@
-// The Wayland window: the surface with OpenGL, the keyboard, the pointer, the clipboard and the input method.
+// The Wayland windows: multi-window surfaces with shared EGL/OpenGL context,
+// keyboard, pointer, touchscreen, clipboard, IME, CSD/SSD decorations, blur, bell,
+// toplevel tags, outputs/DPI, and surface bit-depth negotiation.
 #include "shim.h"
 #include "cursor-shape.h"
+#include "ext-background-effect.h"
 #include "fractional-scale.h"
 #include "primary-selection.h"
 #include "text-input.h"
@@ -8,6 +11,8 @@
 #include "xdg-activation.h"
 #include "xdg-decoration.h"
 #include "xdg-shell.h"
+#include "xdg-system-bell.h"
+#include "xdg-toplevel-tag.h"
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <errno.h>
@@ -30,8 +35,10 @@
 #include <xkbcommon/xkbcommon-compose.h>
 #include <xkbcommon/xkbcommon.h>
 
-// These are the names from <linux/input-event-codes.h>. That file also defines EV_KEY, which has a different meaning here.
 enum { BTN_EXTRA = 0x114, BTN_LEFT = 0x110, BTN_MIDDLE = 0x112, BTN_RIGHT = 0x111, BTN_SIDE = 0x113 };
+
+#define MAX_WINDOWS 64
+#define MAX_OUTPUTS 16
 
 // ---- Events ----
 
@@ -51,7 +58,6 @@ void kj_push(KjEvent e, const char *text, size_t len) {
     queue[queue_len++] = (Queued){e, copy};
 }
 
-// Push an event that takes over the memory of its data.
 void kj_push_owned(KjEvent e, char *data) {
     kj_push(e, NULL, 0);
     queue[queue_len - 1].text = data;
@@ -67,17 +73,16 @@ bool kj_next(KjEvent *e) {
     return true;
 }
 
-// Copy the text of the event that kj_next gave.
 void kj_text(uint8_t *to, size_t room) { if (given) memcpy(to, given, room); }
 
 // ---- Files to wait for ----
 
 typedef struct { int fd; short events; void (*ready)(int fd, void *data); void *data; } Watch;
-static Watch watches[64];
+static Watch watches[128];
 static size_t watch_count;
 
 static void watch(int fd, short events, void (*ready)(int, void *), void *data) {
-    if (watch_count < 64) watches[watch_count++] = (Watch){fd, events, ready, data};
+    if (watch_count < 128) watches[watch_count++] = (Watch){fd, events, ready, data};
 }
 void kj_watch_fd(int fd, void (*ready)(int, void *), void *data) { watch(fd, POLLIN, ready, data); }
 void kj_watch_fd_events(int fd, short events, void (*ready)(int, void *), void *data) { watch(fd, events, ready, data); }
@@ -86,21 +91,49 @@ static void unwatch(int fd) {
 }
 void kj_unwatch_fd(int fd) { unwatch(fd); }
 
-// ---- State ----
+// ---- Outputs (for DPI and monitor size queries) ----
+
+typedef struct {
+    struct wl_output *output;
+    uint32_t name;
+    int32_t phys_w, phys_h;
+    int32_t mode_w, mode_h;
+    float dpi;
+} OutputInfo;
+
+static OutputInfo *outputs[MAX_OUTPUTS];
+
+static void update_output_dpi(OutputInfo *o) {
+    if (o->phys_w > 0 && o->mode_w > 0) o->dpi = (float)o->mode_w * 25.4f / (float)o->phys_w;
+    else o->dpi = 96.0f;
+}
+static void on_out_geom(void *d, struct wl_output *out, int32_t x, int32_t y, int32_t pw, int32_t ph, int32_t sub, const char *make, const char *model, int32_t tr) {
+    OutputInfo *o = d;
+    o->phys_w = pw; o->phys_h = ph;
+    update_output_dpi(o);
+}
+static void on_out_mode(void *d, struct wl_output *out, uint32_t flags, int32_t w, int32_t h, int32_t refresh) {
+    OutputInfo *o = d;
+    if (flags & WL_OUTPUT_MODE_CURRENT) { o->mode_w = w; o->mode_h = h; update_output_dpi(o); }
+}
+static void on_out_done(void *d, struct wl_output *out) {}
+static void on_out_scale(void *d, struct wl_output *out, int32_t factor) {}
+static void on_out_name(void *d, struct wl_output *out, const char *name) {}
+static void on_out_desc(void *d, struct wl_output *out, const char *desc) {}
+static const struct wl_output_listener output_listener = {on_out_geom, on_out_mode, on_out_done, on_out_scale, on_out_name, on_out_desc};
+
+// ---- Shared Wayland & EGL globals ----
 
 static struct wl_display *display;
 static struct wl_compositor *compositor;
-static struct wl_surface *surface;
 static struct xdg_wm_base *wm;
-static struct xdg_surface *shell_surface;
-static struct xdg_toplevel *toplevel;
 static struct zxdg_decoration_manager_v1 *decorations;
 static struct wp_viewporter *viewporter;
-static struct wp_viewport *viewport;
 static struct wp_fractional_scale_manager_v1 *scales;
 static struct wl_seat *seat;
 static struct wl_keyboard *keyboard;
 static struct wl_pointer *pointer;
+static struct wl_touch *touch;
 static struct wp_cursor_shape_manager_v1 *shapes;
 static struct wp_cursor_shape_device_v1 *shape_device;
 static struct wl_data_device_manager *data_manager;
@@ -110,29 +143,68 @@ static struct zwp_primary_selection_device_v1 *primary_device;
 static struct zwp_text_input_manager_v3 *input_manager;
 static struct zwp_text_input_v3 *text_input;
 static struct xdg_activation_v1 *activation;
-static struct wl_egl_window *egl_window;
-static struct wl_callback *frame;
+static struct ext_background_effect_manager_v1 *bg_effect_mgr;
+static uint32_t bg_effect_caps;
+static struct xdg_system_bell_v1 *system_bell;
+static struct xdg_toplevel_tag_manager_v1 *tag_mgr;
 
 static EGLDisplay egl = EGL_NO_DISPLAY;
 static EGLContext context = EGL_NO_CONTEXT;
-static EGLSurface egl_surface = EGL_NO_SURFACE;
 static EGLConfig egl_config;
+static EGLSurface bound_egl_surface = EGL_NO_SURFACE;
+static uint32_t preferred_depth = 8; // 8, 10, 16
 static pthread_t egl_thread;
 static int egl_done_fd = -1;
 static int32_t egl_init_err;
 static bool egl_pending;
 static _Atomic bool egl_done;
 static bool gl_ready;
+static bool offscreen;
+static bool child_ended;
 
-static int32_t width = 960, height = 600, next_width, next_height;
-static uint32_t scale = 120;
-static bool configured, fullscreen, next_fullscreen, offscreen, child_ended;
-static uint32_t serial, pointer_serial, pointer_shape = 9;
+// ---- Per-Window State ----
+
+typedef struct Win {
+    uint32_t id;
+    struct wl_surface *surface;
+    struct xdg_surface *shell_surface;
+    struct xdg_toplevel *toplevel;
+    struct zxdg_toplevel_decoration_v1 *decoration;
+    struct wp_viewport *viewport;
+    struct wp_fractional_scale_v1 *frac_scale;
+    struct ext_background_effect_surface_v1 *bg_effect;
+    struct wl_egl_window *egl_window;
+    EGLSurface egl_surface;
+    struct wl_callback *frame;
+    OutputInfo *output;
+    int32_t width, height, next_width, next_height;
+    uint32_t scale;
+    uint32_t state_bits, next_state_bits;
+    bool configured;
+    bool csd_active;
+    bool blur_on;
+    uint32_t pointer_shape;
+    bool pointer_hidden;
+    int32_t ime_rect[4];
+} Win;
+
+static Win *wins[MAX_WINDOWS];
+static uint32_t next_win_id = 1;
+static Win *cur_win;
+static Win *key_win;
+static Win *ptr_win;
+static Win *dnd_win;
+static Win *touch_wins[16];
+static int32_t touch_ids[16];
+static bool touch_active[16];
+
+static uint32_t serial, pointer_serial;
 static double pointer_x, pointer_y;
+static bool ime_user_enabled = true;
 
 static struct xkb_context *xkb;
 static struct xkb_keymap *keymap, *us_keymap;
-static struct xkb_state *keys, *us_keys;
+static struct xkb_state *keys;
 static struct xkb_compose_state *compose;
 static bool key_extras_ready;
 static char *pending_keymap;
@@ -144,56 +216,115 @@ static uint32_t mods;
 static int repeat_fd = -1, repeat_rate = 25, repeat_delay = 400;
 static uint32_t repeat_key;
 
-static int32_t pixels(int32_t v) { return ((int64_t)v * scale + 60) / 120; }
-
-static void apply_size(void) {
-    if (egl_window) wl_egl_window_resize(egl_window, pixels(width), pixels(height), 0, 0);
-    if (viewport) wp_viewport_set_destination(viewport, width, height);
-    kj_push((KjEvent){.kind = EV_RESIZE, .a = pixels(width), .b = pixels(height), .c = scale, .d = fullscreen}, NULL, 0);
+static Win *win_by_id(uint32_t id) {
+    for (int i = 0; i < MAX_WINDOWS; i++) if (wins[i] && wins[i]->id == id) return wins[i];
+    return NULL;
+}
+static Win *win_by_surface(struct wl_surface *s) {
+    if (!s) return NULL;
+    for (int i = 0; i < MAX_WINDOWS; i++) if (wins[i] && wins[i]->surface == s) return wins[i];
+    return NULL;
 }
 
-// ---- The window ----
+static int32_t pixels(Win *w, int32_t v) { return ((int64_t)v * w->scale + 60) / 120; }
+
+static void apply_size(Win *w) {
+    int32_t pw = pixels(w, w->width), ph = pixels(w, w->height);
+    if (pw < 1) pw = 1;
+    if (ph < 1) ph = 1;
+    if (w->egl_window) wl_egl_window_resize(w->egl_window, pw, ph, 0, 0);
+    if (w->viewport) wp_viewport_set_destination(w->viewport, w->width, w->height);
+    kj_push((KjEvent){.kind = EV_RESIZE, .win = w->id, .a = (uint32_t)pw, .b = (uint32_t)ph, .c = w->scale, .d = (w->state_bits & WIN_FULLSCREEN) ? 1 : 0}, NULL, 0);
+}
+
+static void push_state(Win *w) {
+    uint32_t bits = w->state_bits | (w->csd_active ? WIN_CSD : 0);
+    kj_push((KjEvent){.kind = EV_STATE, .win = w->id, .a = bits}, NULL, 0);
+}
+
+// ---- Window listeners ----
 
 static void on_ping(void *d, struct xdg_wm_base *b, uint32_t s) { xdg_wm_base_pong(b, s); }
 static const struct xdg_wm_base_listener wm_listener = {on_ping};
 
 static void on_configure(void *d, struct xdg_surface *s, uint32_t id) {
+    Win *w = d;
     xdg_surface_ack_configure(s, id);
-    int32_t w = next_width > 0 ? next_width : width, h = next_height > 0 ? next_height : height;
-    bool changed = !configured || w != width || h != height || fullscreen != next_fullscreen;
-    width = w; height = h; fullscreen = next_fullscreen;
-    configured = true;
-    if (changed) apply_size();
+    int32_t nw = w->next_width > 0 ? w->next_width : w->width;
+    int32_t nh = w->next_height > 0 ? w->next_height : w->height;
+    bool prev_susp = (w->state_bits & WIN_SUSPENDED) != 0;
+    bool next_susp = (w->next_state_bits & WIN_SUSPENDED) != 0;
+    bool state_changed = !w->configured || w->state_bits != w->next_state_bits;
+    bool size_changed = !w->configured || nw != w->width || nh != w->height || ((w->state_bits ^ w->next_state_bits) & WIN_FULLSCREEN);
+    w->width = nw; w->height = nh;
+    w->state_bits = w->next_state_bits;
+    w->configured = true;
+    if (state_changed) push_state(w);
+    if (prev_susp != next_susp) kj_push((KjEvent){.kind = EV_VISIBILITY, .win = w->id, .a = next_susp ? 0 : 1}, NULL, 0);
+    if (size_changed) apply_size(w);
 }
 static const struct xdg_surface_listener surface_listener = {on_configure};
 
-static void on_toplevel(void *d, struct xdg_toplevel *t, int32_t w, int32_t h, struct wl_array *states) {
-    next_width = w; next_height = h; next_fullscreen = false;
+static void on_toplevel(void *d, struct xdg_toplevel *t, int32_t width, int32_t height, struct wl_array *states) {
+    Win *w = d;
+    w->next_width = width; w->next_height = height;
+    w->next_state_bits = 0;
     uint32_t *s;
-    wl_array_for_each(s, states) if (*s == XDG_TOPLEVEL_STATE_FULLSCREEN) next_fullscreen = true;
+    wl_array_for_each(s, states) {
+        if (*s == XDG_TOPLEVEL_STATE_FULLSCREEN) w->next_state_bits |= WIN_FULLSCREEN;
+        else if (*s == XDG_TOPLEVEL_STATE_MAXIMIZED) w->next_state_bits |= WIN_MAXIMIZED;
+        else if (*s == XDG_TOPLEVEL_STATE_RESIZING) w->next_state_bits |= WIN_RESIZING;
+        else if (*s == XDG_TOPLEVEL_STATE_TILED_LEFT || *s == XDG_TOPLEVEL_STATE_TILED_RIGHT ||
+                 *s == XDG_TOPLEVEL_STATE_TILED_TOP || *s == XDG_TOPLEVEL_STATE_TILED_BOTTOM) w->next_state_bits |= WIN_TILED;
+        else if (*s == XDG_TOPLEVEL_STATE_SUSPENDED) w->next_state_bits |= WIN_SUSPENDED;
+    }
 }
-static void on_close(void *d, struct xdg_toplevel *t) { kj_push((KjEvent){.kind = EV_CLOSE}, NULL, 0); }
+static void on_close(void *d, struct xdg_toplevel *t) { Win *w = d; kj_push((KjEvent){.kind = EV_CLOSE, .win = w->id}, NULL, 0); }
 static void on_bounds(void *d, struct xdg_toplevel *t, int32_t w, int32_t h) {}
 static void on_wm_caps(void *d, struct xdg_toplevel *t, struct wl_array *c) {}
 static const struct xdg_toplevel_listener toplevel_listener = {on_toplevel, on_close, on_bounds, on_wm_caps};
 
+static void on_deco_configure(void *d, struct zxdg_toplevel_decoration_v1 *dec, uint32_t mode) {
+    Win *w = d;
+    bool csd = mode == ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE;
+    if (w->csd_active != csd) {
+        w->csd_active = csd;
+        if (w->configured) push_state(w);
+    }
+}
+static const struct zxdg_toplevel_decoration_v1_listener deco_listener = {on_deco_configure};
+
 static void on_scale(void *d, struct wp_fractional_scale_v1 *f, uint32_t s) {
-    if (s == scale || s == 0) return;
-    scale = s;
-    if (configured) apply_size();
+    Win *w = d;
+    if (!w || s == w->scale || s == 0) return;
+    w->scale = s;
+    if (w->configured) apply_size(w);
 }
 static const struct wp_fractional_scale_v1_listener scale_listener = {on_scale};
 
-static void on_surface_enter(void *d, struct wl_surface *s, struct wl_output *o) {}
+static void on_surface_enter(void *d, struct wl_surface *s, struct wl_output *o) {
+    Win *w = d;
+    for (int i = 0; i < MAX_OUTPUTS; i++) if (outputs[i] && outputs[i]->output == o) { w->output = outputs[i]; break; }
+}
 static void on_surface_leave(void *d, struct wl_surface *s, struct wl_output *o) {}
-static void on_buffer_scale(void *d, struct wl_surface *s, int32_t factor) { if (!scales) on_scale(NULL, NULL, factor * 120); }
+static void on_buffer_scale(void *d, struct wl_surface *s, int32_t factor) {
+    Win *w = d;
+    if (!scales && w && factor > 0) on_scale(w, NULL, (uint32_t)factor * 120);
+}
 static void on_buffer_transform(void *d, struct wl_surface *s, uint32_t t) {}
 static const struct wl_surface_listener wl_surface_listener_ = {on_surface_enter, on_surface_leave, on_buffer_scale, on_buffer_transform};
 
-static void on_frame(void *d, struct wl_callback *c, uint32_t t) { wl_callback_destroy(c); frame = NULL; }
+static void on_frame(void *d, struct wl_callback *c, uint32_t t) {
+    Win *w = d;
+    wl_callback_destroy(c);
+    if (w && w->frame == c) w->frame = NULL;
+}
 static const struct wl_callback_listener frame_listener = {on_frame};
 
-// ---- The keyboard ----
+static void on_bg_caps(void *d, struct ext_background_effect_manager_v1 *m, uint32_t flags) { bg_effect_caps = flags; }
+static const struct ext_background_effect_manager_v1_listener bg_caps_listener = {on_bg_caps};
+
+// ---- Keyboard ----
 
 static void read_mods(void) {
     mods = 0;
@@ -246,17 +377,21 @@ static void on_keymap(void *d, struct wl_keyboard *k, uint32_t format, int32_t f
 
 static void stop_repeat(void) {
     repeat_key = 0;
-    timerfd_settime(repeat_fd, 0, &(struct itimerspec){0}, NULL);
+    if (repeat_fd >= 0) timerfd_settime(repeat_fd, 0, &(struct itimerspec){0}, NULL);
 }
 
 static void on_key_enter(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surface *f, struct wl_array *held) {
     serial = s;
-    kj_push((KjEvent){.kind = EV_FOCUS, .a = 1}, NULL, 0);
+    key_win = win_by_surface(f);
+    if (key_win) kj_push((KjEvent){.kind = EV_FOCUS, .win = key_win->id, .a = 1}, NULL, 0);
 }
 static void on_key_leave(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surface *f) {
     stop_repeat();
     if (compose) xkb_compose_state_reset(compose);
-    kj_push((KjEvent){.kind = EV_FOCUS, .a = 0}, NULL, 0);
+    Win *w = win_by_surface(f);
+    if (!w) w = key_win;
+    if (w) kj_push((KjEvent){.kind = EV_FOCUS, .win = w->id, .a = 0}, NULL, 0);
+    if (key_win == w) key_win = NULL;
 }
 
 static xkb_keysym_t plain_sym(struct xkb_keymap *map, xkb_keycode_t code, xkb_layout_index_t layout) {
@@ -275,10 +410,9 @@ static void ensure_key_extras(void) {
     us_keymap = xkb_keymap_new_from_names(xkb, &(struct xkb_rule_names){.layout = "us"}, XKB_KEYMAP_COMPILE_NO_FLAGS);
 }
 
-// `action` is 0 for a release, 1 for a press and 2 for a repeat.
 static void send_key(uint32_t key, uint32_t action) {
     ensure_keymap();
-    if (!keys) return;
+    if (!keys || !key_win) return;
     ensure_key_extras();
     xkb_keycode_t code = key + 8;
     xkb_keysym_t sym = xkb_state_key_get_one_sym(keys, code);
@@ -301,8 +435,10 @@ static void send_key(uint32_t key, uint32_t action) {
         len = xkb_keysym_to_utf8(sym, text, sizeof text);
         if (len > 0) len--;
     }
-    kj_push((KjEvent){.kind = EV_KEY, .a = action, .b = sym, .c = plain_sym(keymap, code, xkb_state_key_get_layout(keys, code)),
-                      .d = us_keymap ? plain_sym(us_keymap, code, 0) : 0, .mods = mods, .extra = key}, text, len > 0 ? len : 0);
+    kj_push((KjEvent){.kind = EV_KEY, .win = key_win->id, .a = action, .b = sym,
+                      .c = plain_sym(keymap, code, xkb_state_key_get_layout(keys, code)),
+                      .d = us_keymap ? plain_sym(us_keymap, code, 0) : 0, .mods = mods, .extra = key},
+            text, len > 0 ? len : 0);
 }
 
 static void on_key(void *d, struct wl_keyboard *k, uint32_t s, uint32_t time, uint32_t key, uint32_t state) {
@@ -337,43 +473,74 @@ static void on_mods(void *d, struct wl_keyboard *k, uint32_t s, uint32_t down, u
     xkb_state_update_mask(keys, down, latched, locked, 0, 0, group);
     uint32_t before = mods;
     read_mods();
-    // The pointer changes over a link when Ctrl goes down.
-    if ((before ^ mods) & MOD_CTRL) kj_push((KjEvent){.kind = EV_MOTION, .x = pointer_x * scale / 120, .y = pointer_y * scale / 120, .mods = mods, .a = 1}, NULL, 0);
+    if (((before ^ mods) & MOD_CTRL) && ptr_win) {
+        kj_push((KjEvent){.kind = EV_MOTION, .win = ptr_win->id, .x = pointer_x * ptr_win->scale / 120, .y = pointer_y * ptr_win->scale / 120, .mods = mods, .a = 1}, NULL, 0);
+    }
 }
 static void on_repeat_info(void *d, struct wl_keyboard *k, int32_t rate, int32_t delay) { repeat_rate = rate; repeat_delay = delay; }
 static const struct wl_keyboard_listener keyboard_listener = {on_keymap, on_key_enter, on_key_leave, on_key, on_mods, on_repeat_info};
 
-// ---- The pointer ----
+uint32_t kj_keysym(const uint8_t *name, size_t len) {
+    if (len == 0 || len >= 64) return 0;
+    char buf[64];
+    memcpy(buf, name, len);
+    buf[len] = 0;
+    xkb_keysym_t sym = xkb_keysym_from_name(buf, XKB_KEYSYM_CASE_INSENSITIVE);
+    return sym == XKB_KEY_NoSymbol ? 0 : (uint32_t)sym;
+}
+
+// ---- Pointer ----
 
 static struct { double x, y; int32_t steps_x, steps_y; bool any; } scroll;
 
-static void set_shape(void) {
-    if (!shapes || !pointer || !pointer_serial) return;
+static void apply_pointer(Win *w) {
+    if (!w || !pointer || !pointer_serial || ptr_win != w) return;
+    if (w->pointer_hidden) {
+        wl_pointer_set_cursor(pointer, pointer_serial, NULL, 0, 0);
+        return;
+    }
+    if (!shapes) return;
     if (!shape_device) shape_device = wp_cursor_shape_manager_v1_get_pointer(shapes, pointer);
-    wp_cursor_shape_device_v1_set_shape(shape_device, pointer_serial, pointer_shape);
+    wp_cursor_shape_device_v1_set_shape(shape_device, pointer_serial, w->pointer_shape);
 }
 void kj_pointer(uint32_t shape) {
-    if (shape == pointer_shape) return;
-    pointer_shape = shape;
-    if (!egl_pending) set_shape();
+    if (!cur_win) return;
+    if (shape == cur_win->pointer_shape && !cur_win->pointer_hidden) return;
+    cur_win->pointer_shape = shape;
+    if (!egl_pending && !cur_win->pointer_hidden) apply_pointer(cur_win);
+}
+void kj_pointer_hide(bool hide) {
+    if (!cur_win || cur_win->pointer_hidden == hide) return;
+    cur_win->pointer_hidden = hide;
+    if (!egl_pending) apply_pointer(cur_win);
 }
 
 static void motion(wl_fixed_t x, wl_fixed_t y) {
+    if (!ptr_win) return;
     pointer_x = wl_fixed_to_double(x); pointer_y = wl_fixed_to_double(y);
-    kj_push((KjEvent){.kind = EV_MOTION, .x = pointer_x * scale / 120, .y = pointer_y * scale / 120, .mods = mods}, NULL, 0);
+    if (ptr_win->pointer_hidden) { ptr_win->pointer_hidden = false; apply_pointer(ptr_win); }
+    kj_push((KjEvent){.kind = EV_MOTION, .win = ptr_win->id, .x = pointer_x * ptr_win->scale / 120, .y = pointer_y * ptr_win->scale / 120, .mods = mods}, NULL, 0);
 }
 static void on_enter(void *d, struct wl_pointer *p, uint32_t s, struct wl_surface *f, wl_fixed_t x, wl_fixed_t y) {
     pointer_serial = s;
-    set_shape();
-    motion(x, y);
+    ptr_win = win_by_surface(f);
+    if (ptr_win) { ptr_win->pointer_hidden = false; apply_pointer(ptr_win); motion(x, y); }
 }
-static void on_leave(void *d, struct wl_pointer *p, uint32_t s, struct wl_surface *f) { kj_push((KjEvent){.kind = EV_LEAVE}, NULL, 0); }
+static void on_leave(void *d, struct wl_pointer *p, uint32_t s, struct wl_surface *f) {
+    Win *w = win_by_surface(f);
+    if (!w) w = ptr_win;
+    if (w) kj_push((KjEvent){.kind = EV_LEAVE, .win = w->id}, NULL, 0);
+    if (ptr_win == w) ptr_win = NULL;
+}
 static void on_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y) { motion(x, y); }
 static void on_button(void *d, struct wl_pointer *p, uint32_t s, uint32_t t, uint32_t button, uint32_t state) {
     serial = s;
+    if (!ptr_win) return;
+    if (ptr_win->pointer_hidden) { ptr_win->pointer_hidden = false; apply_pointer(ptr_win); }
     uint32_t n = button == BTN_LEFT ? 0 : button == BTN_MIDDLE ? 1 : button == BTN_RIGHT ? 2 : button == BTN_SIDE ? 8 : button == BTN_EXTRA ? 9 : 99;
     if (n == 99) return;
-    kj_push((KjEvent){.kind = EV_BUTTON, .a = n, .b = state, .c = t, .x = pointer_x * scale / 120, .y = pointer_y * scale / 120, .mods = mods}, NULL, 0);
+    kj_push((KjEvent){.kind = EV_BUTTON, .win = ptr_win->id, .a = n, .b = state, .c = t,
+                      .x = pointer_x * ptr_win->scale / 120, .y = pointer_y * ptr_win->scale / 120, .mods = mods}, NULL, 0);
 }
 static void on_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis, wl_fixed_t v) {
     if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) scroll.y += wl_fixed_to_double(v); else scroll.x += wl_fixed_to_double(v);
@@ -389,11 +556,11 @@ static void on_axis_120(void *d, struct wl_pointer *p, uint32_t axis, int32_t n)
 }
 static void on_axis_way(void *d, struct wl_pointer *p, uint32_t axis, uint32_t way) {}
 static void on_pointer_frame(void *d, struct wl_pointer *p) {
-    if (scroll.any) {
-        // A wheel gives steps, and a touchpad gives pixels.
+    if (scroll.any && ptr_win) {
         bool wheel = scroll.steps_x || scroll.steps_y;
-        kj_push((KjEvent){.kind = EV_SCROLL, .a = wheel, .mods = mods, .x = wheel ? scroll.steps_x / 120.0 : scroll.x * scale / 120,
-                          .y = wheel ? scroll.steps_y / 120.0 : scroll.y * scale / 120}, NULL, 0);
+        kj_push((KjEvent){.kind = EV_SCROLL, .win = ptr_win->id, .a = wheel, .mods = mods,
+                          .x = wheel ? scroll.steps_x / 120.0 : scroll.x * ptr_win->scale / 120,
+                          .y = wheel ? scroll.steps_y / 120.0 : scroll.y * ptr_win->scale / 120}, NULL, 0);
     }
     memset(&scroll, 0, sizeof scroll);
 }
@@ -401,20 +568,70 @@ static const struct wl_pointer_listener pointer_listener = {
     on_enter, on_leave, on_motion, on_button, on_axis, on_pointer_frame, on_axis_source, on_axis_stop, on_axis_step, on_axis_120, on_axis_way,
 };
 
-// ---- The input method ----
+// ---- Touchscreen ----
+
+static int touch_slot(int32_t id, bool create) {
+    for (int i = 0; i < 16; i++) if (touch_active[i] && touch_ids[i] == id) return i;
+    if (!create) return -1;
+    for (int i = 0; i < 16; i++) if (!touch_active[i]) { touch_active[i] = true; touch_ids[i] = id; return i; }
+    return -1;
+}
+
+static void on_touch_down(void *d, struct wl_touch *t, uint32_t s, uint32_t time, struct wl_surface *surf, int32_t id, wl_fixed_t x, wl_fixed_t y) {
+    serial = s;
+    Win *w = win_by_surface(surf);
+    if (!w) return;
+    int slot = touch_slot(id, true);
+    if (slot >= 0) touch_wins[slot] = w;
+    kj_push((KjEvent){.kind = EV_TOUCH, .win = w->id, .a = 0, .b = (uint32_t)id, .c = time,
+                      .x = wl_fixed_to_double(x) * w->scale / 120.0, .y = wl_fixed_to_double(y) * w->scale / 120.0, .mods = mods}, NULL, 0);
+}
+static void on_touch_up(void *d, struct wl_touch *t, uint32_t s, uint32_t time, int32_t id) {
+    serial = s;
+    int slot = touch_slot(id, false);
+    if (slot < 0) return;
+    Win *w = touch_wins[slot];
+    touch_active[slot] = false;
+    touch_wins[slot] = NULL;
+    if (w) kj_push((KjEvent){.kind = EV_TOUCH, .win = w->id, .a = 1, .b = (uint32_t)id, .c = time, .mods = mods}, NULL, 0);
+}
+static void on_touch_motion(void *d, struct wl_touch *t, uint32_t time, int32_t id, wl_fixed_t x, wl_fixed_t y) {
+    int slot = touch_slot(id, false);
+    if (slot < 0 || !touch_wins[slot]) return;
+    Win *w = touch_wins[slot];
+    kj_push((KjEvent){.kind = EV_TOUCH, .win = w->id, .a = 2, .b = (uint32_t)id, .c = time,
+                      .x = wl_fixed_to_double(x) * w->scale / 120.0, .y = wl_fixed_to_double(y) * w->scale / 120.0, .mods = mods}, NULL, 0);
+}
+static void on_touch_frame(void *d, struct wl_touch *t) {}
+static void on_touch_cancel(void *d, struct wl_touch *t) {
+    for (int i = 0; i < 16; i++) {
+        if (touch_active[i] && touch_wins[i]) kj_push((KjEvent){.kind = EV_TOUCH, .win = touch_wins[i]->id, .a = 3, .b = (uint32_t)touch_ids[i]}, NULL, 0);
+        touch_active[i] = false; touch_wins[i] = NULL;
+    }
+}
+static void on_touch_shape(void *d, struct wl_touch *t, int32_t id, wl_fixed_t major, wl_fixed_t minor) {}
+static void on_touch_orientation(void *d, struct wl_touch *t, int32_t id, wl_fixed_t orient) {}
+static const struct wl_touch_listener touch_listener = {on_touch_down, on_touch_up, on_touch_motion, on_touch_frame, on_touch_cancel, on_touch_shape, on_touch_orientation};
+
+// ---- Input method ----
 
 static char *preedit, *commit;
 static int32_t preedit_at = -1;
+static Win *ime_win;
 
 static void on_input_enter(void *d, struct zwp_text_input_v3 *t, struct wl_surface *s) {
-    zwp_text_input_v3_enable(t);
-    zwp_text_input_v3_set_content_type(t, ZWP_TEXT_INPUT_V3_CONTENT_HINT_NONE, ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_TERMINAL);
-    zwp_text_input_v3_commit(t);
+    ime_win = win_by_surface(s);
+    if (ime_user_enabled) {
+        zwp_text_input_v3_enable(t);
+        zwp_text_input_v3_set_content_type(t, ZWP_TEXT_INPUT_V3_CONTENT_HINT_NONE, ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_TERMINAL);
+        zwp_text_input_v3_commit(t);
+    }
 }
 static void on_input_leave(void *d, struct zwp_text_input_v3 *t, struct wl_surface *s) {
     zwp_text_input_v3_disable(t);
     zwp_text_input_v3_commit(t);
-    kj_push((KjEvent){.kind = EV_PREEDIT}, NULL, 0);
+    if (ime_win) kj_push((KjEvent){.kind = EV_PREEDIT, .win = ime_win->id}, NULL, 0);
+    ime_win = NULL;
 }
 static void on_preedit(void *d, struct zwp_text_input_v3 *t, const char *text, int32_t from, int32_t to) {
     free(preedit);
@@ -424,30 +641,42 @@ static void on_preedit(void *d, struct zwp_text_input_v3 *t, const char *text, i
 static void on_commit(void *d, struct zwp_text_input_v3 *t, const char *text) { free(commit); commit = text ? strdup(text) : NULL; }
 static void on_delete(void *d, struct zwp_text_input_v3 *t, uint32_t before, uint32_t after) {}
 static void on_input_done(void *d, struct zwp_text_input_v3 *t, uint32_t s) {
-    if (commit) kj_push((KjEvent){.kind = EV_COMMIT}, commit, strlen(commit));
-    kj_push((KjEvent){.kind = EV_PREEDIT, .a = preedit_at < 0 ? 0 : preedit_at}, preedit, preedit ? strlen(preedit) : 0);
+    uint32_t wid = ime_win ? ime_win->id : (key_win ? key_win->id : (cur_win ? cur_win->id : 0));
+    if (commit) kj_push((KjEvent){.kind = EV_COMMIT, .win = wid}, commit, strlen(commit));
+    kj_push((KjEvent){.kind = EV_PREEDIT, .win = wid, .a = preedit_at < 0 ? 0 : preedit_at}, preedit, preedit ? strlen(preedit) : 0);
     free(commit); free(preedit);
     commit = preedit = NULL;
 }
 static const struct zwp_text_input_v3_listener input_listener = {on_input_enter, on_input_leave, on_preedit, on_commit, on_delete, on_input_done};
 
-// Tell the input method where the cursor is, in pixels.
-void kj_input_at(int32_t x, int32_t y, int32_t w, int32_t h) {
-    if (egl_pending) return;
-    static int32_t old[4];
-    int32_t now[4] = {x, y, w, h};
-    if (!text_input || !memcmp(old, now, sizeof old)) return;
-    memcpy(old, now, sizeof old);
-    zwp_text_input_v3_set_cursor_rectangle(text_input, x * 120 / (int32_t)scale, y * 120 / (int32_t)scale, w * 120 / (int32_t)scale, h * 120 / (int32_t)scale);
+void kj_ime_enable(bool on) {
+    ime_user_enabled = on;
+    if (!text_input || egl_pending) return;
+    if (on && ime_win) {
+        zwp_text_input_v3_enable(text_input);
+        zwp_text_input_v3_set_content_type(text_input, ZWP_TEXT_INPUT_V3_CONTENT_HINT_NONE, ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_TERMINAL);
+    } else {
+        zwp_text_input_v3_disable(text_input);
+    }
     zwp_text_input_v3_commit(text_input);
 }
 
-// ---- The clipboard ----
+void kj_input_at(int32_t x, int32_t y, int32_t w, int32_t h) {
+    if (egl_pending || !cur_win || !text_input || !ime_user_enabled || ime_win != cur_win) return;
+    int32_t now[4] = {x, y, w, h};
+    if (!memcmp(cur_win->ime_rect, now, sizeof now)) return;
+    memcpy(cur_win->ime_rect, now, sizeof now);
+    zwp_text_input_v3_set_cursor_rectangle(text_input, x * 120 / (int32_t)cur_win->scale, y * 120 / (int32_t)cur_win->scale,
+                                           w * 120 / (int32_t)cur_win->scale, h * 120 / (int32_t)cur_win->scale);
+    zwp_text_input_v3_commit(text_input);
+}
+
+// ---- Clipboard ----
 
 typedef struct { bool text, utf8, files; } Offer;
 typedef struct { char *text; size_t len; } Source;
 typedef struct { char *text; size_t len, at; } Sending;
-typedef struct { char *text; size_t len, cap; uint32_t kind, primary; } Receiving;
+typedef struct { char *text; size_t len, cap; uint32_t kind, win, primary; } Receiving;
 
 static struct wl_data_offer *selection, *drag;
 static struct zwp_primary_selection_offer_v1 *primary;
@@ -473,18 +702,18 @@ static void receive_more(int fd, void *data) {
         if (n < 0 && (errno == EAGAIN || errno == EINTR)) return;
         break;
     }
-    kj_push((KjEvent){.kind = r->kind, .a = r->primary}, r->text, r->len);
+    kj_push((KjEvent){.kind = r->kind, .win = r->win, .a = r->primary}, r->text, r->len);
     unwatch(fd);
     close(fd);
     free(r->text);
     free(r);
 }
-static int receive(uint32_t kind, uint32_t is_primary, int *write_end) {
+static int receive(uint32_t kind, uint32_t win, uint32_t is_primary, int *write_end) {
     int p[2];
     if (pipe2(p, O_CLOEXEC)) return -1;
     fcntl(p[0], F_SETFL, O_NONBLOCK);
     Receiving *r = calloc(1, sizeof *r);
-    r->kind = kind; r->primary = is_primary;
+    r->kind = kind; r->win = win; r->primary = is_primary;
     kj_watch_fd(p[0], receive_more, r);
     *write_end = p[1];
     return p[0];
@@ -499,18 +728,20 @@ static void on_data_offer(void *d, struct wl_data_device *v, struct wl_data_offe
 static void on_selection(void *d, struct wl_data_device *v, struct wl_data_offer *o) { drop_offer(selection); selection = o; }
 static void on_drag_enter(void *d, struct wl_data_device *v, uint32_t s, struct wl_surface *f, wl_fixed_t x, wl_fixed_t y, struct wl_data_offer *o) {
     drag = o;
+    dnd_win = win_by_surface(f);
     if (!o) return;
     Offer *mimes = wl_data_offer_get_user_data(o);
     wl_data_offer_accept(o, s, mimes->files ? "text/uri-list" : mimes->utf8 ? "text/plain;charset=utf-8" : mimes->text ? "text/plain" : NULL);
     wl_data_offer_set_actions(o, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
 }
-static void on_drag_leave(void *d, struct wl_data_device *v) { if (drag != selection) drop_offer(drag); drag = NULL; }
+static void on_drag_leave(void *d, struct wl_data_device *v) { if (drag != selection) drop_offer(drag); drag = NULL; dnd_win = NULL; }
 static void on_drag_motion(void *d, struct wl_data_device *v, uint32_t t, wl_fixed_t x, wl_fixed_t y) {}
 static void on_drop(void *d, struct wl_data_device *v) {
     if (!drag) return;
     Offer *mimes = wl_data_offer_get_user_data(drag);
+    uint32_t wid = dnd_win ? dnd_win->id : (cur_win ? cur_win->id : 0);
     int to;
-    if ((mimes->files || mimes->utf8 || mimes->text) && receive(mimes->files ? EV_DROP : EV_PASTE, 0, &to) >= 0) {
+    if ((mimes->files || mimes->utf8 || mimes->text) && receive(mimes->files ? EV_DROP : EV_PASTE, wid, 0, &to) >= 0) {
         wl_data_offer_receive(drag, mimes->files ? "text/uri-list" : mimes->utf8 ? "text/plain;charset=utf-8" : "text/plain", to);
         close(to);
         wl_data_offer_finish(drag);
@@ -527,14 +758,13 @@ static void on_primary(void *d, struct zwp_primary_selection_device_v1 *v, struc
 }
 static const struct zwp_primary_selection_device_v1_listener primary_listener = {on_primary_offer, on_primary};
 
-// Ask for the clipboard. The text comes later as EV_PASTE.
 bool kj_paste(bool from_primary) {
-    if (egl_pending) return false;
+    if (egl_pending || !cur_win) return false;
     Offer *mimes = from_primary ? (primary ? zwp_primary_selection_offer_v1_get_user_data(primary) : NULL) : (selection ? wl_data_offer_get_user_data(selection) : NULL);
     if (!mimes || !(mimes->utf8 || mimes->text)) return false;
     const char *mime = mimes->utf8 ? "text/plain;charset=utf-8" : "text/plain";
     int to;
-    if (receive(EV_PASTE, from_primary, &to) < 0) return false;
+    if (receive(EV_PASTE, cur_win->id, from_primary, &to) < 0) return false;
     if (from_primary) zwp_primary_selection_offer_v1_receive(primary, mime, to); else wl_data_offer_receive(selection, mime, to);
     close(to);
     return true;
@@ -594,11 +824,12 @@ void kj_copy(const uint8_t *text, size_t len, bool to_primary) {
     }
 }
 
-// ---- Start ----
+// ---- Registry & Seat ----
 
 static void on_seat_caps(void *d, struct wl_seat *s, uint32_t caps) {
     if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !keyboard) { keyboard = wl_seat_get_keyboard(s); wl_keyboard_add_listener(keyboard, &keyboard_listener, NULL); }
     if ((caps & WL_SEAT_CAPABILITY_POINTER) && !pointer) { pointer = wl_seat_get_pointer(s); wl_pointer_add_listener(pointer, &pointer_listener, NULL); }
+    if ((caps & WL_SEAT_CAPABILITY_TOUCH) && !touch) { touch = wl_seat_get_touch(s); wl_touch_add_listener(touch, &touch_listener, NULL); }
 }
 static void on_seat_name(void *d, struct wl_seat *s, const char *n) {}
 static const struct wl_seat_listener seat_listener = {on_seat_caps, on_seat_name};
@@ -618,38 +849,82 @@ static void on_global(void *d, struct wl_registry *r, uint32_t name, const char 
     BIND(primary_manager, zwp_primary_selection_device_manager_v1, 1)
     BIND(input_manager, zwp_text_input_manager_v3, 1)
     BIND(activation, xdg_activation_v1, 1)
+    BIND(system_bell, xdg_system_bell_v1, 1)
+    BIND(tag_mgr, xdg_toplevel_tag_manager_v1, 1)
+    if (!bg_effect_mgr && !strcmp(kind, ext_background_effect_manager_v1_interface.name)) {
+        bg_effect_mgr = wl_registry_bind(r, name, &ext_background_effect_manager_v1_interface, 1);
+        ext_background_effect_manager_v1_add_listener(bg_effect_mgr, &bg_caps_listener, NULL);
+        return;
+    }
+    if (!strcmp(kind, wl_output_interface.name)) {
+        for (int i = 0; i < MAX_OUTPUTS; i++) {
+            if (!outputs[i]) {
+                OutputInfo *o = calloc(1, sizeof *o);
+                o->name = name; o->dpi = 96.0f;
+                o->output = wl_registry_bind(r, name, &wl_output_interface, least(v, 4));
+                wl_output_add_listener(o->output, &output_listener, o);
+                outputs[i] = o;
+                break;
+            }
+        }
+    }
 }
-static void on_global_gone(void *d, struct wl_registry *r, uint32_t name) {}
+static void on_global_gone(void *d, struct wl_registry *r, uint32_t name) {
+    for (int i = 0; i < MAX_OUTPUTS; i++) {
+        if (outputs[i] && outputs[i]->name == name) {
+            for (int k = 0; k < MAX_WINDOWS; k++) if (wins[k] && wins[k]->output == outputs[i]) wins[k]->output = NULL;
+            wl_output_destroy(outputs[i]->output);
+            free(outputs[i]);
+            outputs[i] = NULL;
+            break;
+        }
+    }
+}
 static const struct wl_registry_listener registry_listener = {on_global, on_global_gone};
 
 static void on_signal(int fd, void *data) {
     struct signalfd_siginfo s;
     while (read(fd, &s, sizeof s) == sizeof s) {
-        if (s.ssi_signo == SIGCHLD) child_ended = true; else kj_push((KjEvent){.kind = EV_RELOAD}, NULL, 0);
+        if (s.ssi_signo == SIGCHLD) child_ended = true;
+        else if (s.ssi_signo == SIGUSR1) kj_push((KjEvent){.kind = EV_SIGNAL, .a = 1}, NULL, 0);
+        else if (s.ssi_signo == SIGUSR2) kj_push((KjEvent){.kind = EV_SIGNAL, .a = 2}, NULL, 0);
+        else if (s.ssi_signo == SIGHUP) kj_push((KjEvent){.kind = EV_SIGNAL, .a = 3}, NULL, 0);
     }
 }
 
-// Call this before the first thread and before kj_spawn.
 void kj_start(void) {
     sigset_t set;
     sigemptyset(&set);
-    sigaddset(&set, SIGCHLD); sigaddset(&set, SIGUSR1); sigaddset(&set, SIGUSR2);
+    sigaddset(&set, SIGCHLD); sigaddset(&set, SIGUSR1); sigaddset(&set, SIGUSR2); sigaddset(&set, SIGHUP);
     sigprocmask(SIG_BLOCK, &set, NULL);
     signal(SIGPIPE, SIG_IGN);
     kj_watch_fd(signalfd(-1, &set, SFD_NONBLOCK | SFD_CLOEXEC), on_signal, NULL);
     kj_picture_start();
 }
 
-// Connect to the compositor. The program can start its other work while the answers come.
+static bool seat_initialized = false;
+
 bool kj_connect(void) {
+    if (display) return true;
     display = wl_display_connect(NULL);
     if (!display) return false;
     repeat_fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
     kj_watch_fd(repeat_fd, on_repeat, NULL);
     wl_registry_add_listener(wl_display_get_registry(display), &registry_listener, NULL);
     wl_display_roundtrip(display);
+    if (wm) xdg_wm_base_add_listener(wm, &wm_listener, NULL);
+    if (seat && !seat_initialized) {
+        seat_initialized = true;
+        wl_seat_add_listener(seat, &seat_listener, NULL);
+        if (data_manager) { data_device = wl_data_device_manager_get_data_device(data_manager, seat); wl_data_device_add_listener(data_device, &data_listener, NULL); }
+        if (primary_manager) { primary_device = zwp_primary_selection_device_manager_v1_get_device(primary_manager, seat); zwp_primary_selection_device_v1_add_listener(primary_device, &primary_listener, NULL); }
+        if (input_manager) { text_input = zwp_text_input_manager_v3_get_text_input(input_manager, seat); zwp_text_input_v3_add_listener(text_input, &input_listener, NULL); }
+        wl_display_roundtrip(display);
+    }
     return compositor && wm && seat;
 }
+
+void kj_surface_depth(uint32_t bits) { preferred_depth = bits; }
 
 static bool make_context(EGLConfig config) {
     const int versions[][2] = {{4, 3}, {3, 3}};
@@ -660,68 +935,201 @@ static bool make_context(EGLConfig config) {
     return context != EGL_NO_CONTEXT;
 }
 
-static bool choose(EGLConfig *config, EGLint kind) {
-    EGLint want[] = {EGL_SURFACE_TYPE, kind, EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_NONE};
+static bool choose_with_bits(EGLConfig *config, EGLint kind, EGLint rgb, EGLint alpha) {
+    EGLint want[] = {EGL_SURFACE_TYPE, kind, EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT, EGL_RED_SIZE, rgb, EGL_GREEN_SIZE, rgb, EGL_BLUE_SIZE, rgb, EGL_ALPHA_SIZE, alpha, EGL_NONE};
     EGLConfig all[128];
     EGLint n = 0;
-    if (!eglInitialize(egl, NULL, NULL) || !eglBindAPI(EGL_OPENGL_API) || !eglChooseConfig(egl, want, all, 128, &n) || n < 1) return false;
+    if (!eglChooseConfig(egl, want, all, 128, &n) || n < 1) return false;
     *config = all[0];
     for (EGLint i = 0; i < n; i++) {
         EGLint r;
         eglGetConfigAttrib(egl, all[i], EGL_RED_SIZE, &r);
-        if (r == 8) { *config = all[i]; break; }
+        if (r == rgb) { *config = all[i]; break; }
     }
     return true;
+}
+
+static bool choose(EGLConfig *config, EGLint kind) {
+    if (!eglInitialize(egl, NULL, NULL) || !eglBindAPI(EGL_OPENGL_API)) return false;
+    if (preferred_depth == 16 && choose_with_bits(config, kind, 16, 16)) return true;
+    if ((preferred_depth == 10 || preferred_depth == 16) && choose_with_bits(config, kind, 10, 2)) return true;
+    return choose_with_bits(config, kind, 8, 8);
 }
 
 static void *egl_init_worker(void *arg) {
     (void)arg;
     egl = eglGetPlatformDisplay(EGL_PLATFORM_WAYLAND_KHR, display, NULL);
-    if (egl == EGL_NO_DISPLAY || !choose(&egl_config, EGL_WINDOW_BIT)) {
-        egl_init_err = 1;
-    } else if (!make_context(egl_config)) {
-        egl_init_err = 2;
-    } else {
-        egl_init_err = 0;
-    }
+    if (egl == EGL_NO_DISPLAY || !choose(&egl_config, EGL_WINDOW_BIT)) egl_init_err = 1;
+    else if (!make_context(egl_config)) egl_init_err = 2;
+    else egl_init_err = 0;
     atomic_store_explicit(&egl_done, true, memory_order_release);
-    if (egl_done_fd >= 0) {
-        uint64_t one = 1;
-        if (write(egl_done_fd, &one, sizeof one) < 0) {}
-    }
+    if (egl_done_fd >= 0) { uint64_t one = 1; if (write(egl_done_fd, &one, sizeof one) < 0) {} }
     return NULL;
+}
+
+static Win *alloc_win(int32_t w, int32_t h) {
+    int slot = -1;
+    for (int i = 0; i < MAX_WINDOWS; i++) if (!wins[i]) { slot = i; break; }
+    if (slot < 0) return NULL;
+    Win *win = calloc(1, sizeof *win);
+    win->id = next_win_id++;
+    if (win->id == 0) win->id = next_win_id++;
+    win->width = w > 0 ? w : 960;
+    win->height = h > 0 ? h : 600;
+    win->scale = 120;
+    win->pointer_shape = 9;
+    wins[slot] = win;
+    return win;
+}
+
+static bool init_wl_window(Win *win, const char *name, const char *id, const char *tag, uint32_t csd_pref, bool maximized, bool fullscreen) {
+    win->surface = wl_compositor_create_surface(compositor);
+    wl_surface_add_listener(win->surface, &wl_surface_listener_, win);
+    if (viewporter) win->viewport = wp_viewporter_get_viewport(viewporter, win->surface);
+    if (scales && win->viewport) {
+        win->frac_scale = wp_fractional_scale_manager_v1_get_fractional_scale(scales, win->surface);
+        wp_fractional_scale_v1_add_listener(win->frac_scale, &scale_listener, win);
+    }
+    win->shell_surface = xdg_wm_base_get_xdg_surface(wm, win->surface);
+    xdg_surface_add_listener(win->shell_surface, &surface_listener, win);
+    win->toplevel = xdg_surface_get_toplevel(win->shell_surface);
+    xdg_toplevel_add_listener(win->toplevel, &toplevel_listener, win);
+    xdg_toplevel_set_title(win->toplevel, name);
+    xdg_toplevel_set_app_id(win->toplevel, id);
+    if (tag && *tag && tag_mgr) xdg_toplevel_tag_manager_v1_set_toplevel_tag(tag_mgr, win->toplevel, tag);
+    if (decorations) {
+        win->decoration = zxdg_decoration_manager_v1_get_toplevel_decoration(decorations, win->toplevel);
+        zxdg_toplevel_decoration_v1_add_listener(win->decoration, &deco_listener, win);
+        if (csd_pref == 1) zxdg_toplevel_decoration_v1_set_mode(win->decoration, ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
+        else if (csd_pref == 0) zxdg_toplevel_decoration_v1_set_mode(win->decoration, ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+    } else if (csd_pref != 2) {
+        win->csd_active = true;
+    }
+    if (maximized) xdg_toplevel_set_maximized(win->toplevel);
+    if (fullscreen) xdg_toplevel_set_fullscreen(win->toplevel, NULL);
+    const char *token = getenv("XDG_ACTIVATION_TOKEN");
+    if (activation && token && !wins[1]) xdg_activation_v1_activate(activation, token, win->surface);
+    wl_surface_commit(win->surface);
+    wl_display_flush(display);
+    while (!win->configured) if (wl_display_dispatch(display) < 0) return false;
+    wl_display_flush(display);
+    return true;
+}
+
+static bool attach_win_egl(Win *win) {
+    int32_t pw = pixels(win, win->width), ph = pixels(win, win->height);
+    win->egl_window = wl_egl_window_create(win->surface, pw > 0 ? pw : 1, ph > 0 ? ph : 1);
+    win->egl_surface = eglCreatePlatformWindowSurface(egl, egl_config, win->egl_window, NULL);
+    if (win->egl_surface == EGL_NO_SURFACE) return false;
+    if (!eglMakeCurrent(egl, win->egl_surface, win->egl_surface, context)) return false;
+    bound_egl_surface = win->egl_surface;
+    eglSwapInterval(egl, 0);
+    return true;
+}
+
+// Initialize EGL synchronously for server mode (before any windows exist).
+int32_t kj_init_gl_headless(void) {
+    if (gl_ready) return 0;
+    egl = eglGetPlatformDisplay(EGL_PLATFORM_WAYLAND_KHR, display, NULL);
+    if (egl == EGL_NO_DISPLAY || !choose(&egl_config, EGL_WINDOW_BIT)) return 1;
+    if (!make_context(egl_config)) return 2;
+    gl_ready = true;
+    return 0;
+}
+
+// Create a new window (for server mode or multi-window). Returns win_id (0 on failure).
+uint32_t kj_win_create(const uint8_t *title, size_t title_len, const uint8_t *app_id, size_t app_len,
+                       const uint8_t *tag, size_t tag_len, int32_t w, int32_t h,
+                       uint32_t csd_pref, bool maximized, bool fullscreen) {
+    if (!gl_ready && kj_init_gl_headless() != 0) return 0;
+    Win *win = alloc_win(w, h);
+    if (!win) return 0;
+    char *name = strndup((const char *)title, title_len);
+    char *id = strndup((const char *)app_id, app_len);
+    char *t = tag_len ? strndup((const char *)tag, tag_len) : NULL;
+    bool ok = init_wl_window(win, name, id, t, csd_pref, maximized, fullscreen);
+    free(name); free(id); free(t);
+    if (!ok || !attach_win_egl(win)) {
+        // Cleanup failed window.
+        for (int i = 0; i < MAX_WINDOWS; i++) if (wins[i] == win) { wins[i] = NULL; break; }
+        if (win->egl_surface != EGL_NO_SURFACE) eglDestroySurface(egl, win->egl_surface);
+        if (win->egl_window) wl_egl_window_destroy(win->egl_window);
+        if (win->toplevel) xdg_toplevel_destroy(win->toplevel);
+        if (win->shell_surface) xdg_surface_destroy(win->shell_surface);
+        if (win->surface) wl_surface_destroy(win->surface);
+        free(win);
+        return 0;
+    }
+    cur_win = win;
+    return win->id;
+}
+
+void kj_win_destroy(uint32_t id) {
+    Win *w = win_by_id(id);
+    if (!w) return;
+    for (int i = 0; i < MAX_WINDOWS; i++) if (wins[i] == w) { wins[i] = NULL; break; }
+    if (key_win == w) key_win = NULL;
+    if (ptr_win == w) ptr_win = NULL;
+    if (dnd_win == w) dnd_win = NULL;
+    if (ime_win == w) ime_win = NULL;
+    for (int i = 0; i < 16; i++) if (touch_wins[i] == w) { touch_wins[i] = NULL; touch_active[i] = false; }
+    if (bound_egl_surface == w->egl_surface) {
+        eglMakeCurrent(egl, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        bound_egl_surface = EGL_NO_SURFACE;
+    }
+    if (w->egl_surface != EGL_NO_SURFACE) eglDestroySurface(egl, w->egl_surface);
+    if (w->egl_window) wl_egl_window_destroy(w->egl_window);
+    if (w->frame) wl_callback_destroy(w->frame);
+    if (w->bg_effect) ext_background_effect_surface_v1_destroy(w->bg_effect);
+    if (w->decoration) zxdg_toplevel_decoration_v1_destroy(w->decoration);
+    if (w->frac_scale) wp_fractional_scale_v1_destroy(w->frac_scale);
+    if (w->viewport) wp_viewport_destroy(w->viewport);
+    if (w->toplevel) xdg_toplevel_destroy(w->toplevel);
+    if (w->shell_surface) xdg_surface_destroy(w->shell_surface);
+    if (w->surface) wl_surface_destroy(w->surface);
+    if (cur_win == w) {
+        cur_win = NULL;
+        for (int i = 0; i < MAX_WINDOWS; i++) if (wins[i]) { cur_win = wins[i]; break; }
+    }
+    free(w);
+    if (display) wl_display_flush(display);
+}
+
+bool kj_win_use(uint32_t id) {
+    Win *w = win_by_id(id);
+    if (!w) return false;
+    cur_win = w;
+    if (gl_ready && !offscreen && w->egl_surface != EGL_NO_SURFACE && bound_egl_surface != w->egl_surface) {
+        if (!eglMakeCurrent(egl, w->egl_surface, w->egl_surface, context)) return false;
+        bound_egl_surface = w->egl_surface;
+    }
+    return true;
 }
 
 int32_t kj_finish_gl(void);
 
-// Create the Wayland surface, wait for initial configure, and kick off EGL init on a background thread.
+// Standalone fast-startup surface creation (background EGL init).
+static uint32_t open_csd_pref = 0;
+static bool open_maximized = false;
+static bool open_fullscreen = false;
+static char open_tag[128] = "";
+
+void kj_open_options(uint32_t csd_pref, bool maximized, bool fullscreen, const uint8_t *tag, size_t tag_len) {
+    open_csd_pref = csd_pref;
+    open_maximized = maximized;
+    open_fullscreen = fullscreen;
+    if (tag_len > 0 && tag_len < sizeof open_tag) { memcpy(open_tag, tag, tag_len); open_tag[tag_len] = 0; }
+    else open_tag[0] = 0;
+}
+
 int32_t kj_open_surface(const uint8_t *title, size_t title_len, const uint8_t *app_id, size_t app_len, int32_t w, int32_t h) {
-    if (w > 0) width = w;
-    if (h > 0) height = h;
+    Win *win = alloc_win(w, h);
+    if (!win) return 3;
+    cur_win = win;
     char *name = strndup((const char *)title, title_len), *id = strndup((const char *)app_id, app_len);
-    surface = wl_compositor_create_surface(compositor);
-    wl_surface_add_listener(surface, &wl_surface_listener_, NULL);
-    if (viewporter) viewport = wp_viewporter_get_viewport(viewporter, surface);
-    if (scales && viewport) wp_fractional_scale_v1_add_listener(wp_fractional_scale_manager_v1_get_fractional_scale(scales, surface), &scale_listener, NULL);
-    xdg_wm_base_add_listener(wm, &wm_listener, NULL);
-    shell_surface = xdg_wm_base_get_xdg_surface(wm, surface);
-    xdg_surface_add_listener(shell_surface, &surface_listener, NULL);
-    toplevel = xdg_surface_get_toplevel(shell_surface);
-    xdg_toplevel_add_listener(toplevel, &toplevel_listener, NULL);
-    xdg_toplevel_set_title(toplevel, name);
-    xdg_toplevel_set_app_id(toplevel, id);
-    if (decorations) zxdg_toplevel_decoration_v1_set_mode(zxdg_decoration_manager_v1_get_toplevel_decoration(decorations, toplevel), ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
-    wl_seat_add_listener(seat, &seat_listener, NULL);
-    if (data_manager) { data_device = wl_data_device_manager_get_data_device(data_manager, seat); wl_data_device_add_listener(data_device, &data_listener, NULL); }
-    if (primary_manager) { primary_device = zwp_primary_selection_device_manager_v1_get_device(primary_manager, seat); zwp_primary_selection_device_v1_add_listener(primary_device, &primary_listener, NULL); }
-    if (input_manager) { text_input = zwp_text_input_manager_v3_get_text_input(input_manager, seat); zwp_text_input_v3_add_listener(text_input, &input_listener, NULL); }
-    const char *token = getenv("XDG_ACTIVATION_TOKEN");
-    if (activation && token) xdg_activation_v1_activate(activation, token, surface);
-    wl_surface_commit(surface);
-    wl_display_flush(display);
+    bool ok = init_wl_window(win, name, id, open_tag, open_csd_pref, open_maximized, open_fullscreen);
     free(name); free(id);
-    while (!configured) if (wl_display_dispatch(display) < 0) return 3;
-    wl_display_flush(display);
+    if (!ok) return 3;
 
     egl_done_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     atomic_store_explicit(&egl_done, false, memory_order_relaxed);
@@ -732,40 +1140,33 @@ int32_t kj_open_surface(const uint8_t *title, size_t title_len, const uint8_t *a
         return 0;
     }
     if (egl_done_fd >= 0) { close(egl_done_fd); egl_done_fd = -1; }
-    // Fallback to synchronous init if thread creation failed.
     egl_init_worker(NULL);
     return kj_finish_gl();
 }
 
-// Complete EGL window surface binding on the main thread after background EGL initialization finishes.
 int32_t kj_finish_gl(void) {
     if (gl_ready) return 0;
-    if (egl_pending) {
-        pthread_join(egl_thread, NULL);
-        egl_pending = false;
-    }
+    if (egl_pending) { pthread_join(egl_thread, NULL); egl_pending = false; }
     if (egl_done_fd >= 0) { close(egl_done_fd); egl_done_fd = -1; }
     if (egl_init_err != 0) return egl_init_err;
-    egl_window = wl_egl_window_create(surface, pixels(width), pixels(height));
-    egl_surface = eglCreatePlatformWindowSurface(egl, egl_config, egl_window, NULL);
-    if (egl_surface == EGL_NO_SURFACE || !eglMakeCurrent(egl, egl_surface, egl_surface, context)) return 4;
-    eglSwapInterval(egl, 0);
+    if (!cur_win || !attach_win_egl(cur_win)) return 4;
     gl_ready = true;
     return 0;
 }
 
-// Open the window synchronously. Return 0, or the step that failed.
 int32_t kj_open(const uint8_t *title, size_t title_len, const uint8_t *app_id, size_t app_len, int32_t w, int32_t h) {
     int32_t r = kj_open_surface(title, title_len, app_id, app_len, w, h);
     if (r != 0) return r;
     return kj_finish_gl();
 }
 
-// Make an OpenGL context without a window, for the tests and for pictures.
 int32_t kj_open_offscreen(int32_t w, int32_t h, uint32_t s) {
     offscreen = true;
     gl_ready = true;
-    width = w; height = h; scale = s;
+    Win *win = alloc_win(w, h);
+    if (!win) return 1;
+    win->scale = s;
+    cur_win = win;
     egl = eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL);
     EGLConfig config;
     if (egl == EGL_NO_DISPLAY || !choose(&config, EGL_PBUFFER_BIT)) return 1;
@@ -773,14 +1174,25 @@ int32_t kj_open_offscreen(int32_t w, int32_t h, uint32_t s) {
     return eglMakeCurrent(egl, EGL_NO_SURFACE, EGL_NO_SURFACE, context) ? 0 : 4;
 }
 
-void kj_size(int32_t *w, int32_t *h, uint32_t *s) { *w = pixels(width); *h = pixels(height); *s = scale; }
+void kj_size(int32_t *w, int32_t *h, uint32_t *s) {
+    if (!cur_win) { *w = 960; *h = 600; *s = 120; return; }
+    *w = pixels(cur_win, cur_win->width);
+    *h = pixels(cur_win, cur_win->height);
+    *s = cur_win->scale;
+}
 
-// ---- The loop ----
+void kj_win_metrics(float *dpi, uint32_t *screen_w, uint32_t *screen_h, uint32_t *state_bits) {
+    OutputInfo *o = (cur_win && cur_win->output) ? cur_win->output : outputs[0];
+    *dpi = o ? o->dpi : 96.0f;
+    *screen_w = (o && o->mode_w > 0) ? (uint32_t)o->mode_w : 1920;
+    *screen_h = (o && o->mode_h > 0) ? (uint32_t)o->mode_h : 1080;
+    *state_bits = cur_win ? (cur_win->state_bits | (cur_win->csd_active ? WIN_CSD : 0)) : 0;
+}
+
+// ---- Main wait loop ----
 
 typedef struct { int32_t fd; uint32_t want_write, ready; } KjPty;
 
-// Wait for something to happen, and set `ready` of each PTY: 1 it has output, 2 it takes input, 4 it closed.
-// Return bits: 1 a program ended, 2 the window is gone, 4 background EGL init finished.
 uint32_t kj_wait(KjPty *ptys, size_t pty_count, int32_t timeout) {
     static struct pollfd *fds;
     static size_t room;
@@ -801,7 +1213,7 @@ uint32_t kj_wait(KjPty *ptys, size_t pty_count, int32_t timeout) {
         fds[1 + i * 2] = (struct pollfd){rfd, POLLIN, 0};
         fds[1 + i * 2 + 1] = (struct pollfd){ptys[i].want_write ? ptys[i].fd : -1, POLLOUT, 0};
     }
-    Watch now[64];
+    Watch now[128];
     memcpy(now, watches, n * sizeof *now);
     for (size_t i = 0; i < n; i++) fds[first + i] = (struct pollfd){now[i].fd, now[i].events, 0};
     int got = poll(fds, first + n, timeout);
@@ -829,59 +1241,136 @@ double kj_now(void) {
     return t.tv_sec + t.tv_nsec * 1e-9;
 }
 
-bool kj_frame_ready(void) { return offscreen || (gl_ready && configured && !frame); }
+bool kj_frame_ready(void) { return offscreen || (gl_ready && cur_win && cur_win->configured && !cur_win->frame); }
 
 void kj_swap(void) {
-    if (offscreen) return;
-    frame = wl_surface_frame(surface);
-    wl_callback_add_listener(frame, &frame_listener, NULL);
-    eglSwapBuffers(egl, egl_surface);
+    if (offscreen || !cur_win) return;
+    cur_win->frame = wl_surface_frame(cur_win->surface);
+    wl_callback_add_listener(cur_win->frame, &frame_listener, cur_win);
+    eglSwapBuffers(egl, cur_win->egl_surface);
 }
 
 void *kj_gl(const char *name) { return eglGetProcAddress(name); }
 
-// ---- Requests to the compositor ----
+// ---- Window requests to compositor ----
 
 void kj_title(const uint8_t *title, size_t len) {
-    if (!toplevel || egl_pending) return;
+    if (!cur_win || !cur_win->toplevel || egl_pending) return;
     char *t = strndup((const char *)title, len > 1024 ? 1024 : len);
-    xdg_toplevel_set_title(toplevel, t);
+    xdg_toplevel_set_title(cur_win->toplevel, t);
     free(t);
 }
-void kj_fullscreen(bool on) { if (toplevel && !egl_pending) { if (on) xdg_toplevel_set_fullscreen(toplevel, NULL); else xdg_toplevel_unset_fullscreen(toplevel); } }
+void kj_set_app_id(const uint8_t *app_id, size_t len) {
+    if (!cur_win || !cur_win->toplevel || egl_pending) return;
+    char *id = strndup((const char *)app_id, len > 512 ? 512 : len);
+    xdg_toplevel_set_app_id(cur_win->toplevel, id);
+    free(id);
+}
+void kj_set_tag(const uint8_t *tag, size_t len) {
+    if (!cur_win || !cur_win->toplevel || !tag_mgr || egl_pending) return;
+    char *t = strndup((const char *)tag, len > 512 ? 512 : len);
+    xdg_toplevel_tag_manager_v1_set_toplevel_tag(tag_mgr, cur_win->toplevel, t);
+    free(t);
+}
+void kj_fullscreen(bool on) {
+    if (!cur_win || !cur_win->toplevel || egl_pending) return;
+    if (on) xdg_toplevel_set_fullscreen(cur_win->toplevel, NULL);
+    else xdg_toplevel_unset_fullscreen(cur_win->toplevel);
+}
+void kj_maximize(bool on) {
+    if (!cur_win || !cur_win->toplevel || egl_pending) return;
+    if (on) xdg_toplevel_set_maximized(cur_win->toplevel);
+    else xdg_toplevel_unset_maximized(cur_win->toplevel);
+}
+void kj_minimize(void) {
+    if (!cur_win || !cur_win->toplevel || egl_pending) return;
+    xdg_toplevel_set_minimized(cur_win->toplevel);
+}
+void kj_win_move(void) {
+    if (!cur_win || !cur_win->toplevel || !seat || egl_pending) return;
+    xdg_toplevel_move(cur_win->toplevel, seat, serial);
+}
+void kj_win_resize_edge(uint32_t edge) {
+    if (!cur_win || !cur_win->toplevel || !seat || egl_pending) return;
+    xdg_toplevel_resize(cur_win->toplevel, seat, serial, edge);
+}
+void kj_win_resize_request(int32_t pix_w, int32_t pix_h) {
+    if (!cur_win || egl_pending || pix_w < 16 || pix_h < 16) return;
+    if (cur_win->state_bits & (WIN_FULLSCREEN | WIN_MAXIMIZED | WIN_TILED)) return;
+    int32_t lw = (int32_t)((int64_t)pix_w * 120 / cur_win->scale);
+    int32_t lh = (int32_t)((int64_t)pix_h * 120 / cur_win->scale);
+    if (lw == cur_win->width && lh == cur_win->height) return;
+    cur_win->width = lw; cur_win->height = lh;
+    apply_size(cur_win);
+}
 
-// An opaque window costs the compositor less.
 void kj_opaque(bool on) {
-    if (!surface || egl_pending) return;
-    if (!on) { wl_surface_set_opaque_region(surface, NULL); return; }
+    if (!cur_win || !cur_win->surface || egl_pending) return;
+    if (!on) { wl_surface_set_opaque_region(cur_win->surface, NULL); return; }
     struct wl_region *all = wl_compositor_create_region(compositor);
     wl_region_add(all, 0, 0, INT32_MAX, INT32_MAX);
-    wl_surface_set_opaque_region(surface, all);
+    wl_surface_set_opaque_region(cur_win->surface, all);
     wl_region_destroy(all);
 }
 
+void kj_blur(bool on) {
+    if (!cur_win || !cur_win->surface || !bg_effect_mgr || egl_pending) return;
+    if (!(bg_effect_caps & EXT_BACKGROUND_EFFECT_MANAGER_V1_CAPABILITY_BLUR)) return;
+    if (on == cur_win->blur_on) return;
+    cur_win->blur_on = on;
+    if (on) {
+        if (!cur_win->bg_effect) cur_win->bg_effect = ext_background_effect_manager_v1_get_background_effect(bg_effect_mgr, cur_win->surface);
+        struct wl_region *r = wl_compositor_create_region(compositor);
+        wl_region_add(r, 0, 0, INT32_MAX, INT32_MAX);
+        ext_background_effect_surface_v1_set_blur_region(cur_win->bg_effect, r);
+        wl_region_destroy(r);
+    } else if (cur_win->bg_effect) {
+        ext_background_effect_surface_v1_set_blur_region(cur_win->bg_effect, NULL);
+    }
+}
+
+void kj_system_bell(void) {
+    if (!system_bell || egl_pending) return;
+    xdg_system_bell_v1_ring(system_bell, cur_win ? cur_win->surface : NULL);
+}
+
+bool kj_has_activation(void) { return activation != NULL; }
+
 static void on_token(void *d, struct xdg_activation_token_v1 *t, const char *token) {
-    xdg_activation_v1_activate(activation, token, surface);
+    Win *w = d;
+    if (w && w->surface) xdg_activation_v1_activate(activation, token, w->surface);
     xdg_activation_token_v1_destroy(t);
 }
 static const struct xdg_activation_token_v1_listener token_listener = {on_token};
-// Ask for attention.
+
 void kj_urgent(void) {
-    if (!activation || !surface || egl_pending) return;
+    if (!activation || !cur_win || !cur_win->surface || egl_pending) return;
     struct xdg_activation_token_v1 *t = xdg_activation_v1_get_activation_token(activation);
-    xdg_activation_token_v1_add_listener(t, &token_listener, NULL);
-    xdg_activation_token_v1_set_surface(t, surface);
+    xdg_activation_token_v1_add_listener(t, &token_listener, cur_win);
+    xdg_activation_token_v1_set_surface(t, cur_win->surface);
     xdg_activation_token_v1_commit(t);
+}
+
+void kj_activate_token(const uint8_t *token, size_t len) {
+    if (!activation || !cur_win || !cur_win->surface || len == 0 || egl_pending) return;
+    char *tok = strndup((const char *)token, len);
+    xdg_activation_v1_activate(activation, tok, cur_win->surface);
+    free(tok);
 }
 
 void kj_close(void) {
     kj_ctl_stop();
+    kj_server_stop();
     if (egl_pending) { pthread_join(egl_thread, NULL); egl_pending = false; }
     if (egl_done_fd >= 0) { close(egl_done_fd); egl_done_fd = -1; }
     free(pending_keymap); pending_keymap = NULL; pending_keymap_len = 0; pending_keymap_dirty = false;
-    if (egl != EGL_NO_DISPLAY) { eglMakeCurrent(egl, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT); if (egl_surface != EGL_NO_SURFACE) eglDestroySurface(egl, egl_surface); eglTerminate(egl); }
-    if (toplevel) xdg_toplevel_destroy(toplevel);
-    if (shell_surface) xdg_surface_destroy(shell_surface);
-    if (surface) wl_surface_destroy(surface);
-    if (display) { wl_display_flush(display); wl_display_disconnect(display); }
+    for (int i = 0; i < MAX_WINDOWS; i++) if (wins[i]) kj_win_destroy(wins[i]->id);
+    if (egl != EGL_NO_DISPLAY) {
+        eglMakeCurrent(egl, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        if (context != EGL_NO_CONTEXT) { eglDestroyContext(egl, context); context = EGL_NO_CONTEXT; }
+        eglTerminate(egl);
+        egl = EGL_NO_DISPLAY;
+    }
+    if (display) { wl_display_flush(display); wl_display_disconnect(display); display = NULL; }
+    gl_ready = false;
 }

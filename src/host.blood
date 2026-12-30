@@ -50,6 +50,7 @@ pub shareable extern service Gl {
 @repr(C) @derive(Copy)
 pub struct Event {
     pub kind: u32 = 0
+    pub win: u32 = 0
     pub a: u32 = 0
     pub b: u32 = 0
     pub c: u32 = 0
@@ -70,6 +71,7 @@ pub struct Metrics {
     pub underline: f32 = 0.0
     pub thickness: f32 = 0.0
     pub strike: f32 = 0.0
+    pub not_monospace: u32 = 0
 }
 
 @repr(C) @derive(Copy)
@@ -95,11 +97,18 @@ pub struct Pty { pub fd: i32 = -1, pub want_write: u32 = 0, pub ready: u32 = 0 }
 pub shareable extern service Sys {
     fn start() = "kj_start"
     fn connect() -> bool = "kj_connect"
+    fn surface_depth(bits: u32) = "kj_surface_depth"
+    fn open_options(csd_pref: u32, maximized: bool, fullscreen: bool, tag: [u8]) = "kj_open_options"
     fn open(title: [u8], app_id: [u8], w: i32, h: i32) -> i32 = "kj_open"
     fn open_surface(title: [u8], app_id: [u8], w: i32, h: i32) -> i32 = "kj_open_surface"
     fn finish_gl() -> i32 = "kj_finish_gl"
+    fn init_gl_headless() -> i32 = "kj_init_gl_headless"
+    fn win_create(title: [u8], app_id: [u8], tag: [u8], w: i32, h: i32, csd_pref: u32, maximized: bool, fullscreen: bool) -> u32 = "kj_win_create"
+    fn win_destroy(win: u32) = "kj_win_destroy"
+    fn win_use(win: u32) -> bool = "kj_win_use"
     fn open_offscreen(w: i32, h: i32, scale: u32) -> i32 = "kj_open_offscreen"
     fn size(mut w: i32, mut h: i32, mut scale: u32) = "kj_size"
+    fn win_metrics(mut dpi: f32, mut screen_w: u32, mut screen_h: u32, mut state_bits: u32) = "kj_win_metrics"
     fn wait(mut ptys: [Pty], timeout: i32) -> u32 = "kj_wait"
     fn next(mut e: Event) -> bool = "kj_next"
     fn text(mut to: [u8]) = "kj_text"
@@ -107,13 +116,28 @@ pub shareable extern service Sys {
     fn swap() = "kj_swap"
     fn close() = "kj_close"
     fn title(title: [u8]) = "kj_title"
+    fn set_app_id(app_id: [u8]) = "kj_set_app_id"
+    fn set_tag(tag: [u8]) = "kj_set_tag"
     fn fullscreen(on: bool) = "kj_fullscreen"
+    fn maximize(on: bool) = "kj_maximize"
+    fn minimize() = "kj_minimize"
+    fn win_move() = "kj_win_move"
+    fn win_resize_edge(edge: u32) = "kj_win_resize_edge"
+    fn win_resize_request(w: i32, h: i32) = "kj_win_resize_request"
     fn opaque(on: bool) = "kj_opaque"
+    fn blur(on: bool) = "kj_blur"
+    fn system_bell() = "kj_system_bell"
+    fn has_activation() -> bool = "kj_has_activation"
     fn urgent() = "kj_urgent"
+    fn activate_token(token: [u8]) = "kj_activate_token"
     fn pointer(shape: u32) = "kj_pointer"
+    fn pointer_hide(hide: bool) = "kj_pointer_hide"
+    fn ime_enable(on: bool) = "kj_ime_enable"
     fn input_at(x: i32, y: i32, w: i32, h: i32) = "kj_input_at"
+    fn keysym(name: [u8]) -> u32 = "kj_keysym"
     fn paste(primary: bool) -> bool = "kj_paste"
     fn copy(text: [u8], primary: bool) = "kj_copy"
+    fn spawn_config(term: [u8], login_shell: bool, utmp: [u8], existing_pty: [u8], env_set: [u8], env_unset: [u8], base_env: [u8]) = "kj_spawn_config"
     fn spawn(args: [u8], cwd: [u8], version: [u8], cols: u32, rows: u32, w: u32, h: u32, pane_id: u64, mut child: i32) -> i32 = "kj_spawn"
     fn pty_size(fd: i32, cols: u32, rows: u32, w: u32, h: u32) = "kj_pty_size"
     fn read(fd: i32, mut to: [u8]) -> i64 = "kj_read"
@@ -124,8 +148,13 @@ pub shareable extern service Sys {
     fn hangup(child: i32) = "kj_hangup"
     fn folder(fd: i32, child: i32, mut to: [u8]) -> u64 = "kj_folder"
     fn launch(args: [u8], cwd: [u8]) -> bool = "kj_launch"
+    fn pipe_cmd(args: [u8], cwd: [u8], input: [u8]) -> bool = "kj_pipe_cmd"
+    fn notify_spawn(win: u32, id: u32, args: [u8]) -> bool = "kj_notify_spawn"
+    fn notify_kill(id: u32) = "kj_notify_kill"
+    fn regex_find(pattern: [u8], text: [u8], mut out: [u32]) -> i32 = "kj_regex_find"
     fn watch(path: [u8]) = "kj_watch"
     fn fonts_preload(name: [u8], size: f32) = "kj_fonts_preload"
+    fn fonts_options(bold: [u8], italic: [u8], bold_italic: [u8], features: [u8], dpi: f32, scale_filter: u32, ligatures: bool) = "kj_fonts_options"
     fn fonts(name: [u8], size: f32, fresh: bool, mut m: Metrics) -> bool = "kj_fonts"
     fn font_own(font: u32) -> bool = "kj_font_own"
     fn find(style: u32, cp: u32, color: bool) -> u64 = "kj_find"
@@ -149,6 +178,15 @@ pub shareable extern service Sys {
     fn ctl_dir(mut to: [u8]) -> u64 = "kj_ctl_dir"
     fn ctl_call(path: [u8], req: [u8]) -> i64 = "kj_ctl_call"
     fn ctl_take(mut to: [u8]) = "kj_ctl_take"
+    fn log_config(level: i32, colorize: i32, use_syslog: bool) = "kj_log_config"
+    fn log(level: i32, msg: [u8]) = "kj_log"
+    fn print_pid(target: [u8]) -> bool = "kj_print_pid"
+    fn env_dump(mut to: [u8]) -> u64 = "kj_env_dump"
+    fn is_client_name() -> bool = "kj_is_client_name"
+    fn server_start(path: [u8], inherited_fd: i32, mut out: [u8], mut out_len: u64) -> bool = "kj_server_start"
+    fn server_reply(client_id: u32, data: [u8], close_after: bool) = "kj_server_reply"
+    fn server_stop() = "kj_server_stop"
+    fn client_run(sock_path: [u8], req: [u8], no_wait: bool) -> i32 = "kj_client_run"
 }
 
 /// What Kaiju needs from the C side. `main` and the picture tests provide it.

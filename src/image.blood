@@ -405,8 +405,8 @@ priv fn sixel_numbers(d: [u8], from: u64, mut n: [u32; 6]) -> (u64, u64) {
 }
 
 /// Go through Sixel data. Without a picture, only find the size.
-priv fn sixel_pass(d: [u8], w: u64, h: u64, mut pixels: Vec<u8>) -> (u64, u64) {
-    let table: Vec<u32> = Vec.from_fn(1024) { i => SIXEL_COLORS[i % 16] }
+priv fn sixel_pass(d: [u8], w: u64, h: u64, mut table: Vec<u32>, max_colors: u32, mut pixels: Vec<u8>) -> (u64, u64) {
+    let mask = std.num.max(max_colors, 16)
     let color = table[0]
     let cr: u8 = (color >> 16).to_u8()
     let cg: u8 = ((color >> 8) & 255).to_u8()
@@ -428,7 +428,7 @@ priv fn sixel_pass(d: [u8], w: u64, h: u64, mut pixels: Vec<u8>) -> (u64, u64) {
             '#' => {
                 let (next, count) = sixel_numbers(d, i, mut n)
                 i = next
-                let slot = (n[0] & 1023).to_u64()
+                let slot = (n[0] % mask).to_u64()
                 if count >= 5 {
                     if n[1] == 2 {
                         let r = std.num.min(n[2], 100) * 255 / 100
@@ -495,19 +495,36 @@ priv fn hls(hue: u32, light: u32, full: u32) -> u32 {
 }
 
 pub fn Term.sixel(mut t: Term, params: [u8], d: [u8]) {
+    if !t.sixel_enabled { return }
+    let reg_count = std.num.clamp(t.sixel_max_colors.to_u64(), 16, 1024)
+    let table: Vec<u32> = if !t.modes.sixel_private_regs && t.sixel_regs.len() == reg_count {
+        t.sixel_regs.clone()
+    } else {
+        Vec.from_fn(reg_count) { i => t.colors.sixel[i % 16] }
+    }
     let none: Vec<u8> = []
-    let (w, h) = sixel_pass(d, 0, 0, mut none)
+    let probe = table.clone()
+    let (w, h) = sixel_pass(d, 0, 0, mut probe, t.sixel_max_colors, mut none)
     let w = std.num.min(w, 4096)
     let h = std.num.min(h, 4096)
     if w == 0 || h == 0 { return }
     let pixels: Vec<u8> = Vec.filled(w * h * 4, 0u8)
-    let _ = sixel_pass(d, w, h, mut pixels)
+    let _ = sixel_pass(d, w, h, mut table, t.sixel_max_colors, mut pixels)
+    if !t.modes.sixel_private_regs { t.sixel_regs = move table }
     let _ = t.images.store(0, 0, w, h, move pixels)
     let col = t.cur.x
+    let row = t.cur.y
     let i = t.images.list.len() - 1
-    t.put(Command {}, i)
-    // The cursor goes to the last row of the picture, in the same column.
-    t.cur.x = col
+    t.put(Command { stay: t.modes.sixel_cursor_right }, i)
+    if t.modes.sixel_cursor_right {
+        let used_cols = (w + t.cell_w - 1) / std.num.max(t.cell_w, 1)
+        t.cur.x = std.num.min(col + used_cols, t.cols - 1)
+        t.cur.y = row
+        t.cur.wrap = false
+    } else {
+        // The cursor goes to the last row of the picture, in the same column.
+        t.cur.x = col
+    }
 }
 
 test "a picture in the kitty protocol" {

@@ -65,6 +65,7 @@ uniform vec3 iAccent;
 uniform vec3 iPalette[16];
 uniform float iOpacity;
 uniform vec4 iPower;          // the glow, the curve, the lines and the noise that the user wants
+uniform int iLinear;          // 1 when gamma-correct linear blending is active
 out vec4 result;
 
 const float TAU = 6.2831853;
@@ -140,6 +141,7 @@ vec4 look(vec2 at);
 void main() {
     vec4 c = look(gl_FragCoord.xy - iOrigin);
     c.rgb = clamp(c.rgb, 0.0, 1.0);
+    if (iLinear != 0) c.rgb = pow(c.rgb, vec3(1.0 / 2.2));
     // Light on a transparent window needs alpha too.
     result = vec4(c.rgb, clamp(max(c.a, max(c.r, max(c.g, c.b))), 0.0, 1.0));
 }
@@ -253,11 +255,17 @@ flat in uint what;
 flat in vec4 paint;
 uniform sampler2D iMask;
 uniform sampler2D iColor;
+uniform int iLinear;
 out vec4 result;
 void main() {
-    if (what == 0u) result = vec4(paint.rgb * paint.a, paint.a);
-    else if (what == 1u) { float a = texelFetch(iMask, ivec2(at), 0).r * paint.a; result = vec4(paint.rgb * a, a); }
-    else result = texelFetch(iColor, ivec2(at), 0) * paint.a;
+    vec3 rgb = iLinear != 0 ? pow(paint.rgb, vec3(2.2)) : paint.rgb;
+    if (what == 0u) result = vec4(rgb * paint.a, paint.a);
+    else if (what == 1u) { float a = texelFetch(iMask, ivec2(at), 0).r * paint.a; result = vec4(rgb * a, a); }
+    else {
+        vec4 tex = texelFetch(iColor, ivec2(at), 0);
+        if (iLinear != 0 && tex.a > 0.0) tex.rgb = pow(clamp(tex.rgb / tex.a, 0.0, 1.0), vec3(2.2)) * tex.a;
+        result = tex * paint.a;
+    }
 }
 "
 

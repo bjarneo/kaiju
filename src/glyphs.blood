@@ -21,11 +21,42 @@ priv struct Atlas { texture: u32 = 0, x: u64 = 0, y: u64 = 0, tall: u64 = 0 }
 
 /// The size of a cell and of the lines in it, in whole pixels.
 @derive(Copy)
-pub struct Cell { pub w: u64 = 8, pub h: u64 = 16, pub base: i32 = 12, pub thick: u64 = 1, pub under: i32 = 14, pub strike: i32 = 8 }
+pub struct Cell { pub w: u64 = 8, pub h: u64 = 16, pub base: i32 = 12, pub thick: u64 = 1, pub strike_thick: u64 = 1, pub under: i32 = 14, pub strike: i32 = 8 }
+
+/// Extra typography options passed when loading fonts.
+pub struct FontOpts {
+    pub bold: str = ""
+    pub italic: str = ""
+    pub bold_italic: str = ""
+    pub features: str = ""
+    pub dpi: f32 = 96.0
+    pub scale: f32 = 1.0
+    pub scale_filter: u32 = 4
+    pub ligatures: bool = true
+    pub letter_spacing: f32 = 0.0
+    pub h_offset: f32 = 0.0
+    pub v_offset: f32 = 0.0
+    pub line_height_px: f32 = 0.0
+    pub underline_offset: f32 = 0.0
+    pub has_underline_offset: bool = false
+    pub underline_thickness: f32 = 0.0
+    pub has_underline_thickness: bool = false
+    pub strikeout_thickness: f32 = 0.0
+    pub has_strikeout_thickness: bool = false
+    pub box_uses_font: bool = false
+    pub box_base_thickness: f32 = 0.04
+    pub box_solid_shades: bool = true
+}
 
 pub struct Fonts {
     pub cell: Cell
     pub list: Vec<Glyph>
+    pub not_monospace: bool = false
+    pub box_uses_font: bool = false
+    pub box_thick: f32 = 1.0
+    pub box_solid_shades: bool = true
+    pub h_offset: i32 = 0
+    pub v_offset: i32 = 0
     /// The number of each glyph below U+3000, for the four styles.
     priv fast: Vec<u32>
     priv slow: Map<u64, u32>
@@ -52,12 +83,24 @@ priv fn new_atlas(color: bool) -> Atlas needs { Host } {
     Atlas { texture: t }
 }
 
-/// Load the fonts. `size` is the height of the font in pixels. Return `.None` when the system has no font.
+/// Load the fonts with default options.
 pub fn Fonts.new(name: str, size: f32, line_height: f32, fresh: bool) -> Option<Fonts> needs { Host } {
-    let .Some(cell) = load_cell(name, size, line_height, fresh) else { return .None }
+    Fonts.new_ex(name, size, line_height, fresh, FontOpts {})
+}
+
+pub fn Fonts.new_ex(name: str, size: f32, line_height: f32, fresh: bool, opts: FontOpts) -> Option<Fonts> needs { Host } {
+    let not_mono = false
+    let .Some(cell) = load_cell(name, size, line_height, fresh, opts, mut not_mono) else { return .None }
+    let box_thick = std.f32.max(1.0, std.f32.round(opts.box_base_thickness * opts.dpi / 72.0 * cell.h.to_f32() * 1.4))
     let f = Fonts {
         cell
         list: []
+        not_monospace: not_mono
+        box_uses_font: opts.box_uses_font
+        box_thick: std.f32.max(cell.thick.to_f32(), box_thick)
+        box_solid_shades: opts.box_solid_shades
+        h_offset: std.f32.round(opts.h_offset).to_i32()
+        v_offset: std.f32.round(opts.v_offset).to_i32()
         fast: Vec.filled(0x3000 * 4, 0u32)
         slow: Map.new()
         shapes: Map.new()
@@ -69,24 +112,52 @@ pub fn Fonts.new(name: str, size: f32, line_height: f32, fresh: bool) -> Option<
 
 /// Change the font or its size. Return false when there is no such font.
 pub fn Fonts.load(mut f: Fonts, name: str, size: f32, line_height: f32, fresh: bool) -> bool needs { Host } {
-    let .Some(cell) = load_cell(name, size, line_height, fresh) else { return false }
+    f.load_ex(name, size, line_height, fresh, FontOpts {})
+}
+
+pub fn Fonts.load_ex(mut f: Fonts, name: str, size: f32, line_height: f32, fresh: bool, opts: FontOpts) -> bool needs { Host } {
+    let not_mono = false
+    let .Some(cell) = load_cell(name, size, line_height, fresh, opts, mut not_mono) else { return false }
     f.cell = cell
+    f.not_monospace = not_mono
+    f.box_uses_font = opts.box_uses_font
+    let box_thick = std.f32.max(1.0, std.f32.round(opts.box_base_thickness * opts.dpi / 72.0 * cell.h.to_f32() * 1.4))
+    f.box_thick = std.f32.max(cell.thick.to_f32(), box_thick)
+    f.box_solid_shades = opts.box_solid_shades
+    f.h_offset = std.f32.round(opts.h_offset).to_i32()
+    f.v_offset = std.f32.round(opts.v_offset).to_i32()
     f.clear()
     true
 }
 
-priv fn load_cell(name: str, size: f32, line_height: f32, fresh: bool) -> Option<Cell> needs { Host } {
+priv fn load_cell(name: str, size: f32, line_height: f32, fresh: bool, opts: FontOpts, mut not_mono: bool) -> Option<Cell> needs { Host } {
+    Sys.fonts_options(opts.bold, opts.italic, opts.bold_italic, opts.features, opts.dpi, opts.scale_filter, opts.ligatures)
     let m = Metrics {}
     if !Sys.fonts(name, size, fresh, mut m) { return .None }
-    let w = std.num.max(std.f32.round(m.width).to_u64(), 2)
+    not_mono = m.not_monospace != 0
+    let w = std.num.max(std.f32.round(m.width + opts.letter_spacing).to_u64(), 2)
     let natural = std.f32.round(m.height)
-    let h = std.num.max(std.f32.round(natural * line_height).to_u64(), 4)
+    let h = if opts.line_height_px > 0.0 {
+        std.num.max(std.f32.round(opts.line_height_px).to_u64(), 4)
+    } else {
+        std.num.max(std.f32.round(natural * line_height).to_u64(), 4)
+    }
     let gap = (h.to_f32() - natural) / 2.0
     let base = std.f32.round(m.ascent + gap).to_i32()
-    let thick = std.num.max(std.f32.round(m.thickness).to_u64(), 1)
-    let under = std.num.clamp(base + std.f32.round(m.underline).to_i32() - (thick / 2).to_i32(), 0, (h - thick).to_i32())
-    let strike = std.num.clamp(base - std.f32.round(m.strike).to_i32() - (thick / 2).to_i32(), 0, (h - thick).to_i32())
-    .Some(Cell { w, h, base, thick, under, strike })
+    let thick = if opts.has_underline_thickness {
+        std.num.max(std.f32.round(opts.underline_thickness).to_u64(), 1)
+    } else {
+        std.num.max(std.f32.round(m.thickness).to_u64(), 1)
+    }
+    let strike_thick = if opts.has_strikeout_thickness {
+        std.num.max(std.f32.round(opts.strikeout_thickness).to_u64(), 1)
+    } else {
+        thick
+    }
+    let ul_off = if opts.has_underline_offset { opts.underline_offset } else { m.underline }
+    let under = std.num.clamp(base + std.f32.round(ul_off).to_i32() - (thick / 2).to_i32(), 0, (h - thick).to_i32())
+    let strike = std.num.clamp(base - std.f32.round(m.strike).to_i32() - (strike_thick / 2).to_i32(), 0, (h - strike_thick).to_i32())
+    .Some(Cell { w, h, base, thick, strike_thick, under, strike })
 }
 
 /// Forget all glyphs.
@@ -143,7 +214,9 @@ priv fn Fonts.make(mut f: Fonts, style: u64, cp: u32, cells: u64, room: bool) ->
     let key = cp.to_u64() | (style << 32) | (cells << 34) | (if room && is_icon(cp) { 1u64 << 40 } else { 0 })
     if cp >= 0x3000 || cells != 1 { if f.slow.lookup(key) is .Some(n) { return n } }
     let c = f.cell
-    let n: u32 = if is_sprite(cp) { f.add_canvas(draw_sprite(cp, c.w * cells, c.h, c.thick.to_f32()), 0) } else {
+    let n: u32 = if !f.box_uses_font && is_sprite(cp) {
+        f.add_canvas(draw_sprite_ex(cp, c.w * cells, c.h, f.box_thick, f.box_solid_shades), 0)
+    } else {
         let color = cells == 2 && width_class(cp) & W_EMOJI != 0
         let found = Sys.find(style.to_u32(), cp, color)
         if found == 0 { f.missing(cells) } else { f.draw((found >> 32).to_u32(), (found & 0xffffffff).to_u32(), cells, if is_icon(cp) { if room { 2u32 } else { 1u32 } } else { 0u32 }) }
@@ -172,7 +245,6 @@ priv fn Fonts.draw(mut f: Fonts, font: u32, glyph: u32, cells: u64, icon: u32) -
     let own = Sys.font_own(font)
     let fit_w = if icon == 2 { (c.w * 2).to_f32() } else if icon == 1 || !own { w.to_f32() } else { 0.0 }
     let fit_h = if icon != 0 || !own { c.h.to_f32() } else { 0.0 }
-    // A glyph of a different font goes to the middle of its cells.
     let shift = if own || icon != 0 { 0.0 } else { std.f32.max(0.0, std.f32.floor((w.to_f32() - Sys.advance(font, glyph)) / 2.0)) }
     let d = Drawn {}
     if !Sys.glyph(font, glyph, shift, fit_w, fit_h, mut d) || d.w == 0 || d.h == 0 { return f.add(Glyph {}) }
@@ -180,15 +252,15 @@ priv fn Fonts.draw(mut f: Fonts, font: u32, glyph: u32, cells: u64, icon: u32) -
     let pixels = Vec.filled(d.w.to_u64() * d.h.to_u64() * (if color { 4 } else { 1 }), 0u8)
     Sys.glyph_take(mut pixels)
     let (u, v) = f.store(d.w.to_u64(), d.h.to_u64(), pixels, color)
-    let x = d.left
-    let y = c.base - d.top
+    let x = d.left + f.h_offset
+    let y = c.base - d.top + f.v_offset
     if color {
-        x = (w.to_i32() - d.w.to_i32()) / 2
-        y = (c.h.to_i32() - d.h.to_i32()) / 2
+        x = (w.to_i32() - d.w.to_i32()) / 2 + f.h_offset
+        y = (c.h.to_i32() - d.h.to_i32()) / 2 + f.v_offset
     } else if icon == 1 {
-        x = std.num.max((w.to_i32() - d.w.to_i32()) / 2, 0)
+        x = std.num.max((w.to_i32() - d.w.to_i32()) / 2, 0) + f.h_offset
     }
-    if icon != 0 { y = (c.h.to_i32() - d.h.to_i32()) / 2 }
+    if icon != 0 { y = (c.h.to_i32() - d.h.to_i32()) / 2 + f.v_offset }
     f.add(Glyph { x, y, w: d.w, h: d.h, u, v, kind: if color { COLOR } else { MASK } })
 }
 
@@ -209,7 +281,6 @@ pub fn Fonts.shape(mut f: Fonts, style: u64, text: str, cells: u64) -> Vec<Place
         let n = Sys.shape(font, points, mut glyphs, mut clusters, mut xs).to_u64()
         for i in 0..n {
             let at = clusters[i].to_u64()
-            // A character that this font does not have comes from a different font.
             if glyphs[i] == 0 {
                 let cp = points[at]
                 if cp == 0x200d || (cp >= 0xfe00 && cp <= 0xfe0f) { continue }

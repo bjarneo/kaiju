@@ -8,10 +8,11 @@ Package {
         symbols: ["kj_*", "gl*"]
         linux: Link {
             c_sources: [
-                "native/window.c", "native/font.c", "native/pty.c", "native/gl.c", "native/picture.c", "native/ctl.c"
+                "native/window.c", "native/font.c", "native/pty.c", "native/gl.c", "native/picture.c", "native/ctl.c", "native/server.c"
                 "native/protocol/xdg-shell.c", "native/protocol/xdg-decoration.c", "native/protocol/viewporter.c"
                 "native/protocol/fractional-scale.c", "native/protocol/primary-selection.c", "native/protocol/cursor-shape.c"
                 "native/protocol/text-input.c", "native/protocol/xdg-activation.c", "native/protocol/tablet.c"
+                "native/protocol/ext-background-effect.c", "native/protocol/xdg-system-bell.c", "native/protocol/xdg-toplevel-tag.c"
             ]
             include_dirs: ["native", "native/protocol"]
             c_flags: ["-O2", "-std=gnu11", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Wno-missing-field-initializers", "-D_GNU_SOURCE", "-I/usr/include/freetype2", "-I/usr/include/harfbuzz"]

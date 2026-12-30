@@ -1,10 +1,12 @@
-// The program that runs in the terminal, and the files that the terminal watches.
+// The program that runs in the terminal, files watched, external command piping,
+// notification helpers, utmp, and POSIX ERE regex matching.
 #include "shim.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
 #include <pwd.h>
+#include <regex.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -19,12 +21,10 @@
 #include <unistd.h>
 
 // ---- Dedicated PTY reader thread + 4 MiB SPSC ring buffer ----
-// Draining the kernel PTY buffer concurrently on a dedicated thread lets the child
-// write continuously while the main thread parses escape sequences and renders OpenGL.
 
 #define RING_CAP (4u << 20)
 #define RING_MASK (RING_CAP - 1)
-#define MAX_STREAMS 64
+#define MAX_STREAMS 128
 
 typedef struct {
     int pty_fd;
@@ -32,7 +32,7 @@ typedef struct {
     int wake_fd;
     uint8_t *buf;
     pthread_t thread;
-    // Separate cache lines prevent false sharing between reader thread and main thread.
+    char *utmp_helper;
     _Alignas(64) _Atomic size_t head;
     _Atomic bool eof;
     _Atomic bool reader_sleeping;
@@ -57,6 +57,26 @@ static PtyStream *find_stream(int32_t fd) {
     return NULL;
 }
 
+static void run_utmp(const char *helper, int master_fd, bool add) {
+    if (!helper || !*helper || !strcmp(helper, "none")) return;
+    if (access(helper, X_OK) != 0) return;
+    pid_t pid = fork();
+    if (pid == 0) {
+        dup2(master_fd, STDIN_FILENO);
+        int null_fd = open("/dev/null", O_RDWR);
+        if (null_fd >= 0) { dup2(null_fd, STDOUT_FILENO); dup2(null_fd, STDERR_FILENO); if (null_fd > 2) close(null_fd); }
+        sigset_t none; sigemptyset(&none); sigprocmask(SIG_SETMASK, &none, NULL);
+        if (add) {
+            const char *host = getenv("WAYLAND_DISPLAY");
+            execl(helper, helper, "add", (host && *host) ? host : "", (char *)NULL);
+        } else {
+            execl(helper, helper, "del", (char *)NULL);
+        }
+        _exit(127);
+    }
+    if (pid > 0) waitpid(pid, NULL, 0);
+}
+
 static void *pty_reader_thread(void *arg) {
     PtyStream *s = arg;
     struct pollfd pfds[2] = {{s->pty_fd, POLLIN, 0}, {s->wake_fd, POLLIN, 0}};
@@ -76,7 +96,6 @@ static void *pty_reader_thread(void *arg) {
             atomic_store_explicit(&s->reader_sleeping, false, memory_order_relaxed);
             continue;
         }
-        // Drain everything currently ready in the kernel PTY buffer without bouncing through poll().
         bool got_any = false;
         bool closed = false;
         while (free_space > 0) {
@@ -125,10 +144,10 @@ static void *pty_reader_thread(void *arg) {
     return NULL;
 }
 
-static void start_stream(int master) {
+static PtyStream *start_stream(int master, const char *utmp_helper) {
     int slot = -1;
     for (int i = 0; i < MAX_STREAMS; i++) if (!streams[i]) { slot = i; break; }
-    if (slot < 0) return;
+    if (slot < 0) return NULL;
 
     int ev_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     int wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
@@ -137,19 +156,21 @@ static void start_stream(int master) {
         if (ev_fd >= 0) close(ev_fd);
         if (wake_fd >= 0) close(wake_fd);
         if (buf != MAP_FAILED) munmap(buf, RING_CAP);
-        return;
+        return NULL;
     }
     PtyStream *s = calloc(1, sizeof *s);
     s->pty_fd = master;
     s->ev_fd = ev_fd;
     s->wake_fd = wake_fd;
     s->buf = buf;
+    if (utmp_helper && *utmp_helper && strcmp(utmp_helper, "none")) s->utmp_helper = strdup(utmp_helper);
     if (pthread_create(&s->thread, NULL, pty_reader_thread, s) != 0) {
-        close(ev_fd); close(wake_fd); munmap(buf, RING_CAP); free(s);
-        return;
+        close(ev_fd); close(wake_fd); munmap(buf, RING_CAP); free(s->utmp_helper); free(s);
+        return NULL;
     }
     streams[slot] = s;
     last_stream = s;
+    return s;
 }
 
 int kj_pty_read_fd(int32_t fd) {
@@ -170,9 +191,57 @@ static void set_size(int fd, uint32_t cols, uint32_t rows, uint32_t w, uint32_t 
     ioctl(fd, TIOCSWINSZ, &ws);
 }
 
-// Start a program on a new PTY. `args` holds strings that end with NUL. Without args, the shell of the user starts.
+// Spawn options set before calling kj_spawn.
+static char spawn_term[128] = "xterm-256color";
+static bool spawn_login = false;
+static char spawn_utmp[256] = "";
+static char spawn_existing_pty[256] = "";
+static char *spawn_env_set = NULL;
+static size_t spawn_env_set_len = 0;
+static char *spawn_env_unset = NULL;
+static size_t spawn_env_unset_len = 0;
+static char *spawn_base_env = NULL;
+static size_t spawn_base_env_len = 0;
+
+void kj_spawn_config(const uint8_t *term, size_t term_len, bool login_shell,
+                     const uint8_t *utmp, size_t utmp_len,
+                     const uint8_t *existing_pty, size_t pty_len,
+                     const uint8_t *env_set, size_t env_set_len,
+                     const uint8_t *env_unset, size_t env_unset_len,
+                     const uint8_t *base_env, size_t base_env_len) {
+    if (term_len > 0 && term_len < sizeof spawn_term) { memcpy(spawn_term, term, term_len); spawn_term[term_len] = 0; }
+    else strcpy(spawn_term, "xterm-256color");
+    spawn_login = login_shell;
+    if (utmp_len > 0 && utmp_len < sizeof spawn_utmp) { memcpy(spawn_utmp, utmp, utmp_len); spawn_utmp[utmp_len] = 0; }
+    else spawn_utmp[0] = 0;
+    if (pty_len > 0 && pty_len < sizeof spawn_existing_pty) { memcpy(spawn_existing_pty, existing_pty, pty_len); spawn_existing_pty[pty_len] = 0; }
+    else spawn_existing_pty[0] = 0;
+    free(spawn_env_set); spawn_env_set = NULL; spawn_env_set_len = 0;
+    if (env_set_len > 0) { spawn_env_set = malloc(env_set_len); memcpy(spawn_env_set, env_set, env_set_len); spawn_env_set_len = env_set_len; }
+    free(spawn_env_unset); spawn_env_unset = NULL; spawn_env_unset_len = 0;
+    if (env_unset_len > 0) { spawn_env_unset = malloc(env_unset_len); memcpy(spawn_env_unset, env_unset, env_unset_len); spawn_env_unset_len = env_unset_len; }
+    free(spawn_base_env); spawn_base_env = NULL; spawn_base_env_len = 0;
+    if (base_env_len > 0) { spawn_base_env = malloc(base_env_len); memcpy(spawn_base_env, base_env, base_env_len); spawn_base_env_len = base_env_len; }
+}
+
+// Start a program on a new PTY (or attach to `spawn_existing_pty`).
 int32_t kj_spawn(const uint8_t *args, size_t args_len, const uint8_t *cwd, size_t cwd_len, const uint8_t *version, size_t version_len,
                  uint32_t cols, uint32_t rows, uint32_t w, uint32_t h, uint64_t pane_id, int32_t *child) {
+    if (spawn_existing_pty[0]) {
+        int fd = open(spawn_existing_pty, O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) return -1;
+        struct termios tio;
+        if (!tcgetattr(fd, &tio)) {
+            cfmakeraw(&tio);
+            tio.c_iflag |= IUTF8;
+            tcsetattr(fd, TCSANOW, &tio);
+        }
+        set_size(fd, cols, rows, w, h);
+        *child = 0;
+        start_stream(fd, NULL);
+        return fd;
+    }
+
     int master = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
     if (master < 0 || grantpt(master) || unlockpt(master)) return -1;
     char name[128];
@@ -186,15 +255,37 @@ int32_t kj_spawn(const uint8_t *args, size_t args_len, const uint8_t *cwd, size_
     memcpy(copy, args, args_len);
     char *at = copy;
     for (size_t i = 0; i < count; i++) { argv[i] = at; at += strlen(at) + 1; }
+    char *exec_path = NULL;
+    char *login_argv0 = NULL;
     if (count == 0) {
         const char *shell = getenv("SHELL");
         struct passwd *pw = getpwuid(getuid());
         if (!shell || !*shell) shell = pw && pw->pw_shell && *pw->pw_shell ? pw->pw_shell : "/bin/sh";
-        argv[0] = strdup(shell);
+        exec_path = strdup(shell);
+        if (spawn_login) {
+            const char *base = strrchr(shell, '/');
+            base = base ? base + 1 : shell;
+            login_argv0 = malloc(strlen(base) + 2);
+            login_argv0[0] = '-';
+            strcpy(login_argv0 + 1, base);
+            argv[0] = login_argv0;
+        } else {
+            argv[0] = exec_path;
+        }
+    } else {
+        exec_path = argv[0];
+        if (spawn_login) {
+            const char *base = strrchr(argv[0], '/');
+            base = base ? base + 1 : argv[0];
+            login_argv0 = malloc(strlen(base) + 2);
+            login_argv0[0] = '-';
+            strcpy(login_argv0 + 1, base);
+            argv[0] = login_argv0;
+        }
     }
 
     pid_t pid = fork();
-    if (pid < 0) { close(master); return -1; }
+    if (pid < 0) { close(master); if (count == 0) free(exec_path); free(login_argv0); free(argv); free(copy); free(dir); free(ver); return -1; }
     if (pid == 0) {
         setsid();
         int slave = open(name, O_RDWR);
@@ -211,8 +302,51 @@ int32_t kj_spawn(const uint8_t *args, size_t args_len, const uint8_t *cwd, size_
         sigemptyset(&none);
         sigprocmask(SIG_SETMASK, &none, NULL);
         for (int s = 1; s < 32; s++) if (s != SIGKILL && s != SIGSTOP) signal(s, SIG_DFL);
+        if (spawn_base_env && spawn_base_env_len > 0) {
+            clearenv();
+            for (size_t i = 0; i < spawn_base_env_len;) {
+                const char *kv = spawn_base_env + i;
+                size_t l = strnlen(kv, spawn_base_env_len - i);
+                if (l > 0) {
+                    const char *eq = memchr(kv, '=', l);
+                    if (eq && eq > kv) {
+                        char *k = strndup(kv, (size_t)(eq - kv));
+                        char *v = strndup(eq + 1, l - (size_t)(eq - kv) - 1);
+                        setenv(k, v, 1);
+                        free(k); free(v);
+                    }
+                }
+                i += l + 1;
+            }
+        }
         if (dir[0] && !chdir(dir)) setenv("PWD", dir, 1);
-        setenv("TERM", "xterm-256color", 1);
+        const char *drop[] = {"VTE_VERSION", "WT_SESSION", "WINDOWID", "KITTY_WINDOW_ID", "KITTY_PID", "KITTY_LISTEN_ON", "KITTY_INSTALLATION_DIR",
+                              "KITTY_PUBLIC_KEY", "GHOSTTY_RESOURCES_DIR", "GHOSTTY_BIN_DIR", "GHOSTTY_SHELL_FEATURES", "GHOSTTY_SURFACE_ID", "ALACRITTY_LOG",
+                              "ALACRITTY_SOCKET", "ALACRITTY_WINDOW_ID", "WEZTERM_PANE", "WEZTERM_EXECUTABLE", "KONSOLE_VERSION", "TERMINFO",
+                              "XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID", "COLUMNS", "LINES"};
+        for (size_t i = 0; i < sizeof drop / sizeof *drop; i++) unsetenv(drop[i]);
+        // Apply user env unsets and sets.
+        for (size_t i = 0; i < spawn_env_unset_len;) {
+            const char *k = spawn_env_unset + i;
+            size_t l = strnlen(k, spawn_env_unset_len - i);
+            if (l > 0) { char *kc = strndup(k, l); unsetenv(kc); free(kc); }
+            i += l + 1;
+        }
+        for (size_t i = 0; i < spawn_env_set_len;) {
+            const char *kv = spawn_env_set + i;
+            size_t l = strnlen(kv, spawn_env_set_len - i);
+            if (l > 0) {
+                const char *eq = memchr(kv, '=', l);
+                if (eq && eq > kv) {
+                    char *k = strndup(kv, (size_t)(eq - kv));
+                    char *v = strndup(eq + 1, l - (size_t)(eq - kv) - 1);
+                    setenv(k, v, 1);
+                    free(k); free(v);
+                }
+            }
+            i += l + 1;
+        }
+        setenv("TERM", spawn_term[0] ? spawn_term : "xterm-256color", 1);
         setenv("COLORTERM", "truecolor", 1);
         setenv("TERM_PROGRAM", "kaiju", 1);
         setenv("TERM_PROGRAM_VERSION", ver, 1);
@@ -223,27 +357,22 @@ int32_t kj_spawn(const uint8_t *args, size_t args_len, const uint8_t *cwd, size_
             snprintf(pbuf, sizeof pbuf, "%llu", (unsigned long long)pane_id);
             setenv("KAIJU_PANE", pbuf, 1);
         } else unsetenv("KAIJU_PANE");
-        // These names tell a program that it runs in a different terminal.
-        const char *drop[] = {"VTE_VERSION", "WT_SESSION", "WINDOWID", "KITTY_WINDOW_ID", "KITTY_PID", "KITTY_LISTEN_ON", "KITTY_INSTALLATION_DIR",
-                              "KITTY_PUBLIC_KEY", "GHOSTTY_RESOURCES_DIR", "GHOSTTY_BIN_DIR", "GHOSTTY_SHELL_FEATURES", "GHOSTTY_SURFACE_ID", "ALACRITTY_LOG",
-                              "ALACRITTY_SOCKET", "ALACRITTY_WINDOW_ID", "WEZTERM_PANE", "WEZTERM_EXECUTABLE", "KONSOLE_VERSION", "TERMINFO",
-                              "XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID", "COLUMNS", "LINES"};
-        for (size_t i = 0; i < sizeof drop / sizeof *drop; i++) unsetenv(drop[i]);
-        execvp(argv[0], argv);
-        fprintf(stderr, "kaiju: cannot start %s: %s\n", argv[0], strerror(errno));
+        execvp(exec_path, argv);
+        fprintf(stderr, "kaiju: cannot start %s: %s\n", exec_path, strerror(errno));
         _exit(127);
     }
     *child = pid;
     fcntl(master, F_SETFL, fcntl(master, F_GETFL) | O_NONBLOCK);
-    start_stream(master);
-    if (count == 0) free(argv[0]);
+    run_utmp(spawn_utmp, master, true);
+    start_stream(master, spawn_utmp);
+    if (count == 0) free(exec_path);
+    free(login_argv0);
     free(argv); free(copy); free(dir); free(ver);
     return master;
 }
 
 void kj_pty_size(int32_t fd, uint32_t cols, uint32_t rows, uint32_t w, uint32_t h) { set_size(fd, cols, rows, w, h); }
 
-// Read what is there from the stream ring buffer (or directly if not streamed). Return 0 when empty, -1 at EOF.
 int64_t kj_read(int32_t fd, uint8_t *to, size_t room) {
     PtyStream *s = find_stream(fd);
     if (!s) {
@@ -304,7 +433,6 @@ int64_t kj_write(int32_t fd, const uint8_t *from, size_t len) {
     return n;
 }
 
-// The exit status of a program: -1 while it runs, and 128 + the signal after a signal.
 int32_t kj_child_status(int32_t child) {
     int status;
     if (child <= 0 || waitpid(child, &status, WNOHANG) != child) return -1;
@@ -325,6 +453,7 @@ static void stop_stream(int32_t fd) {
             pthread_join(s->thread, NULL);
             s->joined = true;
         }
+        if (s->utmp_helper) { run_utmp(s->utmp_helper, s->pty_fd, false); free(s->utmp_helper); }
         close(s->ev_fd);
         close(s->wake_fd);
         munmap(s->buf, RING_CAP);
@@ -332,7 +461,6 @@ static void stop_stream(int32_t fd) {
     }
 }
 
-// Stop the reader thread once the child exits, leaving any unread ring bytes drained first.
 void kj_pty_finish(int32_t fd) {
     PtyStream *s = find_stream(fd);
     if (!s || s->joined) return;
@@ -341,7 +469,6 @@ void kj_pty_finish(int32_t fd) {
     if (write(s->wake_fd, &one, sizeof one) < 0) {}
     pthread_join(s->thread, NULL);
     s->joined = true;
-    // Reader thread is stopped: synchronously drain any final kernel bytes into the ring before main reads it.
     size_t head = atomic_load_explicit(&s->head, memory_order_relaxed);
     size_t tail = atomic_load_explicit(&s->tail, memory_order_relaxed);
     size_t free_space = RING_CAP - (head - tail);
@@ -367,7 +494,6 @@ void kj_close_pty(int32_t fd) {
 
 void kj_hangup(int32_t child) { if (child > 0) kill(child, SIGHUP); }
 
-// The name of the program in the foreground, for a check before the window closes.
 size_t kj_foreground(int32_t fd, int32_t child, uint8_t *to, size_t room) {
     pid_t group = tcgetpgrp(fd);
     if (group <= 0 || group == child) return 0;
@@ -380,17 +506,15 @@ size_t kj_foreground(int32_t fd, int32_t child, uint8_t *to, size_t room) {
     return n > 0 ? n - 1 : 0;
 }
 
-// The folder of the program in the terminal.
 size_t kj_folder(int32_t fd, int32_t child, uint8_t *to, size_t room) {
     pid_t group = tcgetpgrp(fd);
     char path[64];
     snprintf(path, sizeof path, "/proc/%d/cwd", group > 0 ? group : child);
     ssize_t n = readlink(path, (char *)to, room);
-    if (n < 0) { snprintf(path, sizeof path, "/proc/%d/cwd", child); n = readlink(path, (char *)to, room); }
+    if (n < 0 && child > 0) { snprintf(path, sizeof path, "/proc/%d/cwd", child); n = readlink(path, (char *)to, room); }
     return n > 0 ? n : 0;
 }
 
-// Start a program that does not belong to this terminal, such as a browser or a new window.
 bool kj_launch(const uint8_t *args, size_t len, const uint8_t *cwd, size_t cwd_len) {
     char *copy = malloc(len + 1), *dir = strndup((const char *)cwd, cwd_len);
     memcpy(copy, args, len);
@@ -417,6 +541,193 @@ bool kj_launch(const uint8_t *args, size_t len, const uint8_t *cwd, size_t cwd_l
     return pid > 0;
 }
 
+// Launch an external command and pipe `input` asynchronously to its stdin.
+bool kj_pipe_cmd(const uint8_t *args, size_t len, const uint8_t *cwd, size_t cwd_len, const uint8_t *input, size_t input_len) {
+    char *copy = malloc(len + 1), *dir = strndup((const char *)cwd, cwd_len);
+    memcpy(copy, args, len);
+    copy[len] = 0;
+    char *argv[64] = {0};
+    size_t n = 0;
+    for (char *at = copy; at < copy + len && n < 63; at += strlen(at) + 1) argv[n++] = at;
+    if (!n) { free(copy); free(dir); return false; }
+    pid_t pid = fork();
+    if (pid == 0) {
+        setsid();
+        if (fork()) _exit(0);
+        sigset_t none; sigemptyset(&none); sigprocmask(SIG_SETMASK, &none, NULL);
+        signal(SIGPIPE, SIG_IGN);
+        int p[2];
+        if (pipe(p) < 0) _exit(127);
+        pid_t cmd_pid = fork();
+        if (cmd_pid == 0) {
+            close(p[1]);
+            dup2(p[0], 0);
+            close(p[0]);
+            int null = open("/dev/null", O_RDWR);
+            if (null >= 0) { dup2(null, 1); dup2(null, 2); if (null > 2) close(null); }
+            signal(SIGPIPE, SIG_DFL);
+            if (dir[0] && chdir(dir)) {}
+            execvp(argv[0], argv);
+            _exit(127);
+        }
+        close(p[0]);
+        size_t sent = 0;
+        while (sent < input_len) {
+            ssize_t w = write(p[1], input + sent, input_len - sent);
+            if (w > 0) { sent += (size_t)w; continue; }
+            if (w < 0 && errno == EINTR) continue;
+            break;
+        }
+        close(p[1]);
+        _exit(0);
+    }
+    if (pid > 0) waitpid(pid, NULL, 0);
+    free(copy); free(dir);
+    return pid > 0;
+}
+
+// ---- Notification helper watcher (for OSC 99 / 777 / 9 / bell) ----
+
+#define MAX_NOTIFIES 32
+
+typedef struct {
+    uint32_t id;
+    uint32_t win;
+    pid_t pid;
+    int fd;
+    char *buf;
+    size_t len, cap;
+} NotifyProc;
+
+static NotifyProc *notifies[MAX_NOTIFIES];
+
+static void drop_notify(NotifyProc *np) {
+    if (!np) return;
+    if (np->fd >= 0) { kj_unwatch_fd(np->fd); close(np->fd); }
+    if (np->pid > 0) waitpid(np->pid, NULL, WNOHANG);
+    for (int i = 0; i < MAX_NOTIFIES; i++) if (notifies[i] == np) { notifies[i] = NULL; break; }
+    free(np->buf);
+    free(np);
+}
+
+static void on_notify_read(int fd, void *data) {
+    NotifyProc *np = data;
+    bool eof = false;
+    while (true) {
+        if (np->cap - np->len < 512) {
+            size_t cap = np->cap ? np->cap * 2 : 1024;
+            if (cap > 65536) { eof = true; break; }
+            np->buf = realloc(np->buf, cap);
+            np->cap = cap;
+        }
+        ssize_t n = read(fd, np->buf + np->len, np->cap - np->len);
+        if (n > 0) { np->len += (size_t)n; continue; }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && errno == EAGAIN) break;
+        eof = true;
+        break;
+    }
+    // Emit each complete line as EV_NOTIFY_OUT (b=0).
+    while (np->len > 0) {
+        char *nl = memchr(np->buf, '\n', np->len);
+        if (!nl && !eof) break;
+        size_t l = nl ? (size_t)(nl - np->buf) : np->len;
+        size_t clean = l;
+        while (clean > 0 && np->buf[clean - 1] == '\r') clean--;
+        if (clean > 0) kj_push((KjEvent){.kind = EV_NOTIFY_OUT, .win = np->win, .a = np->id, .b = 0}, np->buf, clean);
+        size_t adv = nl ? l + 1 : l;
+        memmove(np->buf, np->buf + adv, np->len - adv);
+        np->len -= adv;
+    }
+    if (eof) {
+        kj_push((KjEvent){.kind = EV_NOTIFY_OUT, .win = np->win, .a = np->id, .b = 1}, NULL, 0);
+        drop_notify(np);
+    }
+}
+
+bool kj_notify_spawn(uint32_t win, uint32_t id, const uint8_t *args, size_t len) {
+    int slot = -1;
+    for (int i = 0; i < MAX_NOTIFIES; i++) if (!notifies[i]) { slot = i; break; }
+    if (slot < 0) return false;
+    char *copy = malloc(len + 1);
+    memcpy(copy, args, len);
+    copy[len] = 0;
+    char *argv[128] = {0};
+    size_t n = 0;
+    for (char *at = copy; at < copy + len && n < 127; at += strlen(at) + 1) argv[n++] = at;
+    if (!n) { free(copy); return false; }
+    int p[2];
+    if (pipe2(p, O_CLOEXEC) < 0) { free(copy); return false; }
+    pid_t pid = fork();
+    if (pid < 0) { close(p[0]); close(p[1]); free(copy); return false; }
+    if (pid == 0) {
+        close(p[0]);
+        int null = open("/dev/null", O_RDWR);
+        if (null >= 0) { dup2(null, 0); dup2(null, 2); if (null > 2) close(null); }
+        dup2(p[1], 1);
+        close(p[1]);
+        sigset_t none; sigemptyset(&none); sigprocmask(SIG_SETMASK, &none, NULL);
+        signal(SIGPIPE, SIG_DFL);
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    close(p[1]);
+    free(copy);
+    fcntl(p[0], F_SETFL, O_NONBLOCK);
+    NotifyProc *np = calloc(1, sizeof *np);
+    np->id = id;
+    np->win = win;
+    np->pid = pid;
+    np->fd = p[0];
+    notifies[slot] = np;
+    kj_watch_fd(p[0], on_notify_read, np);
+    return true;
+}
+
+void kj_notify_kill(uint32_t id) {
+    for (int i = 0; i < MAX_NOTIFIES; i++) {
+        if (notifies[i] && notifies[i]->id == id) {
+            if (notifies[i]->pid > 0) kill(notifies[i]->pid, SIGINT);
+            return;
+        }
+    }
+}
+
+// ---- POSIX Extended Regular Expression matcher ----
+
+// Find all non-overlapping matches of POSIX ERE `pattern` in `text`.
+// Writes (start_byte, end_byte) pairs to `out` (length >= max_pairs * 2).
+// Uses capture group 1 if present in pattern, else group 0. Returns match count, or -1 if invalid regex.
+int32_t kj_regex_find(const uint8_t *pattern, size_t pat_len, const uint8_t *text, size_t text_len, uint32_t *out, size_t max_u32) {
+    if (pat_len == 0 || max_u32 < 2) return 0;
+    char *pat = strndup((const char *)pattern, pat_len);
+    regex_t re;
+    if (regcomp(&re, pat, REG_EXTENDED) != 0) { free(pat); return -1; }
+    free(pat);
+    char *txt = malloc(text_len + 1);
+    if (!txt) { regfree(&re); return -1; }
+    memcpy(txt, text, text_len);
+    txt[text_len] = 0;
+    int32_t count = 0;
+    size_t max_matches = max_u32 / 2;
+    size_t off = 0;
+    regmatch_t pm[2];
+    while (off < text_len && (size_t)count < max_matches) {
+        if (regexec(&re, txt + off, 2, pm, off > 0 ? REG_NOTBOL : 0) != 0) break;
+        regmatch_t use = (re.re_nsub >= 1 && pm[1].rm_so >= 0) ? pm[1] : pm[0];
+        if (pm[0].rm_eo <= pm[0].rm_so) { off++; continue; }
+        if (use.rm_eo > use.rm_so) {
+            out[count * 2] = (uint32_t)(off + (size_t)use.rm_so);
+            out[count * 2 + 1] = (uint32_t)(off + (size_t)use.rm_eo);
+            count++;
+        }
+        off += (size_t)pm[0].rm_eo;
+    }
+    free(txt);
+    regfree(&re);
+    return count;
+}
+
 // ---- Watched folders ----
 
 static int notify = -1;
@@ -428,7 +739,6 @@ static void changed(int fd, void *data) {
     if (any) kj_push((KjEvent){.kind = EV_CHANGED}, NULL, 0);
 }
 
-// Send EV_CHANGED when a file in this folder changes.
 void kj_watch(const uint8_t *path, size_t len) {
     if (notify < 0) {
         notify = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);

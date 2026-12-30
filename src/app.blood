@@ -1,22 +1,36 @@
-/// The window: its tabs and panes, the input, the menus and the main loop.
+/// The window: its tabs and panes, the input, the menus, CSD, touch, hints, notifications and the main loop.
 namespace kaiju
 
-priv const EV_CLOSE: u32 = 1
-priv const EV_RESIZE: u32 = 2
-priv const EV_FOCUS: u32 = 3
-priv const EV_KEY: u32 = 4
-priv const EV_MOTION: u32 = 5
-priv const EV_BUTTON: u32 = 6
-priv const EV_SCROLL: u32 = 7
-priv const EV_LEAVE: u32 = 8
-priv const EV_PASTE: u32 = 9
-priv const EV_PREEDIT: u32 = 10
-priv const EV_COMMIT: u32 = 11
-priv const EV_CHANGED: u32 = 12
-priv const EV_DROP: u32 = 13
-priv const EV_RELOAD: u32 = 14
-priv const EV_PICTURE: u32 = 15
-priv const EV_CTL: u32 = 16
+pub const EV_CLOSE: u32 = 1
+pub const EV_RESIZE: u32 = 2
+pub const EV_FOCUS: u32 = 3
+pub const EV_KEY: u32 = 4
+pub const EV_MOTION: u32 = 5
+pub const EV_BUTTON: u32 = 6
+pub const EV_SCROLL: u32 = 7
+pub const EV_LEAVE: u32 = 8
+pub const EV_PASTE: u32 = 9
+pub const EV_PREEDIT: u32 = 10
+pub const EV_COMMIT: u32 = 11
+pub const EV_CHANGED: u32 = 12
+pub const EV_DROP: u32 = 13
+pub const EV_RELOAD: u32 = 14
+pub const EV_PICTURE: u32 = 15
+pub const EV_CTL: u32 = 16
+pub const EV_TOUCH: u32 = 17
+pub const EV_SIGNAL: u32 = 18
+pub const EV_NOTIFY_OUT: u32 = 19
+pub const EV_VISIBILITY: u32 = 20
+pub const EV_STATE: u32 = 21
+pub const EV_SERVER_REQ: u32 = 22
+pub const EV_SERVER_SIG: u32 = 23
+
+pub const WIN_FULLSCREEN: u32 = 1
+pub const WIN_MAXIMIZED: u32 = 2
+pub const WIN_RESIZING: u32 = 4
+pub const WIN_TILED: u32 = 8
+pub const WIN_CSD: u32 = 16
+pub const WIN_SUSPENDED: u32 = 32
 
 /// A program and its terminal.
 pub struct Pane {
@@ -56,26 +70,29 @@ pub struct Start {
     pub settings: Vec<(str, str)>
     pub config: str = ""
     pub socket: str = ""
+    pub existing_pty: str = ""
 }
 
 @derive(Copy, Eq)
-priv enum Menu { None, Search, Shaders, Backgrounds, Layouts, Help }
+priv enum Menu { None, Search, Hints, Unicode, Shaders, Backgrounds, Layouts, Help }
 
 priv struct Item { label: str, note: str, value: str }
 
 pub struct App {
-    start: Start
-    cfg: Config
-    theme: Colors
-    paths: Paths
-    r: Renderer
+    pub win_id: u32 = 1
+    pub start: Start
+    pub cfg: Config
+    pub theme: Colors
+    pub color_dark: bool = true
+    pub paths: Paths
+    pub r: Renderer
     /// The programs of all tabs, in the order of their start.
-    panes: Vec<Pane>
+    pub panes: Vec<Pane>
     /// The pane with the keyboard.
-    at: u64 = 0
-    tabs: Vec<Tab>
+    pub at: u64 = 0
+    pub tabs: Vec<Tab>
     /// The tab in the window.
-    tab: u64 = 0
+    pub tab: u64 = 0
     /// What the window shows: the panes, the places without a program, and the gaps between them.
     views: Vec<View>
     holes: Vec<Hole>
@@ -87,25 +104,32 @@ pub struct App {
     grip_at: f32 = 0.0
     /// The mouse moved a gap. The next frame gives the panes their new sizes.
     stale: bool = false
-    w: u64 = 0
-    h: u64 = 0
-    scale: f32 = 1.0
-    l: Layout = Layout {}
-    zoom: f32 = 0.0
-    focus: bool = false
-    fullscreen: bool = false
+    pub w: u64 = 0
+    pub h: u64 = 0
+    pub scale: f32 = 1.0
+    pub dpi: f32 = 96.0
+    pub screen_w: u64 = 1920
+    pub screen_h: u64 = 1080
+    pub state_bits: u32 = 0
+    pub l: Layout = Layout {}
+    pub zoom: f32 = 0.0
+    pub focus: bool = false
+    pub fullscreen: bool = false
+    pub maximized: bool = false
     see_through: bool = false
     preedit: str = ""
-    dirty: bool = true
-    blink_dirty: bool = false
+    pub dirty: bool = true
+    pub blink_dirty: bool = false
     blink_on: bool = true
-    /// The next frame changes, but the text stays the same.
     animate: bool = true
     began: f64 = 0.0
     last_frame: f64 = 0.0
     last_change: f64 = 0.0
-    reload_at: f64 = 0.0
-    // The mouse.
+    pub reload_at: f64 = 0.0
+    resize_due: f64 = 0.0
+    flash_until: f64 = 0.0
+    urgent_margin: bool = false
+    // The mouse & touch.
     mx: f32 = 0.0
     my: f32 = 0.0
     held: u32 = 3
@@ -123,54 +147,122 @@ pub struct App {
     link: str = ""
     swallow: Vec<u32>
     asked: bool = false
-    // The menus.
+    asked_primary: bool = false
+    // Touch state
+    touch_on: bool = false
+    touch_id: u32 = 0
+    touch_x0: f32 = 0.0
+    touch_y0: f32 = 0.0
+    touch_last_y: f32 = 0.0
+    touch_t0: u32 = 0
+    touch_moved: bool = false
+    touch_selecting: bool = false
+    touch_scroll: f32 = 0.0
+    // The menus, search, hints, unicode input.
     menu: Menu = .None
     items: Vec<Item>
     query: str = ""
+    search_cursor: u64 = 0
+    last_search: str = ""
+    search_saved_view: u64 = 0
+    unicode_hex: str = ""
+    unicode_in_search: bool = false
+    hints: Vec<Hint>
+    hint_input: str = ""
+    /// 0=url-launch, 1=url-persistent, 2=url-copy, 3=regex-launch, 4=regex-copy
+    hint_mode: u8 = 0
+    hint_launch: str = ""
+    hint_show_uri: bool = false
     picked: u64 = 0
     before: str = ""
-    /// The tab before the menu showed a layout.
     saved: Option<Tab> = .None
     toast: str = ""
     toast_until: f64 = 0.0
     background_path: str = ""
     picture_tag: u32 = 0
-    quit: bool = false
-    /// The compositor closed the connection.
-    lost: bool = false
-    gl_ready: bool = false
-    gl_error: str = ""
-    socket: str = ""
-    code: i32 = 0
+    notifies: Vec<ActiveNotify>
+    next_notify_id: u32 = 1
+    client_env: Vec<str>
+    pub quit: bool = false
+    pub lost: bool = false
+    pub gl_ready: bool = false
+    pub gl_error: str = ""
+    pub socket: str = ""
+    pub code: i32 = 0
 }
 
 /// The folders that Kaiju reads.
-pub struct Paths { pub home: str, pub config_dir: str, pub config: str, pub omarchy: str }
+pub struct Paths { pub home: str, pub config_dir: str, pub config: str, pub omarchy: str, pub system_configs: Vec<str> }
 
 pub fn Paths.new(config: str) -> Paths needs { std.sys.Env } {
     let home = std.sys.Env.var_non_empty("HOME") ?? "/"
     let config_home = std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? "$home/.config"
     let state = std.sys.Env.var_non_empty("XDG_STATE_HOME") ?? "$home/.local/state"
     let dir = "$config_home/kaiju"
-    Paths { config: if config.is_empty() { "$dir/config" } else { config.clone() }, home, config_dir: dir, omarchy: "$state/omarchy/current" }
+    let sys_dirs = std.sys.Env.var_non_empty("XDG_CONFIG_DIRS") ?? "/etc/xdg"
+    let system_configs: Vec<str> = []
+    for d in sys_dirs.split(":") {
+        let trimmed = d.trim()
+        if !trimmed.is_empty() { system_configs.push("$trimmed/kaiju/config") }
+    }
+    Paths { config: if config.is_empty() { "$dir/config" } else { config.clone() }, home, config_dir: dir, omarchy: "$state/omarchy/current", system_configs }
 }
 
 pub fn read_file(path: str) -> Option<str> needs { std.sys.Fs } {
     try { .Some(std.text.from_utf8_lossy(std.sys.Fs.read(path)?)) } catch { std.sys.IoError { .. } => .None }
 }
 
-/// The settings of the user, and the settings of the command line after them.
+priv fn read_config_recursive(p: Paths, path: str, mut c: Config, depth: u32) needs { std.sys.Fs } {
+    if depth > 8 { c.problems.push("include depth limit exceeded at `$path`"); return }
+    let .Some(text) = read_file(path) else { return }
+    let prev_inc = c.includes.len()
+    c.read(text)
+    let end_inc = c.includes.len()
+    for i in prev_inc..end_inc {
+        let spec = c.includes[i].clone()
+        let optional = spec.starts_with("-")
+        let raw_path = if optional { spec[1..].trim() } else { spec.trim() }
+        let full = expand(p, raw_path)
+        if read_file(full) is .Some(_) {
+            read_config_recursive(p, full, mut c, depth + 1)
+        } else if !optional {
+            c.problems.push("include file `$full` not found")
+        }
+    }
+}
+
+/// The settings of the user (with XDG_CONFIG_DIRS fallback and `include` resolution), plus CLI overrides.
 pub fn load_config(p: Paths, s: Start) -> Config needs { std.sys.Fs } {
     let c = Config.new()
-    if read_file(p.config) is .Some(text) { c.read(text) }
+    if read_file(p.config) is .Some(_) {
+        read_config_recursive(p, p.config, mut c, 0)
+    } else if s.config.is_empty() {
+        for sys_path in p.system_configs {
+            if read_file(sys_path) is .Some(_) {
+                read_config_recursive(p, sys_path, mut c, 0)
+                break
+            }
+        }
+    }
     for (key, value) in s.settings { if !c.set(key, value) { c.problems.push("`--$key=$value` is not valid") } }
     c
 }
 
-/// The colors of the theme, with the colors that the user fixed.
+/// The colors of the theme, with dark/light theme pair support and user overrides.
 pub fn load_theme(p: Paths, c: Config) -> Colors needs { std.sys.Fs } {
+    load_theme_for(p, c, c.initial_color_theme != "light")
+}
+
+pub fn load_theme_for(p: Paths, c: Config, dark: bool) -> Colors needs { std.sys.Fs } {
     let colors = Colors.new()
-    if c.theme == "omarchy" {
+    let theme_name = if c.has_theme_pair {
+        if dark && !c.theme_dark.is_empty() { c.theme_dark.clone() }
+        else if !dark && !c.theme_light.is_empty() { c.theme_light.clone() }
+        else { c.theme.clone() }
+    } else {
+        c.theme.clone()
+    }
+    if theme_name == "omarchy" {
         if read_file("${p.omarchy}/theme/ghostty.conf") is .Some(text) {
             colors = read_theme(text)
             colors.accent = colors.list[1]
@@ -183,10 +275,14 @@ pub fn load_theme(p: Paths, c: Config) -> Colors needs { std.sys.Fs } {
                 }
             }
         }
-    } else if c.theme != "kaiju" {
-        if read_file(expand(p, c.theme)) is .Some(text) { colors = read_theme(text); colors.accent = colors.list[1] }
+    } else if theme_name != "kaiju" && !theme_name.is_empty() {
+        if read_file(expand(p, theme_name)) is .Some(text) { colors = read_theme(text); colors.accent = colors.list[1] }
     }
     for (key, rgb) in c.fixed { colors.set(key, rgb) }
+    if c.has_theme_pair {
+        let extra = if dark { c.fixed_dark } else { c.fixed_light }
+        for (key, rgb) in extra { colors.set(key, rgb) }
+    }
     colors
 }
 
@@ -227,6 +323,10 @@ priv fn files_in(dir: str, ends: [str]) -> Vec<str> needs { std.sys.Fs } {
 
 /// Find the place of each part of the window.
 pub fn place(cfg: Config, cell: Cell, w: u64, h: u64, scale: f32, bar: bool) -> Layout {
+    place_with_csd(cfg, cell, w, h, scale, bar, 0, 0)
+}
+
+pub fn place_with_csd(cfg: Config, cell: Cell, w: u64, h: u64, scale: f32, bar: bool, csd_title_h: u64, csd_border: u64) -> Layout {
     let px = Vec.from_fn(8) { i => std.f32.round((if i < 4 { cfg.margin[i] } else { cfg.padding[i - 4] }) * scale).to_u64() }
     let sx = std.num.min(px[3], w.saturating_sub(1))
     let sy = std.num.min(px[0], h.saturating_sub(1))
@@ -234,27 +334,36 @@ pub fn place(cfg: Config, cell: Cell, w: u64, h: u64, scale: f32, bar: bool) -> 
     let sh = std.num.max(h.saturating_sub(px[0] + px[2]), std.num.min(cell.h, h))
     if sx + sw > w { sx = w.saturating_sub(sw) }
     if sy + sh > h { sy = h.saturating_sub(sh) }
+    let top_inset = csd_border + csd_title_h
     let bar_h = if bar { cell.h + std.f32.round(12.0 * scale).to_u64() } else { 0 }
-    let room_w = sw.saturating_sub(px[5] + px[7])
-    let room_h = sh.saturating_sub(px[4] + px[6] + bar_h)
+    let room_w = sw.saturating_sub(px[5] + px[7] + csd_border * 2)
+    let room_h = sh.saturating_sub(px[4] + px[6] + bar_h + top_inset + csd_border)
     let cols = std.num.clamp(room_w / cell.w, 2, 2000)
     let rows = std.num.clamp(room_h / cell.h, 1, 1000)
     let left_x = if cfg.balance { room_w.saturating_sub(cols * cell.w) / 2 } else { 0 }
     let left_y = if cfg.balance { room_h.saturating_sub(rows * cell.h) / 2 } else { 0 }
     Layout {
         w, h, sx, sy, sw: std.num.max(sw, 1), sh: std.num.max(sh, 1)
-        x: px[7] + left_x
-        y: px[4] + left_y + (if cfg.tabs_bottom { 0 } else { bar_h })
+        x: csd_border + px[7] + left_x
+        y: top_inset + px[4] + left_y + (if cfg.tabs_bottom { 0 } else { bar_h })
         cols, rows, bar_h
-        bar_y: if cfg.tabs_bottom { sh.saturating_sub(px[6] + bar_h) } else { px[4] }
+        bar_y: if cfg.tabs_bottom { sh.saturating_sub(csd_border + px[6] + bar_h) } else { top_inset + px[4] }
         area: Area { x: 0, y: 0, w: std.num.max(sw, 1), h: std.num.max(sh, 1) }
     }
 }
 
-/// The width of a line, such as the frame of a pane.
+priv fn App.csd_dims(a: App) -> (u64, u64, u64) {
+    let active = ((a.state_bits & WIN_CSD) != 0 || (a.win_id == 0 && a.cfg.csd_preferred == 1)) && !a.fullscreen && a.cfg.csd_preferred != 2
+    if !active { return (0, 0, 0) }
+    let hide_bar = a.maximized && a.cfg.csd_hide_maximized
+    let title_h = if hide_bar { 0 } else { std.f32.round(a.cfg.csd_size.to_f32() * a.scale).to_u64() }
+    let border = if a.maximized { 0 } else { std.f32.round(a.cfg.csd_border_width.to_f32() * a.scale).to_u64() }
+    let btn_w = std.num.max(std.f32.round(a.cfg.csd_button_width.to_f32() * a.scale).to_u64(), 8)
+    (title_h, border, btn_w)
+}
+
 priv fn line_width(scale: f32) -> u64 { std.num.max(std.f32.round(scale * 1.5).to_u64(), 1) }
 
-/// Find the place of the text in the frame of a pane. The text keeps half of the padding of the window.
 pub fn place_pane(cfg: Config, cell: Cell, l: Layout, area: Area, scale: f32) -> Layout {
     let px = Vec.from_fn(4) { i => std.f32.round(std.f32.max(cfg.padding[i] / 2.0, 3.0) * scale).to_u64() + line_width(scale) }
     let room_w = area.w.saturating_sub(px[1] + px[3])
@@ -268,7 +377,6 @@ pub fn place_pane(cfg: Config, cell: Cell, l: Layout, area: Area, scale: f32) ->
     out
 }
 
-/// A number in Japanese: 一, 二, 三. The numbers go up to 99.
 pub fn kanji(n: u64) -> str {
     let digits = ["", "一", "二", "三", "四", "五", "六", "七", "八", "九"]
     if n == 0 || n > 99 { return "$n" }
@@ -278,11 +386,8 @@ pub fn kanji(n: u64) -> str {
 }
 
 priv fn App.has_bar(a: App) -> bool { match a.cfg.tabs { .Always => true, .Never => false, .Auto => a.tabs.len() > 1 } }
-
-/// The space between two panes.
 priv fn App.gap(a: App) -> u64 { std.f32.round(a.cfg.gap * a.scale).to_u64() }
 
-/// The part of the screen for the panes of a split. It starts and ends with the text of a tab that has one pane.
 priv fn App.room(a: App) -> Area {
     let c = a.r.fonts.cell
     let h = a.l.rows * c.h
@@ -290,7 +395,6 @@ priv fn App.room(a: App) -> Area {
     Area { x: a.l.x, y: a.l.y + (if a.cfg.tabs_bottom { 0 } else { air }), w: a.l.cols * c.w, h: h - air }
 }
 
-/// The place of each pane of a tab, and the gaps between them.
 priv fn App.divide(a: App, t: Tab, mut edges: Vec<Edge>) -> Vec<Hole> {
     if t.order.len() < 2 { return [Hole { id: t.focus, l: a.l }] }
     let places: Vec<Place> = []
@@ -298,13 +402,16 @@ priv fn App.divide(a: App, t: Tab, mut edges: Vec<Edge>) -> Vec<Hole> {
     Vec.from_fn(places.len()) { i => Hole { id: places[i].pane, l: place_pane(a.cfg, a.r.fonts.cell, a.l, places[i].area, a.scale) } }
 }
 
-/// Give each pane its place, and tell the programs their new sizes.
+/// Give each pane its place, and tell the programs their new sizes (respecting resize-delay-ms).
 priv fn App.arrange(mut a: App) needs { Host } {
-    a.l = place(a.cfg, a.r.fonts.cell, a.w, a.h, a.scale, a.has_bar())
+    let (title_h, border, _) = a.csd_dims()
+    a.l = place_with_csd(a.cfg, a.r.fonts.cell, a.w, a.h, a.scale, a.has_bar(), title_h, border)
     a.views.clear()
     a.holes.clear()
     a.edges.clear()
     for i in 0..a.panes.len() { a.panes[i].shown = false }
+    let defer_fit = (a.state_bits & WIN_RESIZING) != 0 && a.cfg.resize_delay_ms > 0
+    if defer_fit { a.resize_due = Sys.now() + a.cfg.resize_delay_ms.to_f64() / 1000.0 } else { a.resize_due = 0.0 }
     for t in 0..a.tabs.len() {
         let edges: Vec<Edge> = []
         let places = a.divide(a.tabs[t], mut edges)
@@ -312,8 +419,7 @@ priv fn App.arrange(mut a: App) needs { Host } {
             let id = places[k].id
             let l = places[k].l
             if a.index(id) is .Some(i) {
-                // The programs keep their sizes while the menu shows a layout.
-                if t != a.tab || a.menu != .Layouts { a.fit(i, l) }
+                if !defer_fit && (t != a.tab || a.menu != .Layouts) { a.fit(i, l) }
                 if t == a.tab { a.panes[i].shown = true; a.views.push(View { at: i, id, l }) }
             } else if t == a.tab { a.holes.push(Hole { id, l }) }
         }
@@ -323,11 +429,14 @@ priv fn App.arrange(mut a: App) needs { Host } {
     a.dirty = true
 }
 
-/// Tell a program its size.
 priv fn App.fit(mut a: App, i: u64, l: Layout) needs { Host } {
     let c = a.r.fonts.cell
     a.panes[i].term.cell_w = c.w
     a.panes[i].term.cell_h = c.h
+    a.panes[i].term.win_w = a.w
+    a.panes[i].term.win_h = a.h
+    a.panes[i].term.screen_w = a.screen_w
+    a.panes[i].term.screen_h = a.screen_h
     if a.panes[i].term.cols == l.cols && a.panes[i].term.rows == l.rows { return }
     a.panes[i].term.resize(l.cols, l.rows)
     set_size(a.panes[i].pty, l, c)
@@ -338,34 +447,51 @@ priv fn set_size(pty: i32, l: Layout, c: Cell) needs { Host } { Sys.pty_size(pty
 pub fn App.opacity(a: App) -> f32 { if a.see_through { if a.cfg.opacity < 1.0 { 1.0 } else { a.cfg.transparent } } else { a.cfg.opacity } }
 
 pub fn App.show_opacity(mut a: App) needs { Host } {
-    Sys.opaque(a.opacity() >= 1.0)
+    let op = a.opacity()
+    Sys.opaque(op >= 1.0)
+    Sys.blur(a.cfg.window_blur && op < 1.0)
     a.r.new_back()
     a.dirty = true
 }
 
+priv fn App.configure_spawn(a: App, use_existing_pty: bool) needs { Host } {
+    let env_set = pack_env_set(a.cfg.env_set)
+    let env_unset = pack_env_unset(a.cfg.env_unset)
+    let base_env = pack_client_env(a.client_env)
+    let pty_path = if use_existing_pty { a.start.existing_pty.clone() } else { "" }
+    Sys.spawn_config(a.cfg.term, a.cfg.login_shell, a.cfg.utmp_helper, pty_path, env_set.view_of(), env_unset.view_of(), base_env.view_of())
+}
+
 // ---- Tabs ----
 
-/// The place of a pane in the list of programs.
 pub fn App.index(a: App, id: u64) -> Option<u64> {
     for i in 0..a.panes.len() { if a.panes[i].id == id { return .Some(i) } }
     .None
 }
 
-/// The tab in the window has more than one pane.
 priv fn App.is_split(a: App) -> bool { a.tabs[a.tab].order.len() > 1 }
 
-/// The place of a pane in the window.
 priv fn App.layout_of(a: App, i: u64) -> Layout {
     for v in a.views { if v.at == i { return v.l } }
     a.l
 }
 
-/// Give a program that runs already to a place in the window.
 priv fn App.attach(mut a: App, hole: Hole, pty: i32, child: i32, first: bool) needs { Host } {
     let c = a.r.fonts.cell
     let term = Term.new(hole.l.cols, hole.l.rows, a.cfg.scrollback)
     term.cell_w = c.w
     term.cell_h = c.h
+    term.win_w = a.w
+    term.win_h = a.h
+    term.screen_w = a.screen_w
+    term.screen_h = a.screen_h
+    term.visible = (a.state_bits & WIN_SUSPENDED) == 0
+    term.term_name = a.cfg.term.clone()
+    term.sixel_enabled = a.cfg.sixel
+    term.modes.grapheme_shaping = a.cfg.grapheme_shaping
+    term.grapheme_width = a.cfg.grapheme_width
+    term.modes.alt_scroll = a.cfg.alt_scroll_mode
+    term.modes.bell_urgent = a.cfg.bell_urgent
     term.shape = a.cfg.cursor
     term.shape_default = a.cfg.cursor
     term.blink = a.cfg.blink
@@ -375,7 +501,6 @@ priv fn App.attach(mut a: App, hole: Hole, pty: i32, child: i32, first: bool) ne
     a.panes.push(Pane { id: hole.id, term, pty, child, out: std.bytes.Bytes.new(), started: Sys.now() })
 }
 
-/// Start a program in each place that has none. `target_id` (if > 0) receives `custom_args` and `custom_title`.
 priv fn App.fill_with(mut a: App, folder: str, first: bool, target_id: u64, custom_args: [u8], custom_title: str) -> bool needs { Host } {
     let c = a.r.fonts.cell
     let holes = std.mem.take(mut a.holes)
@@ -389,6 +514,7 @@ priv fn App.fill_with(mut a: App, folder: str, first: bool, target_id: u64, cust
         if args.is_empty() && !a.cfg.command.is_empty() { args.push_str("/bin/sh\0-c\0${a.cfg.command}\0") }
         let child: i32 = 0
         let l = hole.l
+        a.configure_spawn(main && !a.start.existing_pty.is_empty())
         let pty = Sys.spawn(args, folder, VERSION, l.cols.to_u32(), l.rows.to_u32(), (l.cols * c.w).to_u32(), (l.rows * c.h).to_u32(), hole.id, mut child)
         if pty < 0 { a.tabs[a.tab].close(hole.id); done = false } else {
             a.attach(hole, pty, child, main)
@@ -402,10 +528,7 @@ priv fn App.fill_with(mut a: App, folder: str, first: bool, target_id: u64, cust
     done
 }
 
-/// Start a program in each place that has none. The first pane of the window gets the program of the command line.
-pub fn App.fill(mut a: App, folder: str, first: bool) -> bool needs { Host } {
-    a.fill_with(folder, first, 0, [], "")
-}
+pub fn App.fill(mut a: App, folder: str, first: bool) -> bool needs { Host } { a.fill_with(folder, first, 0, [], "") }
 
 priv fn pack_cmd(cmd: Vec<str>) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
@@ -413,7 +536,6 @@ priv fn pack_cmd(cmd: Vec<str>) -> std.bytes.Bytes {
     out
 }
 
-/// Open a new tab from `kaiju ctl` with optional layout, title, folder, and command.
 pub fn App.open_tab_custom(mut a: App, folder: str, layout: str, title: str, cmd: Vec<str>) -> Result<(u64, u64), str> needs { Host } {
     let old = a.tab
     if !a.tabs.is_empty() { a.tell_focus(false) }
@@ -439,7 +561,6 @@ pub fn App.open_tab_custom(mut a: App, folder: str, layout: str, title: str, cmd
     .Ok((a.tab + 1, a.tabs[a.tab].focus))
 }
 
-/// Split the active pane from `kaiju ctl` with direction, folder, and optional command.
 pub fn App.split_custom(mut a: App, dir: str, folder: str, cmd: Vec<str>) -> Result<u64, str> needs { Host } {
     let id = a.last_id + 1
     let area = a.layout_of(a.at).area
@@ -457,7 +578,6 @@ pub fn App.split_custom(mut a: App, dir: str, folder: str, cmd: Vec<str>) -> Res
     .Ok(id)
 }
 
-/// Add a tab with the layout of the settings. Its places have no programs yet.
 priv fn App.add_tab(mut a: App) needs { Host } {
     let tab = Tab.new(preset(a.cfg.layout), a.last_id + 1)
     a.last_id += tab.order.len()
@@ -483,7 +603,6 @@ priv fn App.open_tab(mut a: App, folder: str, first: bool) -> bool needs { Host 
     true
 }
 
-/// Show a different tab: the title, the menus and the selection belong to one tab.
 priv fn App.tab_changed(mut a: App) needs { Host } {
     let t = a.tab
     if a.index(a.tabs[t].focus) is .Some(i) { a.at = i } else { a.at = a.last_used(t); a.tabs[t].focus = a.panes[a.at].id }
@@ -497,7 +616,6 @@ priv fn App.tab_changed(mut a: App) needs { Host } {
     a.r.new_back()
 }
 
-/// The pane `a.at` has the keyboard now.
 priv fn App.use_pane(mut a: App) needs { Host } {
     a.last_use += 1
     a.panes[a.at].used = a.last_use
@@ -506,7 +624,6 @@ priv fn App.use_pane(mut a: App) needs { Host } {
     a.dirty = true
 }
 
-/// The pane of a tab that had the keyboard last.
 priv fn App.last_used(a: App, t: u64) -> u64 {
     let best: Option<u64> = .None
     for i in 0..a.panes.len() {
@@ -526,7 +643,6 @@ pub fn App.go_tab(mut a: App, t: u64) needs { Host } {
     a.arrange()
 }
 
-/// Give the keyboard to a pane in the window.
 pub fn App.go_pane(mut a: App, i: u64) needs { Host } {
     if i == a.at { return }
     a.tell_focus(false)
@@ -536,7 +652,6 @@ pub fn App.go_pane(mut a: App, i: u64) needs { Host } {
     a.tell_focus(a.focus)
 }
 
-/// The pane next to the one with the keyboard. If a side has more than one pane, the last used one counts.
 priv fn App.pane_at(a: App, side: Side) -> Option<u64> {
     let places = Vec.from_fn(a.views.len()) { k => Place { pane: a.views[k].id, area: a.views[k].l.area } }
     let best: Option<u64> = .None
@@ -548,14 +663,12 @@ priv fn App.pane_at(a: App, side: Side) -> Option<u64> {
     best
 }
 
-/// Each pane of a tab has room for at least 8 columns and 2 rows of text.
 pub fn App.has_room(a: App, t: Tab) -> bool {
     let edges: Vec<Edge> = []
     for hole in a.divide(t, mut edges) { if hole.l.cols < 8 || hole.l.rows < 2 { return false } }
     true
 }
 
-/// Open a pane in the same folder. `own` makes a split without a layout.
 priv fn App.add_pane(mut a: App, across: bool, own: bool) needs { Host } {
     let folder = a.folder()
     let id = a.last_id + 1
@@ -569,9 +682,7 @@ priv fn App.add_pane(mut a: App, across: bool, own: bool) needs { Host } {
     if a.index(id) is .Some(i) { a.go_pane(i) }
 }
 
-/// Close a pane. The last pane closes its tab, and the last tab closes the window.
 pub fn App.drop_pane(mut a: App, i: u64) needs { Host, std.sys.Fs } {
-    // The menu shows a trial of the tab, so the tab comes back first.
     if a.menu == .Layouts { a.close_menu(false) }
     let id = a.panes[i].id
     let had_keys = i == a.at
@@ -597,7 +708,6 @@ pub fn App.drop_tab(mut a: App, t: u64) needs { Host, std.sys.Fs } {
     for id in ids { if a.index(id) is .Some(i) { a.drop_pane(i); if a.quit { return } } }
 }
 
-/// Move the gap next to the pane with the keyboard.
 priv fn App.grow_pane(mut a: App, side: Side) needs { Host } {
     let across = side == .Left || side == .Right
     let t = a.tab
@@ -612,7 +722,6 @@ priv fn App.grow_pane(mut a: App, side: Side) needs { Host } {
     a.arrange()
 }
 
-/// Use a layout for the panes of the tab. With `fill`, its empty places get new numbers.
 pub fn App.use_plan(mut a: App, p: Preset, fill: bool) needs { Host } {
     let first = a.last_id + 1
     a.tabs[a.tab].use_plan(p, first, fill)
@@ -626,7 +735,6 @@ pub fn App.title_of(a: App, t: u64) -> str {
     "kaiju"
 }
 
-/// Remove `user@host:` from a title, because the tabs have little space.
 priv fn short_title(title: str) -> str {
     let colon = title.find(":") ?? return title.clone()
     let at = title.find("@") ?? return title.clone()
@@ -636,7 +744,13 @@ priv fn short_title(title: str) -> str {
 
 priv fn short_path(p: Paths, path: str) -> str { if p.home.len() > 1 && path.starts_with(p.home) { "~${path[p.home.len()..]}" } else { path.clone() } }
 
-pub fn App.show_title(a: App) needs { Host } { if a.start.title.is_empty() { Sys.title(a.title_of(a.tab)) } else { Sys.title(a.start.title) } }
+pub fn App.show_title(a: App) needs { Host } {
+    if a.cfg.locked_title || !a.start.title.is_empty() {
+        Sys.title(if a.start.title.is_empty() { "kaiju" } else { a.start.title })
+    } else {
+        Sys.title(a.title_of(a.tab))
+    }
+}
 
 pub fn App.folder(a: App) -> str needs { Host } {
     let tab = a.panes[a.at]
@@ -654,7 +768,7 @@ pub fn App.send_to(mut a: App, i: u64, bytes: [u8]) needs { Host } {
     a.flush(i)
 }
 
-priv fn App.flush(mut a: App, i: u64) needs { Host } {
+pub fn App.flush(mut a: App, i: u64) needs { Host } {
     while !a.panes[i].out.is_empty() {
         let n = Sys.write(a.panes[i].pty, a.panes[i].out)
         if n < 0 { a.panes[i].out.clear() }
@@ -663,7 +777,6 @@ priv fn App.flush(mut a: App, i: u64) needs { Host } {
     }
 }
 
-/// The user typed something: go to the end of the text and remove the selection.
 priv fn App.typed(mut a: App) {
     let i = a.at
     if a.panes[i].term.view != 0 { a.panes[i].term.view = 0; a.dirty = true }
@@ -672,15 +785,23 @@ priv fn App.typed(mut a: App) {
 
 priv fn App.tell_focus(mut a: App, on: bool) needs { Host } { if a.panes[a.at].term.modes.focus { a.send(if on { "\x1b[I" } else { "\x1b[O" }) } }
 
-// ---- The clipboard ----
+// ---- Clipboard & Piping ----
 
 priv fn App.selected(a: App) -> Option<str> {
     let tab = a.panes[a.at]
-    if tab.term.range_of(tab.select) is .Some(range) { return .Some(tab.term.text_of(range)) }
+    if tab.term.range_of_ex(tab.select, a.cfg.word_delimiters) is .Some(range) { return .Some(tab.term.text_of(range)) }
     .None
 }
 
-/// Give text to the program as a paste. Control characters cannot leave the paste.
+priv fn App.copy_selection_by_target(a: App) needs { Host } {
+    if a.cfg.selection_target == 0 { return }
+    if a.selected() is .Some(text) {
+        if text.is_empty() { return }
+        if a.cfg.selection_target == 1 || a.cfg.selection_target == 3 { Sys.copy(text, true) }
+        if a.cfg.selection_target == 2 || a.cfg.selection_target == 3 { Sys.copy(text, false) }
+    }
+}
+
 priv fn App.paste(mut a: App, text: [u8]) needs { Host } {
     let quoted = a.panes[a.at].term.modes.paste
     let out = std.bytes.Bytes.new()
@@ -696,7 +817,12 @@ priv fn App.paste(mut a: App, text: [u8]) needs { Host } {
     a.send(out)
 }
 
-/// Turn the files of a drop into words for the shell.
+priv fn App.pipe_text(mut a: App, cmd: str, text: str) needs { Host } {
+    let argv = pack_argv(split_argv(cmd))
+    if argv.is_empty() { a.say("Empty pipe command"); return }
+    if !Sys.pipe_cmd(argv.view_of(), a.folder(), text) { a.say("Failed to run pipe command") }
+}
+
 priv fn shell_words(list: str) -> str {
     let out: Vec<str> = []
     for line in list.split("\n") {
@@ -711,8 +837,31 @@ priv fn shell_words(list: str) -> str {
 
 // ---- Actions ----
 
+pub fn App.apply_color_theme(mut a: App, dark: bool) needs { Host, std.sys.Fs } {
+    a.color_dark = dark
+    a.theme = load_theme_for(a.paths, a.cfg, dark)
+    for i in 0..a.panes.len() {
+        a.panes[i].term.set_theme(a.theme)
+        if a.panes[i].term.modes.scheme {
+            a.panes[i].term.report_scheme()
+            a.answer(i)
+        }
+    }
+    a.r.new_back()
+    a.dirty = true
+}
+
+pub fn App.handle_signal(mut a: App, sig: u32) needs { Host, std.sys.Fs } {
+    if sig == 1 {
+        if a.cfg.has_theme_pair { a.apply_color_theme(true) } else { a.reload_at = Sys.now() + 0.05 }
+    } else if sig == 2 {
+        if a.cfg.has_theme_pair { a.apply_color_theme(false) } else { a.reload_at = Sys.now() + 0.05 }
+    } else if sig == 3 {
+        a.reload_at = Sys.now() + 0.05
+    }
+}
+
 pub fn App.act(mut a: App, action: Action) needs { Host, std.sys.Fs } {
-    // An action can change the panes. So it ends the drag of a gap and the trial of a layout first.
     a.grip = .None
     if a.menu == .Layouts && !(action is .Layouts) { a.close_menu(false) }
     let i = a.at
@@ -780,30 +929,48 @@ pub fn App.act(mut a: App, action: Action) needs { Host, std.sys.Fs } {
         }
         .Transparent => { a.see_through = !a.see_through; a.show_opacity(); a.say(if a.opacity() < 1.0 { "transparent" } else { "opaque" }) }
         .Opacity(by) => { a.cfg.opacity = std.f32.clamp(a.opacity() + by, 0.0, 1.0); a.see_through = false; a.show_opacity() }
-        .Zoom(by) => { a.zoom = std.f32.clamp(a.zoom + by, 2.0 - a.cfg.size, 100.0); a.new_font(false) }
+        .Zoom(by) => {
+            let step = zoom_step(a.cfg, a.cfg.size + a.zoom, by, a.scale, a.dpi)
+            a.zoom = std.f32.clamp(a.zoom + step, 2.0 - a.cfg.size, 100.0)
+            a.new_font(false)
+        }
         .ZoomReset => { a.zoom = 0.0; a.new_font(false) }
         .Fullscreen => { a.fullscreen = !a.fullscreen; Sys.fullscreen(a.fullscreen) }
+        .Maximize => { a.maximized = !a.maximized; Sys.maximize(a.maximized) }
+        .Minimize => Sys.minimize()
+        .Quit => { a.quit = true }
         .Scroll(by) => { a.panes[i].term.scroll_view(by); a.dirty = true }
+        .ScrollHalfPage(by) => { a.panes[i].term.scroll_view(by * std.num.max(rows / 2, 1)); a.dirty = true }
         .ScrollPage(by) => { a.panes[i].term.scroll_view(by * std.num.max(rows - 1, 1)); a.dirty = true }
         .ScrollTop => { a.panes[i].term.scroll_view(1_000_000_000); a.dirty = true }
         .ScrollBottom => { a.panes[i].term.view = 0; a.dirty = true }
         .Prompt(back) => { a.panes[i].term.jump_prompt(back); a.dirty = true }
         .Clear => { a.panes[i].term.grid.clear_history(); a.panes[i].term.view = 0; a.panes[i].select.on = false; a.send("\x0c"); a.dirty = true }
+        .ShowUrlsLaunch => a.open_hints(0, "")
+        .ShowUrlsPersistent => a.open_hints(1, "")
+        .ShowUrlsCopy => a.open_hints(2, "")
+        .RegexLaunch(name) => a.open_hints(3, name)
+        .RegexCopy(name) => a.open_hints(4, name)
+        .PipeVisible(cmd) => a.pipe_text(cmd, a.panes[i].term.visible_text())
+        .PipeScrollback(cmd) => a.pipe_text(cmd, a.panes[i].term.all_text())
+        .PipeSelected(cmd) => if a.selected() is .Some(t) { a.pipe_text(cmd, t) }
+        .PipeCommandOutput(cmd) => if a.panes[i].term.last_command_output() is .Some(t) { a.pipe_text(cmd, t) } else { a.say("No command output marker (OSC 133)") }
+        .UnicodeInput => a.open_unicode(false)
+        .ColorThemeDark => a.apply_color_theme(true)
+        .ColorThemeLight => a.apply_color_theme(false)
+        .ColorThemeToggle => a.apply_color_theme(!a.color_dark)
         .Text(text) => a.send(text)
     }
 }
 
-/// Show the panes that the zoom hides.
 pub fn App.show_all(mut a: App) needs { Host } { let t = a.tab; if a.tabs[t].zoom { a.tabs[t].zoom = false; a.arrange() } }
 
-/// Show a short message.
 pub fn App.say(mut a: App, text: str) needs { Host } {
     a.toast = text.clone()
     a.toast_until = Sys.now() + 1.6
     a.dirty = true
 }
 
-/// Write one setting into the file of the user. All windows read it again.
 priv fn App.save(mut a: App, key: str, value: str) needs { Host, std.sys.Fs } {
     let _ = a.cfg.set(key, value)
     if !save_setting(a.paths, key, value) { a.say("Kaiju cannot write ${a.paths.config}") }
@@ -813,7 +980,6 @@ pub fn save_setting(p: Paths, key: str, value: str) -> bool needs { std.sys.Fs }
     write_config(p, with_setting(read_file(p.config) ?? "", key, value))
 }
 
-/// The folder of the settings file.
 priv fn config_folder(p: Paths) -> str { p.config[..p.config.rfind("/") ?? 0].clone() }
 
 priv fn write_config(p: Paths, text: str) -> bool needs { std.sys.Fs } {
@@ -826,11 +992,25 @@ priv fn write_config(p: Paths, text: str) -> bool needs { std.sys.Fs } {
 }
 
 priv fn App.new_font(mut a: App, fresh: bool) needs { Host } {
-    if !a.r.set_font(a.cfg.font, font_pixels(a.cfg.size + a.zoom, a.scale), a.cfg.line_height, fresh) { a.say("There is no font `${a.cfg.font}`") }
+    let prev_cols = a.l.cols
+    let prev_rows = a.l.rows
+    let opts = build_font_opts(a.cfg, a.scale, a.dpi)
+    let px_size = effective_font_pixels(a.cfg, a.zoom, a.scale, a.dpi)
+    if !a.r.set_font_ex(a.cfg.font, px_size, a.cfg.line_height, fresh, opts) {
+        a.say("There is no font `${a.cfg.font}`")
+    } else if a.cfg.font_monospace_warn && a.r.fonts.not_monospace {
+        Sys.log(1, "Primary font `${a.cfg.font}` does not appear to be monospaced")
+    }
+    if a.cfg.resize_keep_grid && prev_cols > 0 && prev_rows > 0 && (a.state_bits & (WIN_FULLSCREEN | WIN_MAXIMIZED | WIN_TILED)) == 0 {
+        let (title_h, border, _) = a.csd_dims()
+        let c = a.r.fonts.cell
+        let pad_x = std.f32.round((a.cfg.padding[1] + a.cfg.padding[3] + a.cfg.margin[1] + a.cfg.margin[3]) * a.scale).to_u64() + border * 2
+        let pad_y = std.f32.round((a.cfg.padding[0] + a.cfg.padding[2] + a.cfg.margin[0] + a.cfg.margin[2]) * a.scale).to_u64() + title_h + border * 2 + a.l.bar_h
+        Sys.win_resize_request((prev_cols * c.w + pad_x).to_i32(), (prev_rows * c.h + pad_y).to_i32())
+    }
     a.arrange()
 }
 
-/// The height of a font in pixels. One point is 1/72 of an inch, and the screen has 96 dots for each inch.
 pub fn font_pixels(points: f32, scale: f32) -> f32 { points * 96.0 / 72.0 * scale }
 
 pub fn App.use_shader(mut a: App, name: str) -> bool needs { Host } {
@@ -851,7 +1031,6 @@ pub fn App.use_shader(mut a: App, name: str) -> bool needs { Host } {
     false
 }
 
-/// The pictures that the user can choose.
 pub fn App.backgrounds(a: App) -> Vec<Item> needs { std.sys.Fs } { list_backgrounds(a.paths) }
 
 pub fn list_backgrounds(p: Paths) -> Vec<Item> needs { std.sys.Fs } {
@@ -875,7 +1054,6 @@ pub fn list_backgrounds(p: Paths) -> Vec<Item> needs { std.sys.Fs } {
 pub fn App.use_background(mut a: App, value: str) needs { Host, std.sys.Fs } {
     a.cfg.background = value.clone()
     let path = if value == "none" || value.is_empty() { "" } else if value == "omarchy" { "${a.paths.omarchy}/background" } else { expand(a.paths, value) }
-    // A link can point to a new picture, so the real path decides.
     if !path.is_empty() { path = try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => path } }
     if path == a.background_path { return }
     a.background_path = path.clone()
@@ -883,16 +1061,166 @@ pub fn App.use_background(mut a: App, value: str) needs { Host, std.sys.Fs } {
     if path.is_empty() { a.r.picture_w = 0; a.r.new_back(); a.dirty = true } else { Sys.picture(path, a.picture_tag) }
 }
 
-// ---- Menus ----
+// ---- URL / Regex Hints & Unicode Input ----
+
+priv fn App.open_hints(mut a: App, mode: u8, regex_name: str) needs { Host, std.sys.Fs } {
+    if a.menu != .None { a.close_menu(false) }
+    let pattern = a.cfg.url_regex.clone()
+    let launch = a.cfg.url_launch.clone()
+    let include_osc8 = mode <= 2
+    if mode >= 3 {
+        let found = false
+        for r in a.cfg.regexes {
+            if r.name == regex_name { pattern = r.pattern.clone(); launch = r.launch.clone(); found = true; break }
+        }
+        if !found || pattern.is_empty() { a.say("No regex section `$regex_name`"); return }
+    }
+    let hints = a.panes[a.at].term.visible_hints(pattern, include_osc8, a.cfg.url_label_letters)
+    if hints.is_empty() { a.say("No matches visible"); return }
+    a.hints = move hints
+    a.hint_input = ""
+    a.hint_mode = mode
+    a.hint_launch = launch
+    a.hint_show_uri = false
+    a.menu = .Hints
+    a.dirty = true
+}
+
+priv fn App.activate_hint(mut a: App, h: Hint, upper_final: bool) needs { Host } {
+    let is_copy = a.hint_mode == 2 || a.hint_mode == 4
+    if is_copy {
+        Sys.copy(h.text, false)
+        if upper_final && a.cfg.uppercase_regex_insert { a.send(h.text) }
+        a.say("copied")
+    } else {
+        let cmd = a.hint_launch.clone()
+        if !cmd.is_empty() {
+            let argv = expand_template_argv(cmd, [("$${url}", h.text.clone()), ("$${match}", h.text.clone())], "", [])
+            let packed = pack_argv(argv)
+            if !packed.is_empty() { let _ = Sys.launch(packed.view_of(), a.folder()) }
+        }
+    }
+}
+
+priv fn App.hint_key(mut a: App, k: Key) needs { Host } {
+    if k.action == 0 { return }
+    let ctrl = k.mods & CTRL != 0
+    let c = latin(k)
+    if k.sym == 0xff1b || (ctrl && (c == 'c' || c == 'g' || c == 'd')) {
+        a.menu = .None
+        a.hints.clear()
+        a.dirty = true
+        return
+    }
+    if k.sym == 0xff08 {
+        if !a.hint_input.is_empty() { a.hint_input = a.hint_input[..a.hint_input.len() - 1].clone(); a.dirty = true }
+        return
+    }
+    if !ctrl && k.mods & (ALT | SUPER) == 0 && (k.plain == a.cfg.url_toggle_sym || k.sym == a.cfg.url_toggle_sym) {
+        a.hint_show_uri = !a.hint_show_uri
+        a.dirty = true
+        return
+    }
+    if ctrl || k.mods & (ALT | SUPER) != 0 || k.text.is_empty() { return }
+    let ch = k.text.lower()
+    if !a.cfg.url_label_letters.lower().contains(ch) { return }
+    let upper = k.mods & SHIFT != 0 || (k.text != ch)
+    a.hint_input.push(ch)
+    a.dirty = true
+    let any_prefix = false
+    for i in 0..a.hints.len() {
+        let lbl = a.hints[i].label.lower()
+        if lbl == a.hint_input {
+            let matched = Hint { label: a.hints[i].label.clone(), text: a.hints[i].text.clone(), range: a.hints[i].range, is_osc8: a.hints[i].is_osc8 }
+            a.activate_hint(matched, upper)
+            if a.hint_mode == 1 {
+                a.hint_input = ""
+            } else {
+                a.menu = .None
+                a.hints.clear()
+            }
+            a.dirty = true
+            return
+        }
+        if lbl.starts_with(a.hint_input) { any_prefix = true }
+    }
+    if !any_prefix { a.hint_input = "" }
+}
+
+priv fn App.open_unicode(mut a: App, in_search: bool) {
+    a.unicode_hex = ""
+    a.unicode_in_search = in_search
+    a.menu = .Unicode
+    a.dirty = true
+}
+
+priv fn App.unicode_key(mut a: App, k: Key) needs { Host, std.sys.Fs } {
+    if k.action == 0 { return }
+    let ctrl = k.mods & CTRL != 0
+    let c = latin(k)
+    if k.sym == 0xff1b || c == 'q' || (ctrl && (c == 'c' || c == 'd' || c == 'g')) {
+        a.unicode_hex = ""
+        a.menu = if a.unicode_in_search { .Search } else { .None }
+        a.dirty = true
+        return
+    }
+    if k.sym == 0xff0d || k.sym == 0xff8d || k.sym == 32 {
+        let cp: u32 = 0
+        let valid = !a.unicode_hex.is_empty()
+        for ch in a.unicode_hex.chars() {
+            let d = hex_char(ch + 0)
+            if d > 15 { valid = false; break }
+            cp = (cp << 4) | d
+        }
+        let back_search = a.unicode_in_search
+        a.unicode_hex = ""
+        a.menu = if back_search { .Search } else { .None }
+        if valid && cp <= 0x10ffff && (cp < 0xd800 || cp >= 0xe000) {
+            let s = std.text.from_scalar(cp)
+            if back_search {
+                let (nq, nc) = search_insert(a.query, a.search_cursor, s)
+                a.query = nq; a.search_cursor = nc
+                a.query_changed()
+            } else {
+                a.typed()
+                a.send(s)
+            }
+        }
+        a.dirty = true
+        return
+    }
+    if k.sym == 0xff08 {
+        if !a.unicode_hex.is_empty() { a.unicode_hex = a.unicode_hex[..a.unicode_hex.len() - 1].clone(); a.dirty = true }
+        return
+    }
+    if !ctrl && k.mods & (ALT | SUPER) == 0 && !k.text.is_empty() && a.unicode_hex.len() < 6 {
+        let b = k.text.byte(0)
+        if (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') {
+            a.unicode_hex.push(k.text.lower())
+            a.dirty = true
+        }
+    }
+}
+
+priv fn hex_char(c: u32) -> u32 {
+    if c >= '0' && c <= '9' { c - '0' }
+    else if c >= 'a' && c <= 'f' { c - 'a' + 10 }
+    else if c >= 'A' && c <= 'F' { c - 'A' + 10 }
+    else { 99 }
+}
+
+// ---- Menus & Rich Modal Search ----
 
 priv fn App.open_menu(mut a: App, m: Menu) needs { Host, std.sys.Fs } {
     if a.menu == m { a.close_menu(false); return }
     if a.menu != .None { a.close_menu(false) }
     a.menu = m
     a.query = ""
+    a.search_cursor = 0
     a.picked = 0
     a.items.clear()
     match m {
+        .Search => { a.search_saved_view = a.panes[a.at].term.view }
         .Shaders => {
             for look in a.r.looks { a.items.push(Item { label: look.name.clone(), note: look.note.clone(), value: look.name.clone() }) }
             a.picked = a.r.look
@@ -915,14 +1243,12 @@ priv fn App.open_menu(mut a: App, m: Menu) needs { Host, std.sys.Fs } {
     a.dirty = true
 }
 
-/// The keys for the help. Keys with the same action share a row, and so do the tabs.
 priv fn key_list(keys: Vec<Binding>) -> Vec<Item> {
     let out: Vec<Item> = []
     for b in keys {
         if b.name.starts_with("tab-") && b.name != "tab-1" { continue }
         let label = if b.name == "tab-1" { "${key_name(b)} to 9" } else { key_name(b) }
         let note = if b.name == "tab-1" { "tab-1 to tab-9" } else { b.name.clone() }
-        // The four arrow keys share a row when they do the same thing in four directions.
         if b.sym >= 0xff51 && b.sym <= 0xff54 && b.action is .FocusPane(_) || b.sym >= 0xff51 && b.sym <= 0xff54 && b.action is .GrowPane(_) {
             label = "${label[..label.rfind("+") ?? 0]}+arrows"
             note = "${b.name[..b.name.find("-") ?? 0]}-left, right, up, down"
@@ -945,10 +1271,9 @@ priv fn key_name(b: Binding) -> str {
     if b.mods & SUPER != 0 { out.push("super+") }
     if sym_char(b.sym) != 0 { out.push_scalar(sym_char(b.sym)); return out }
     if b.sym >= 0xffbe && b.sym <= 0xffd5 { return "${out}f${b.sym - 0xffbd}" }
-    "$out${match b.sym { 0xff0d => "enter", 0xff09 => "tab", 0xff63 => "insert", 0xffff => "delete", 0xff50 => "home", 0xff57 => "end", 0xff55 => "page_up", 0xff56 => "page_down", 0xff52 => "up", 0xff54 => "down", 0xff51 => "left", 0xff53 => "right", _ => "?" }}"
+    "$out${match b.sym { 0xff0d => "enter", 0xff09 => "tab", 0xff63 => "insert", 0xffff => "delete", 0xff50 => "home", 0xff57 => "end", 0xff55 => "page_up", 0xff56 => "page_down", 0xff52 => "up", 0xff54 => "down", 0xff51 => "left", 0xff53 => "right", 0x1008ff57 => "XF86Copy", 0x1008ff6d => "XF86Paste", 0xffab => "KP_Add", 0xffad => "KP_Subtract", 0xffb0 => "KP_0", 0xff9a => "KP_Page_Up", 0xff9b => "KP_Page_Down", _ => "?" }}"
 }
 
-/// The items that contain the text of the search field.
 priv fn App.matches(a: App) -> Vec<u64> {
     let out: Vec<u64> = []
     let want = a.query.lower()
@@ -966,19 +1291,26 @@ priv fn App.preview(mut a: App) needs { Host, std.sys.Fs } {
     }
 }
 
-/// Bring back the tab from before the menu.
 priv fn App.restore_tab(mut a: App) { if a.saved is .Some(tab) { a.tabs[a.tab] = tab.clone() } }
 
 priv fn App.close_menu(mut a: App, keep: bool) needs { Host, std.sys.Fs } {
     let menu = a.menu
     let before = a.before.clone()
     let value = if a.picked < a.items.len() { a.items[a.picked].value.clone() } else { before.clone() }
+    if menu == .Search {
+        if keep {
+            if !a.query.is_empty() { a.last_search = a.query.clone() }
+            if a.selected() is .Some(text) { if !text.is_empty() { Sys.copy(text, true) } }
+        } else {
+            a.panes[a.at].term.view = std.num.min(a.search_saved_view, a.panes[a.at].term.grid.history())
+            a.panes[a.at].select.on = false
+        }
+    }
     if menu == .Shaders { if keep { a.save("shader", value) } else if a.r.looks[a.r.look].name != before { let _ = a.use_shader(before) } }
     if menu == .Backgrounds { if keep { a.save("background-image", value) } else { a.use_background(before) } }
     a.menu = .None
     a.dirty = true
     if menu != .Layouts { return }
-    // From here, the programs follow the sizes of their panes again.
     let fits = a.has_room(a.tabs[a.tab])
     if !keep || !fits { a.restore_tab() }
     a.saved = .None
@@ -991,26 +1323,121 @@ priv fn App.close_menu(mut a: App, keep: bool) needs { Host, std.sys.Fs } {
     if keep && !fits { a.say("The window is too small for this layout") }
 }
 
+priv fn App.search_extend(mut a: App, kind: SearchAction) {
+    let i = a.at
+    if !a.panes[i].select.on { return }
+    let delims = a.cfg.word_delimiters
+    let sel = a.panes[i].select
+    sel.kind = .Cells
+    match kind {
+        .ExtendChar => { sel.to = a.panes[i].term.step_cell(sel.to, true) }
+        .ExtendBackChar => { sel.from = a.panes[i].term.step_cell(sel.from, false) }
+        .ExtendWord => { sel.to = a.panes[i].term.step_word(sel.to, true, false, delims) }
+        .ExtendBackWord => { sel.from = a.panes[i].term.step_word(sel.from, false, false, delims) }
+        .ExtendWhitespace => { sel.to = a.panes[i].term.step_word(sel.to, true, true, delims) }
+        .ExtendBackWhitespace => { sel.from = a.panes[i].term.step_word(sel.from, false, true, delims) }
+        .ExtendLineDown => { sel.to = a.panes[i].term.step_line(sel.to, 1) }
+        .ExtendLineUp => { sel.from = a.panes[i].term.step_line(sel.from, -1) }
+        _ => {}
+    }
+    a.panes[i].select = sel
+    a.dirty = true
+}
+
+priv fn App.search_key(mut a: App, k: Key) needs { Host, std.sys.Fs } {
+    let mods = k.mods & (SHIFT | ALT | CTRL | SUPER)
+    let us = if sym_char(k.plain) >= 128 { k.us } else { 0 }
+    let act: Option<SearchAction> = .None
+    for sb in a.cfg.search_keys {
+        if sb.mods == mods && (sb.sym == k.plain || sb.sym == k.sym || (us != 0 && sb.sym == us)) { act = .Some(sb.action) }
+    }
+    if act is .Some(sa) {
+        let i = a.at
+        let rows = a.panes[i].term.rows.to_i64()
+        match sa {
+            .None => {}
+            .Cancel => a.close_menu(false)
+            .Commit => a.close_menu(true)
+            .FindPrev => {
+                if a.query.is_empty() && !a.last_search.is_empty() { a.query = a.last_search.clone(); a.search_cursor = a.query.len() }
+                a.find(false)
+            }
+            .FindNext => {
+                if a.query.is_empty() && !a.last_search.is_empty() { a.query = a.last_search.clone(); a.search_cursor = a.query.len() }
+                a.find(true)
+            }
+            .CursorLeft => { a.search_cursor = search_prev_char(a.query, a.search_cursor); a.dirty = true }
+            .CursorRight => { a.search_cursor = search_next_char(a.query, a.search_cursor); a.dirty = true }
+            .CursorLeftWord => { a.search_cursor = search_prev_word(a.query, a.search_cursor); a.dirty = true }
+            .CursorRightWord => { a.search_cursor = search_next_word(a.query, a.search_cursor); a.dirty = true }
+            .CursorHome => { a.search_cursor = 0; a.dirty = true }
+            .CursorEnd => { a.search_cursor = a.query.len(); a.dirty = true }
+            .DeletePrev => {
+                let prev = search_prev_char(a.query, a.search_cursor)
+                let (nq, nc) = search_delete_range(a.query, prev, a.search_cursor)
+                a.query = nq; a.search_cursor = nc; a.query_changed()
+            }
+            .DeletePrevWord => {
+                let prev = search_prev_word(a.query, a.search_cursor)
+                let (nq, nc) = search_delete_range(a.query, prev, a.search_cursor)
+                a.query = nq; a.search_cursor = nc; a.query_changed()
+            }
+            .DeleteNext => {
+                let nxt = search_next_char(a.query, a.search_cursor)
+                let (nq, nc) = search_delete_range(a.query, a.search_cursor, nxt)
+                a.query = nq; a.search_cursor = nc; a.query_changed()
+            }
+            .DeleteNextWord => {
+                let nxt = search_next_word(a.query, a.search_cursor)
+                let (nq, nc) = search_delete_range(a.query, a.search_cursor, nxt)
+                a.query = nq; a.search_cursor = nc; a.query_changed()
+            }
+            .DeleteToStart => {
+                let (nq, nc) = search_delete_range(a.query, 0, a.search_cursor)
+                a.query = nq; a.search_cursor = nc; a.query_changed()
+            }
+            .DeleteToEnd => {
+                let (nq, nc) = search_delete_range(a.query, a.search_cursor, a.query.len())
+                a.query = nq; a.search_cursor = nc; a.query_changed()
+            }
+            .ExtendChar | .ExtendBackChar | .ExtendWord | .ExtendBackWord | .ExtendWhitespace | .ExtendBackWhitespace | .ExtendLineDown | .ExtendLineUp => a.search_extend(sa)
+            .Paste => { let _ = Sys.paste(false) }
+            .PastePrimary => { let _ = Sys.paste(true) }
+            .UnicodeInput => a.open_unicode(true)
+            .ScrollPage(by) => { a.panes[i].term.scroll_view(by * std.num.max(rows - 1, 1)); a.dirty = true }
+            .ScrollHalfPage(by) => { a.panes[i].term.scroll_view(by * std.num.max(rows / 2, 1)); a.dirty = true }
+            .ScrollLine(by) => { a.panes[i].term.scroll_view(by); a.dirty = true }
+            .ScrollTop => { a.panes[i].term.scroll_view(1_000_000_000); a.dirty = true }
+            .ScrollBottom => { a.panes[i].term.view = 0; a.dirty = true }
+        }
+        return
+    }
+    if mods & (CTRL | ALT | SUPER) == 0 && !k.text.is_empty() && k.text.byte(0) >= 32 && k.text.byte(0) != 127 {
+        let (nq, nc) = search_insert(a.query, a.search_cursor, k.text)
+        a.query = nq; a.search_cursor = nc
+        a.query_changed()
+    }
+}
+
 priv fn App.menu_key(mut a: App, k: Key) needs { Host, std.sys.Fs } {
     if k.action == 0 { return }
+    if a.menu == .Hints { a.hint_key(k); return }
+    if a.menu == .Unicode { a.unicode_key(k); return }
+    if a.menu == .Search { a.search_key(k); return }
     let ctrl = k.mods & CTRL != 0
     let c = latin(k)
     if k.sym == 0xff1b || (ctrl && (c == 'c' || c == 'g')) { a.close_menu(false); return }
-    if a.menu == .Search {
-        if k.sym == 0xff0d || k.sym == 0xff8d || k.sym == 0xff52 || k.sym == 0xff54 { a.find(k.sym == 0xff54 || k.mods & SHIFT != 0); return }
-    } else {
-        if k.sym == 0xff0d || k.sym == 0xff8d { a.close_menu(true); return }
-        let list = a.matches()
-        let by: i64 = if k.sym == 0xff52 || (ctrl && (c == 'p' || c == 'k')) || k.sym == 0xfe20 { -1 } else if k.sym == 0xff54 || (ctrl && (c == 'n' || c == 'j')) || k.sym == 0xff09 { 1 } else { 0 }
-        if by != 0 && !list.is_empty() {
-            let now: u64 = 0
-            for i in 0..list.len() { if list[i] == a.picked { now = i } }
-            let n = list.len().to_i64()
-            a.picked = list[((now.to_i64() + by + n) % n).to_u64()]
-            a.preview()
-            a.dirty = true
-            return
-        }
+    if k.sym == 0xff0d || k.sym == 0xff8d { a.close_menu(true); return }
+    let list = a.matches()
+    let by: i64 = if k.sym == 0xff52 || (ctrl && (c == 'p' || c == 'k')) || k.sym == 0xfe20 { -1 } else if k.sym == 0xff54 || (ctrl && (c == 'n' || c == 'j')) || k.sym == 0xff09 { 1 } else { 0 }
+    if by != 0 && !list.is_empty() {
+        let now: u64 = 0
+        for i in 0..list.len() { if list[i] == a.picked { now = i } }
+        let n = list.len().to_i64()
+        a.picked = list[((now.to_i64() + by + n) % n).to_u64()]
+        a.preview()
+        a.dirty = true
+        return
     }
     if k.sym == 0xff08 {
         if ctrl { a.query = "" } else if !a.query.is_empty() { let at = a.query.prev_grapheme(a.query.len()); a.query = a.query[..at].clone() }
@@ -1029,7 +1456,6 @@ priv fn App.query_changed(mut a: App) needs { Host, std.sys.Fs } {
     a.preview()
 }
 
-/// Go to the match before or after the last one, and show it.
 priv fn App.find(mut a: App, down: bool) needs { Host } {
     a.dirty = true
     let i = a.at
@@ -1048,7 +1474,7 @@ priv fn App.find(mut a: App, down: bool) needs { Host } {
     } else { a.panes[i].select.on = false }
 }
 
-// ---- Drawing of the bar and the menus ----
+// ---- Drawing of CSD, Tab Bar, Scrollback Indicator, Hints, Menus & Flash ----
 
 priv fn App.draw_ui(mut a: App) needs { Host } {
     a.r.ui.clear()
@@ -1056,6 +1482,45 @@ priv fn App.draw_ui(mut a: App) needs { Host } {
     let c = a.r.fonts.cell
     let colors = a.colors()
     let line = line_width(a.scale)
+
+    // Red margins fallback when BEL urgency fired on a compositor without xdg-activation.
+    if a.urgent_margin {
+        let m = std.num.max(line * 2, 4)
+        a.r.frame(Area { x: 0, y: 0, w: l.sw, h: l.sh }, m, colors.list[1])
+    }
+
+    // Client-side decorations (titlebar, min/max/close buttons, border).
+    let (csd_title_h, csd_border, csd_btn_w) = a.csd_dims()
+    if csd_border > 0 {
+        let bcol = if a.cfg.has_csd_border_color { a.cfg.csd_border_color } else if a.cfg.has_csd_color { a.cfg.csd_color } else { colors.fg }
+        a.r.frame(Area { x: 0, y: 0, w: l.sw, h: l.sh }, csd_border, bcol)
+    }
+    if csd_title_h > 0 {
+        let tcol = if a.cfg.has_csd_color { a.cfg.csd_color } else { colors.fg }
+        let bfg = if a.cfg.has_csd_button_color { a.cfg.csd_button_color } else { colors.bg }
+        let min_c = if a.cfg.has_csd_min_color { a.cfg.csd_min_color } else { colors.list[4] }
+        let max_c = if a.cfg.has_csd_max_color { a.cfg.csd_max_color } else { colors.list[2] }
+        let cls_c = if a.cfg.has_csd_close_color { a.cfg.csd_close_color } else { colors.list[1] }
+        let tx = csd_border.to_i64()
+        let ty = csd_border.to_i64()
+        let tw = l.sw.saturating_sub(csd_border * 2)
+        a.r.box(tx, ty, tw, csd_title_h, tcol, 255)
+        let title_text = if !a.start.title.is_empty() { a.start.title.clone() } else { a.title_of(a.tab) }
+        let text_y = ty + (csd_title_h.saturating_sub(c.h) / 2).to_i64()
+        let max_title_cols = tw.saturating_sub(csd_btn_w * 3 + c.w * 2) / std.num.max(c.w, 1)
+        let _ = a.r.label(tx + c.w.to_i64(), text_y, title_text, bfg, true, max_title_cols)
+        let bx_close = tx + tw.saturating_sub(csd_btn_w).to_i64()
+        let bx_max = tx + tw.saturating_sub(csd_btn_w * 2).to_i64()
+        let bx_min = tx + tw.saturating_sub(csd_btn_w * 3).to_i64()
+        a.r.box(bx_min, ty, csd_btn_w, csd_title_h, min_c, 255)
+        a.r.box(bx_max, ty, csd_btn_w, csd_title_h, max_c, 255)
+        a.r.box(bx_close, ty, csd_btn_w, csd_title_h, cls_c, 255)
+        let pad_btn = (csd_btn_w.saturating_sub(c.w) / 2).to_i64()
+        let _ = a.r.label(bx_min + pad_btn, text_y, "-", bfg, true, 1)
+        let _ = a.r.label(bx_max + pad_btn, text_y, "+", bfg, true, 1)
+        let _ = a.r.label(bx_close + pad_btn, text_y, "x", bfg, true, 1)
+    }
+
     if a.is_split() { a.draw_frames(colors, line) }
     if l.bar_h > 0 {
         let y = l.bar_y.to_i64()
@@ -1075,17 +1540,91 @@ priv fn App.draw_ui(mut a: App) needs { Host } {
             let _ = a.r.label(px + ((n + 2) * c.w).to_i64(), text_y, title, if on { colors.fg } else { mix_rgb(colors.bg, colors.fg, 0.55) }, false, cells.saturating_sub(n + 3))
         }
     }
+
+    // Scrollback position indicator for scrolled panes.
+    if a.cfg.scrollback_indicator_pos != 0 {
+        let ind_fg = if a.cfg.has_indicator_colors { a.cfg.scrollback_indicator_fg } else { colors.list[0] }
+        let ind_bg = if a.cfg.has_indicator_colors { a.cfg.scrollback_indicator_bg } else { colors.list[12] }
+        for k in 0..a.views.len() {
+            let pi = a.views[k].at
+            let view = a.panes[pi].term.view
+            if view == 0 { continue }
+            let hist = std.num.max(a.panes[pi].term.grid.history(), 1)
+            let pct = ((hist.saturating_sub(view)) * 100) / hist
+            let lbl = match a.cfg.scrollback_indicator_fmt {
+                "line" => "${hist.saturating_sub(view)}/$hist"
+                "percentage" | "" => "$pct%"
+                _ => a.cfg.scrollback_indicator_fmt.clone()
+            }
+            let pl = a.views[k].l
+            let lw = std.num.min(text_cells(lbl) + 2, pl.cols)
+            let row_pos: u64 = if a.cfg.scrollback_indicator_pos == 1 {
+                0
+            } else {
+                (hist.saturating_sub(view)) * pl.rows.saturating_sub(1) / hist
+            }
+            let ix = (pl.x + (pl.cols.saturating_sub(lw)) * c.w).to_i64()
+            let iy = (pl.y + row_pos * c.h).to_i64()
+            a.r.box(ix, iy, lw * c.w, c.h, ind_bg, 255)
+            let _ = a.r.label(ix + c.w.to_i64(), iy, lbl, ind_fg, true, lw.saturating_sub(1))
+        }
+    }
+
+    // URL / Regex jump-label hints overlay.
+    if a.menu == .Hints {
+        let pl = a.layout_of(a.at)
+        let top = a.panes[a.at].term.shown_top()
+        let url_col = if a.cfg.url_color != 0 { a.cfg.url_color } else { colors.list[3] }
+        let lbl_fg = if a.cfg.has_jump_colors { a.cfg.jump_label_fg } else { colors.list[0] }
+        let lbl_bg = if a.cfg.has_jump_colors { a.cfg.jump_label_bg } else { colors.list[3] }
+        for h in a.hints {
+            let low_lbl = h.label.lower()
+            if !a.hint_input.is_empty() && !low_lbl.starts_with(a.hint_input) { continue }
+            // Underline every visible row spanned by the match.
+            if a.cfg.url_style > 0 {
+                for r in h.range.from.row..h.range.to.row + 1 {
+                    if r < top || r >= top + pl.rows { continue }
+                    let c0 = if r == h.range.from.row { h.range.from.col } else { 0 }
+                    let c1 = if r == h.range.to.row { std.num.min(h.range.to.col, pl.cols - 1) } else { pl.cols - 1 }
+                    if c1 >= c0 {
+                        a.r.ui_underline((pl.x + c0 * c.w).to_i64(), (pl.y + (r - top) * c.h).to_i64(), (c1 - c0 + 1) * c.w, a.cfg.url_style, url_col)
+                    }
+                }
+            }
+            if h.range.from.row < top || h.range.from.row >= top + pl.rows { continue }
+            let disp = if a.hint_show_uri { "${h.label}: ${h.text}" } else { h.label.clone() }
+            let bw = std.num.min(text_cells(disp), pl.cols.saturating_sub(h.range.from.col))
+            if bw == 0 { continue }
+            let lx = (pl.x + h.range.from.col * c.w).to_i64()
+            let ly = (pl.y + (h.range.from.row - top) * c.h).to_i64()
+            a.r.box(lx, ly, bw * c.w, c.h, lbl_bg, 255)
+            let _ = a.r.label(lx, ly, disp, lbl_fg, true, bw)
+        }
+    }
+
     if a.menu == .Search {
         let text = if a.query.is_empty() { "search" } else { a.query.clone() }
         let found = a.panes[a.at].select.on || a.query.is_empty()
-        let l = a.layout_of(a.at)
-        let width = std.num.min(std.num.max(text_cells(text) + 4, 26), l.cols)
-        a.panel(l, l.cols - width, 0, width, 1, colors)
-        let at = a.panel_at(l, l.cols - width, 0)
-        let ink = if a.query.is_empty() { colors.list[8] } else if found { colors.fg } else { colors.list[1] }
+        let pl = a.layout_of(a.at)
+        let width = std.num.min(std.num.max(text_cells(text) + 4, 26), pl.cols)
+        let box_bg = if found && a.cfg.has_search_match_colors { a.cfg.search_match_bg } else if !found && a.cfg.has_search_nomatch_colors { a.cfg.search_nomatch_bg } else { colors.bg }
+        let ink = if a.query.is_empty() { colors.list[8] } else if found { if a.cfg.has_search_match_colors { a.cfg.search_match_fg } else { colors.fg } } else if a.cfg.has_search_nomatch_colors { a.cfg.search_nomatch_fg } else { colors.list[1] }
+        a.panel_colored(pl, pl.cols - width, 0, width, 1, colors.accent, box_bg)
+        let at = a.panel_at(pl, pl.cols - width, 0)
         let _ = a.r.label(at.0, at.1, text, ink, false, width - 2)
-        a.r.box(at.0 + ((if a.query.is_empty() { 0 } else { text_cells(text) }) * c.w).to_i64(), at.1, line * 2, c.h, colors.accent, 255)
-    } else if a.menu != .None { a.draw_list(colors) }
+        let cur_cells = if a.query.is_empty() { 0 } else { text_cells(a.query[..std.num.min(a.search_cursor, a.query.len())]) }
+        a.r.box(at.0 + (cur_cells * c.w).to_i64(), at.1, line * 2, c.h, colors.accent, 255)
+    } else if a.menu == .Unicode {
+        let pl = a.layout_of(a.at)
+        let text = "u+${a.unicode_hex}"
+        let width = std.num.min(std.num.max(text_cells(text) + 4, 14), pl.cols)
+        a.panel(pl, pl.cols - width, 0, width, 1, colors)
+        let at = a.panel_at(pl, pl.cols - width, 0)
+        let _ = a.r.label(at.0, at.1, text, colors.accent, true, width - 2)
+    } else if a.menu != .None && a.menu != .Hints {
+        a.draw_list(colors)
+    }
+
     if a.toast_until > 0.0 {
         let width = std.num.min(text_cells(a.toast) + 2, l.cols)
         let x = l.cols - width
@@ -1094,18 +1633,21 @@ priv fn App.draw_ui(mut a: App) needs { Host } {
         let at = a.panel_at(l, x, y)
         let _ = a.r.label(at.0, at.1, a.toast, colors.fg, false, width - 1)
     }
+
+    // Visual bell / OSC 555 flash overlay.
+    if a.flash_until > 0.0 {
+        let alpha = std.f32.round(a.cfg.flash_alpha * 255.0).to_u32()
+        a.r.box(0, 0, l.sw, l.sh, a.cfg.flash_color, alpha)
+    }
 }
 
-/// The colors of the window. A program can change its own colors, and in a split they stay in its pane.
 priv fn App.colors(a: App) -> Colors { if a.is_split() { a.theme.copy_of() } else { a.panes[a.at].term.colors.copy_of() } }
 
-/// A program in this tab rang the bell, and the user did not look at it yet.
 priv fn App.rings(a: App, t: u64) -> bool {
     for pane in a.panes { if pane.bell && a.tabs[t].order.contains(pane.id) { return true } }
     false
 }
 
-/// Draw the frames of the panes, and a number in each place that has no program.
 priv fn App.draw_frames(mut a: App, colors: Colors, line: u64) needs { Host } {
     let c = a.r.fonts.cell
     let dim = mix_rgb(colors.bg, colors.fg, 0.24)
@@ -1123,7 +1665,6 @@ priv fn App.draw_frames(mut a: App, colors: Colors, line: u64) needs { Host } {
     }
 }
 
-/// Draw a layout as a small picture. The first pane has the color `main`.
 priv fn App.draw_plan(mut a: App, p: Preset, area: Area, main: u32, rest: u32) {
     let ids = Vec.from_fn(std.num.max(p.count(), a.panes_before())) { i => i + 1 }
     let places: Vec<Place> = []
@@ -1132,27 +1673,27 @@ priv fn App.draw_plan(mut a: App, p: Preset, area: Area, main: u32, rest: u32) {
     for q in places { a.r.box(q.area.x.to_i64(), q.area.y.to_i64(), q.area.w, q.area.h, if q.pane == 1 { main } else { rest }, 255) }
 }
 
-/// The number of panes in the tab before the menu.
 priv fn App.panes_before(a: App) -> u64 { if a.saved is .Some(tab) { tab.order.len() } else { 1 } }
 
-/// The first cell of the text in a panel.
 priv fn App.panel_at(a: App, l: Layout, col: u64, row: u64) -> (i64, i64) {
     let c = a.r.fonts.cell
     ((l.x + col * c.w + c.w).to_i64(), (l.y + row * c.h).to_i64())
 }
 
-/// Draw a box with a border around some cells.
 priv fn App.panel(mut a: App, l: Layout, col: u64, row: u64, cols: u64, rows: u64, colors: Colors) {
+    a.panel_colored(l, col, row, cols, rows, colors.accent, colors.bg)
+}
+
+priv fn App.panel_colored(mut a: App, l: Layout, col: u64, row: u64, cols: u64, rows: u64, border: u32, bg: u32) {
     let c = a.r.fonts.cell
     let line = line_width(a.scale).to_i64()
     let air = (c.h / 4).to_i64()
     let x = (l.x + col * c.w).to_i64()
     let y = (l.y + row * c.h).to_i64()
-    // The box moves into the screen at the edges.
     let w = cols * c.w
     let h = rows * c.h + 2 * air.to_u64()
-    a.r.box(x - line, y - air - line, w + 2 * line.to_u64(), h + 2 * line.to_u64(), colors.accent, 255)
-    a.r.box(x, y - air, w, h, colors.bg, 255)
+    a.r.box(x - line, y - air - line, w + 2 * line.to_u64(), h + 2 * line.to_u64(), border, 255)
+    a.r.box(x, y - air, w, h, bg, 255)
 }
 
 priv fn App.draw_list(mut a: App, colors: Colors) needs { Host } {
@@ -1163,7 +1704,6 @@ priv fn App.draw_list(mut a: App, colors: Colors) needs { Host } {
     let note_w: u64 = 0
     for item in a.items { label_w = std.num.max(label_w, text_cells(item.label)); note_w = std.num.max(note_w, text_cells(item.note)) }
     label_w = std.num.min(label_w, 36)
-    // A layout has a picture of 5 cells before its name.
     let art: u64 = if a.menu == .Layouts { 7 } else { 0 }
     let width = std.num.min(art + label_w + note_w + 5, l.cols.saturating_sub(2))
     if width < 12 || l.rows < 5 { return }
@@ -1197,7 +1737,6 @@ priv fn App.draw_list(mut a: App, colors: Colors) needs { Host } {
     }
 }
 
-/// The first column and the width of a tab in the bar.
 priv fn App.tab_box(a: App, i: u64) -> (u64, u64) {
     let n = a.tabs.len()
     let most = std.num.clamp(a.l.cols / std.num.max(n, 1), 5, 30)
@@ -1211,12 +1750,10 @@ priv fn App.tab_box(a: App, i: u64) -> (u64, u64) {
     (x, 1)
 }
 
-// ---- The mouse ----
+// ---- Mouse & Touch ----
 
-/// The place of the pointer on the picture, in pixels from the corner of the screen.
 priv fn App.pointer(a: App) -> (f32, f32) { a.r.unbend(a.l, a.cfg.curve, a.mx - a.l.sx.to_f32(), a.my - a.l.sy.to_f32()) }
 
-/// The place of the pointer in a pane: the column, the row, and the pixel in the text. Each value is inside the text.
 priv fn App.cell_under(a: App, i: u64) -> (u64, u64, u64, u64) {
     let (x, y) = a.pointer()
     let l = a.layout_of(i)
@@ -1226,7 +1763,6 @@ priv fn App.cell_under(a: App, i: u64) -> (u64, u64, u64, u64) {
     (px / c.w, py / c.h, px, py)
 }
 
-/// The pane under the pointer, or the closest one. A pane keeps the pointer while a button is down.
 priv fn App.pane_under(a: App) -> u64 {
     if a.views.len() < 2 || a.drag || a.held != 3 { return a.at }
     let (x, y) = a.pointer()
@@ -1242,7 +1778,6 @@ priv fn App.pane_under(a: App) -> u64 {
     best
 }
 
-/// The gap under the pointer. The frames next to it count too, so that it is easy to hit.
 priv fn App.edge_under(a: App) -> Option<u64> {
     if a.edges.is_empty() || (a.menu != .None && a.menu != .Search) { return .None }
     let (x, y) = a.pointer()
@@ -1255,7 +1790,6 @@ priv fn App.edge_under(a: App) -> Option<u64> {
     .None
 }
 
-/// Move the gap that the mouse holds. It stops at round sizes, except with Shift.
 priv fn App.move_grip(mut a: App, g: u64, snap: bool) needs { Host } {
     let (x, y) = a.pointer()
     let to = (if a.edges[g].across { x } else { y }) - a.grip_at
@@ -1268,7 +1802,6 @@ priv fn App.move_grip(mut a: App, g: u64, snap: bool) needs { Host } {
     a.say(if tenths % 10 == 0 { "${tenths / 10} %" } else { "${tenths / 10}.${tenths % 10} %" })
 }
 
-/// The tab under the pointer.
 priv fn App.tab_under(a: App) -> Option<u64> {
     if a.l.bar_h == 0 { return .None }
     let (x, y) = a.pointer()
@@ -1291,6 +1824,11 @@ priv fn App.report(mut a: App, i: u64, button: u32, press: bool, moved: bool, mo
     done
 }
 
+priv fn App.override_active(a: App, mods: u32) -> bool {
+    let m = a.cfg.selection_override_mods
+    m != 0 && (mods & m) == m
+}
+
 priv fn App.motion(mut a: App, e: Event) needs { Host } {
     a.mx = e.x
     a.my = e.y
@@ -1304,41 +1842,62 @@ priv fn App.motion(mut a: App, e: Event) needs { Host } {
         let y0 = a.click_at[1]
         let far = std.f32.abs(e.x - x0) + std.f32.abs(e.y - y0) > a.r.fonts.cell.w.to_f32() * 0.5
         if a.panes[i].select.on || far { a.panes[i].select.on = true; a.panes[i].select.to = a.point(i); a.dirty = true }
-        // The text scrolls while the pointer is above or below it.
         let l = a.layout_of(i)
         let y = a.my - l.sy.to_f32() - l.y.to_f32()
         a.drag_scroll = if y < 0.0 { 1 } else if y > (l.rows * a.r.fonts.cell.h).to_f32() { -1 } else { 0 }
         return
     }
     let modes = a.panes[i].term.modes
-    if modes.mouse >= 1002 && e.mods & SHIFT == 0 && a.tab_under() is .None && (a.held != 3 || a.edge_under() is .None) {
+    if modes.mouse >= 1002 && !a.override_active(e.mods) && a.tab_under() is .None && (a.held != 3 || a.edge_under() is .None) {
         if !same || modes.mouse_format == 1016 { let _ = a.report(i, a.held, true, true, e.mods) }
     }
     a.look_at_link(e.mods)
     a.set_pointer()
 }
 
-/// With Ctrl, underline the link below the pointer.
-priv fn App.look_at_link(mut a: App, mods: u32) {
+priv fn App.look_at_link(mut a: App, mods: u32) needs { Host } {
     let had = a.hover is .Some(_)
     a.link = ""
     a.hover = .None
     if mods & CTRL != 0 && a.tab_under() is .None {
         let i = a.pane_under()
-        if a.panes[i].term.link_at(a.point(i)) is .Some(hit) { a.link = hit.uri.clone(); a.hover = .Some(hit.range); a.hover_at = i; a.dirty = true }
+        if a.panes[i].term.link_at_regex(a.point(i), a.cfg.url_regex) is .Some(hit) {
+            a.link = hit.uri.clone(); a.hover = .Some(hit.range); a.hover_at = i; a.dirty = true
+        }
     }
     if had { a.dirty = true }
 }
 
 priv fn App.set_pointer(a: App) needs { Host } {
     let names = ["", "default", "context-menu", "help", "pointer", "progress", "wait", "cell", "crosshair", "text", "vertical-text", "alias", "copy", "move", "no-drop", "not-allowed", "grab", "grabbing", "e-resize", "n-resize", "ne-resize", "nw-resize", "s-resize", "se-resize", "sw-resize", "w-resize", "ew-resize", "ns-resize", "nesw-resize", "nwse-resize", "col-resize", "row-resize", "all-scroll", "zoom-in", "zoom-out"]
+    let (title_h, border, btn_w) = a.csd_dims()
+    let hit = csd_hit(a.mx - a.l.sx.to_f32(), a.my - a.l.sy.to_f32(), a.l.sw, a.l.sh, title_h, border, btn_w)
     let pane = a.pane_under()
     let shape: u32 = if a.panes[pane].term.modes.mouse != 0 { 1 } else { 9 }
-    let want = if a.edge_under() is .Some(g) { if a.edges[g].across { "col-resize" } else { "row-resize" } } else { a.panes[pane].shape.clone() }
+    let want = if hit >= CSD_EDGE_BASE { csd_edge_cursor(hit - CSD_EDGE_BASE) }
+        else if hit != CSD_NONE { "default" }
+        else if a.edge_under() is .Some(g) { if a.edges[g].across { "col-resize" } else { "row-resize" } }
+        else { a.panes[pane].shape.clone() }
     if !want.is_empty() { for i in 1..names.len() { if names[i] == want { shape = i.to_u32() } } }
     if a.tab_under() is .Some(_) { shape = 1 }
     if !a.link.is_empty() { shape = 4 }
     Sys.pointer(shape)
+}
+
+priv fn App.find_mouse_binding(a: App, mods: u32, button: u32, clicks: u32) -> Option<u64> {
+    let m = mods & (SHIFT | ALT | CTRL | SUPER) & (a.cfg.selection_override_mods ^ 0xffffffff)
+    let best: Option<u64> = .None
+    for idx in 0..a.cfg.mouse_keys.len() {
+        let b = a.cfg.mouse_keys[idx]
+        if b.button == button && b.mods == m && b.clicks == clicks { best = .Some(idx) }
+    }
+    if best is .None && clicks > 1 {
+        for idx in 0..a.cfg.mouse_keys.len() {
+            let b = a.cfg.mouse_keys[idx]
+            if b.button == button && b.mods == m && b.clicks == 1 { best = .Some(idx) }
+        }
+    }
+    best
 }
 
 priv fn App.button(mut a: App, e: Event) needs { Host, std.sys.Fs } {
@@ -1347,6 +1906,24 @@ priv fn App.button(mut a: App, e: Event) needs { Host, std.sys.Fs } {
     let press = e.b == 1
     if a.grip is .Some(_) { if e.a == 0 && !press { a.grip = .None; a.set_pointer() }; return }
     if press && a.menu != .None && a.menu != .Search { a.close_menu(true); return }
+
+    // CSD titlebar & border interactions.
+    let (title_h, border, btn_w) = a.csd_dims()
+    if press && (title_h > 0 || border > 0) {
+        let hit = csd_hit(e.x - a.l.sx.to_f32(), e.y - a.l.sy.to_f32(), a.l.sw, a.l.sh, title_h, border, btn_w)
+        if hit >= CSD_EDGE_BASE && e.a == 0 { Sys.win_resize_edge(hit - CSD_EDGE_BASE); return }
+        if hit == CSD_MIN && e.a == 0 { Sys.minimize(); return }
+        if hit == CSD_MAX && e.a == 0 { a.act(.Maximize); return }
+        if hit == CSD_CLOSE && e.a == 0 { a.quit = true; return }
+        if hit == CSD_TITLE && e.a == 0 {
+            let near = std.f32.abs(e.x - a.click_at[0]) + std.f32.abs(e.y - a.click_at[1]) < a.r.fonts.cell.h.to_f32()
+            let dbl = near && e.c.wrapping_sub(a.click_time) < 400
+            a.click_at = [e.x, e.y]; a.click_time = e.c
+            if dbl && a.cfg.csd_dblclick_max { a.act(.Maximize) } else { Sys.win_move() }
+            return
+        }
+    }
+
     if press { if a.tab_under() is .Some(n) {
         if e.a == 0 { if n < a.tabs.len() { a.go_tab(n) } else { a.act(.NewTab) } }
         else if e.a == 1 && n < a.tabs.len() { a.drop_tab(n) }
@@ -1356,7 +1933,7 @@ priv fn App.button(mut a: App, e: Event) needs { Host, std.sys.Fs } {
         let x0 = a.click_at[0]
         let y0 = a.click_at[1]
         let near = std.f32.abs(e.x - x0) + std.f32.abs(e.y - y0) < a.r.fonts.cell.h.to_f32()
-        a.clicks = if near && e.c.wrapping_sub(a.click_time) < 400 { a.clicks % 3 + 1 } else { 1 }
+        a.clicks = if near && e.c.wrapping_sub(a.click_time) < 400 { a.clicks % 4 + 1 } else { 1 }
         a.click_at = [e.x, e.y]
         a.click_time = e.c
     }
@@ -1369,29 +1946,82 @@ priv fn App.button(mut a: App, e: Event) needs { Host, std.sys.Fs } {
     }
     let i = a.at
     let mouse = a.panes[i].term.modes.mouse
-    if mouse != 0 && e.mods & SHIFT == 0 && !a.drag && !(e.mods & CTRL != 0 && !a.link.is_empty()) {
+    if mouse != 0 && !a.override_active(e.mods) && !a.drag && !(e.mods & CTRL != 0 && !a.link.is_empty()) {
         a.held = if press { e.a } else { 3 }
         let _ = a.report(i, e.a, press, false, e.mods)
         return
     }
-    if e.a == 0 && press {
-        if e.mods & CTRL != 0 && !a.link.is_empty() { a.open_link(); return }
-        a.drag = true
-        let point = a.point(i)
-        if e.mods & SHIFT != 0 && a.panes[i].select.on && a.clicks == 1 { a.panes[i].select.to = point }
-        else {
-            let kind: SelectKind = if a.clicks == 2 { .Words } else if a.clicks == 3 { .Rows } else if e.mods & (CTRL | ALT) != 0 { .Box } else { .Cells }
-            a.panes[i].select = Selection { on: a.clicks > 1, kind, from: point, to: point }
+    if !press {
+        if a.drag {
+            a.drag = false
+            a.drag_scroll = 0
+            a.copy_selection_by_target()
         }
-        a.dirty = true
-    } else if e.a == 0 {
-        a.drag = false
-        a.drag_scroll = 0
-        if a.selected() is .Some(text) { if !text.is_empty() { Sys.copy(text, true); if a.cfg.copy_on_select { Sys.copy(text, false) } } }
-    } else if e.a == 1 && press { let _ = Sys.paste(true) }
+        return
+    }
+    if e.a == 0 && e.mods & CTRL != 0 && !a.link.is_empty() { a.open_link(); return }
+    let point = a.point(i)
+    let clicks = if e.a == 0 { a.clicks } else { 1 }
+    if a.find_mouse_binding(e.mods, e.a, clicks) is .Some(idx) {
+        let act = a.cfg.mouse_keys[idx].action.clone()
+        match act {
+            .None => {}
+            .SelectBegin => {
+                a.drag = true
+                if e.mods & SHIFT != 0 && a.panes[i].select.on && clicks == 1 { a.panes[i].select.to = point }
+                else { a.panes[i].select = Selection { on: false, kind: .Cells, from: point, to: point } }
+                a.dirty = true
+            }
+            .SelectBeginBlock => {
+                a.drag = true
+                a.panes[i].select = Selection { on: false, kind: .Box, from: point, to: point }
+                a.dirty = true
+            }
+            .SelectWord => {
+                a.drag = true
+                a.panes[i].select = Selection { on: true, kind: .Words, from: point, to: point }
+                a.dirty = true
+            }
+            .SelectWordWhitespace => {
+                a.drag = true
+                a.panes[i].select = Selection { on: true, kind: .WordWhitespace, from: point, to: point }
+                a.dirty = true
+            }
+            .SelectQuote => {
+                a.drag = true
+                a.panes[i].select = Selection { on: true, kind: .Quote, from: point, to: point }
+                a.dirty = true
+            }
+            .SelectRow => {
+                a.drag = true
+                a.panes[i].select = Selection { on: true, kind: .Rows, from: point, to: point }
+                a.dirty = true
+            }
+            .SelectExtend => {
+                if a.panes[i].select.on {
+                    a.drag = true
+                    a.panes[i].select.to = point
+                    a.dirty = true
+                }
+            }
+            .SelectExtendChar => {
+                if a.panes[i].select.on {
+                    a.drag = true
+                    if a.panes[i].select.kind != .Box { a.panes[i].select.kind = .Cells }
+                    a.panes[i].select.to = point
+                    a.dirty = true
+                }
+            }
+            .PrimaryPaste => { let _ = Sys.paste(true) }
+            .FontLarger => a.act(.Zoom(1.0))
+            .FontSmaller => a.act(.Zoom(-1.0))
+            .ScrollUp => a.act(.Scroll(3))
+            .ScrollDown => a.act(.Scroll(-3))
+            .Act(inner) => a.act(inner)
+        }
+    }
 }
 
-/// Hold a gap with the mouse. A double click gives both sides the same size.
 priv fn App.hold_edge(mut a: App, g: u64) needs { Host } {
     if a.clicks == 2 {
         let t = a.tab
@@ -1407,14 +2037,25 @@ priv fn App.hold_edge(mut a: App, g: u64) needs { Host } {
 }
 
 priv fn App.open_link(mut a: App) needs { Host } {
-    // Only a link with a known kind goes to the desktop.
-    for kind in ["http://", "https://", "file://", "ftp://", "mailto:", "ssh://", "git://", "gemini://", "magnet:", "tel:"] {
-        if a.link.starts_with(kind) { let _ = Sys.launch("xdg-open\0${a.link}\0", ""); return }
-    }
-    a.say("Kaiju does not open this kind of link")
+    let argv = expand_template_argv(a.cfg.url_launch, [("$${url}", a.link.clone()), ("$${match}", a.link.clone())], "", [])
+    let packed = pack_argv(argv)
+    if !packed.is_empty() { let _ = Sys.launch(packed.view_of(), a.folder()) }
 }
 
 priv fn App.scroll(mut a: App, e: Event) needs { Host, std.sys.Fs } {
+    // Check mouse wheel bindings with modifiers (e.g. Ctrl+Wheel for font zoom).
+    if e.y != 0.0 && (e.mods & (CTRL | ALT | SUPER)) != 0 {
+        let btn: u32 = if e.y < 0.0 { 64 } else { 65 }
+        if a.find_mouse_binding(e.mods, btn, 1) is .Some(idx) {
+            let act = a.cfg.mouse_keys[idx].action.clone()
+            match act {
+                .FontLarger => { a.act(.Zoom(1.0)); return }
+                .FontSmaller => { a.act(.Zoom(-1.0)); return }
+                .Act(inner) => { a.act(inner); return }
+                _ => {}
+            }
+        }
+    }
     let i = a.pane_under()
     let cell = a.r.fonts.cell.h.to_f32()
     let by = if e.a == 1 { 3.0 * a.cfg.scroll_speed } else { a.cfg.scroll_speed / cell }
@@ -1430,8 +2071,7 @@ priv fn App.scroll(mut a: App, e: Event) needs { Host, std.sys.Fs } {
     a.wheel_x -= side.to_f32()
     let modes = a.panes[i].term.modes
     let n = std.num.min((if lines < 0 { -lines } else { lines }), 60)
-    if modes.mouse != 0 && e.mods & SHIFT == 0 {
-        // A program gets one event for each step of the wheel.
+    if modes.mouse != 0 && !a.override_active(e.mods) {
         let events = if e.a == 1 { std.num.max(std.f32.round(std.f32.abs(e.y)).to_i64(), if e.y != 0.0 { 1 } else { 0 }) } else { n }
         for _ in 0..events { let _ = a.report(i, if e.y < 0.0 { 64 } else { 65 }, true, false, e.mods) }
         for _ in 0..std.num.min(if side < 0 { -side } else { side }, 20) { let _ = a.report(i, if side < 0 { 66 } else { 67 }, true, false, e.mods) }
@@ -1450,14 +2090,83 @@ priv fn App.scroll(mut a: App, e: Event) needs { Host, std.sys.Fs } {
     a.dirty = true
 }
 
+priv fn App.touch(mut a: App, e: Event) needs { Host, std.sys.Fs } {
+    match e.a {
+        0 => { // Down
+            if a.touch_on { return }
+            a.touch_on = true; a.touch_id = e.b
+            a.touch_x0 = e.x; a.touch_y0 = e.y; a.touch_last_y = e.y; a.touch_t0 = e.c
+            a.touch_moved = false; a.touch_selecting = false; a.touch_scroll = 0.0
+            a.mx = e.x; a.my = e.y
+        }
+        2 => { // Motion
+            if !a.touch_on || e.b != a.touch_id { return }
+            a.mx = e.x; a.my = e.y
+            let dist = std.f32.abs(e.x - a.touch_x0) + std.f32.abs(e.y - a.touch_y0)
+            let dt = e.c.wrapping_sub(a.touch_t0).to_u64()
+            if !a.touch_moved && !a.touch_selecting && dt >= a.cfg.touch_long_press_ms && dist <= a.r.fonts.cell.h.to_f32() * 1.5 {
+                a.touch_selecting = true
+                a.drag = true
+                let pt = a.point(a.at)
+                a.panes[a.at].select = Selection { on: true, kind: .Cells, from: pt, to: pt }
+                a.dirty = true
+            }
+            if a.touch_selecting {
+                a.panes[a.at].select.to = a.point(a.at)
+                a.dirty = true
+                return
+            }
+            if dist > a.r.fonts.cell.h.to_f32() * 0.5 { a.touch_moved = true }
+            if a.touch_moved {
+                let dy = e.y - a.touch_last_y
+                a.touch_last_y = e.y
+                let cell_h = std.f32.max(a.r.fonts.cell.h.to_f32(), 1.0)
+                a.touch_scroll += dy / cell_h
+                let lines = std.f32.trunc(a.touch_scroll).to_i64()
+                if lines != 0 {
+                    a.touch_scroll -= lines.to_f32()
+                    let i = a.pane_under()
+                    if a.panes[i].term.on_alt && a.panes[i].term.modes.alt_scroll {
+                        let key = Key { sym: if lines > 0 { 0xff52 } else { 0xff54 } }
+                        let out = std.bytes.Bytes.new()
+                        let n = std.num.min(if lines < 0 { -lines } else { lines }, 20)
+                        for _ in 0..n { encode_key(key, a.panes[i].term.modes, 0, mut out) }
+                        a.send_to(i, out)
+                    } else {
+                        a.panes[i].term.scroll_view(lines)
+                        a.dirty = true
+                    }
+                }
+            }
+        }
+        1 => { // Up
+            if !a.touch_on || e.b != a.touch_id { return }
+            a.touch_on = false
+            if a.touch_selecting {
+                a.touch_selecting = false
+                a.drag = false
+                a.copy_selection_by_target()
+            } else if !a.touch_moved {
+                // Emulate a left-button click + release at touch point.
+                let press_ev = Event { kind: EV_BUTTON, win: e.win, a: 0, b: 1, c: e.c, x: a.touch_x0, y: a.touch_y0, mods: e.mods }
+                let rel_ev = Event { kind: EV_BUTTON, win: e.win, a: 0, b: 0, c: e.c, x: a.touch_x0, y: a.touch_y0, mods: e.mods }
+                a.button(press_ev)
+                a.button(rel_ev)
+            }
+        }
+        _ => { a.touch_on = false; a.touch_selecting = false; a.drag = false }
+    }
+}
+
 // ---- Events ----
 
 priv fn App.key(mut a: App, k: Key, code: u32) needs { Host, std.sys.Fs } {
     if k.action == 0 {
         for i in 0..a.swallow.len() { if a.swallow[i] == code { let _ = a.swallow.swap_remove(i) ?? 0; return } }
     }
+    if a.cfg.hide_when_typing && k.action != 0 && !is_modifier(k.sym) { Sys.pointer_hide(true) }
     let mods = k.mods & (SHIFT | ALT | CTRL | SUPER)
-    if k.action != 0 {
+    if k.action != 0 && a.menu != .Hints && a.menu != .Unicode {
         let us = if sym_char(k.plain) >= 128 { k.us } else { 0 }
         let found: Option<u64> = .None
         for i in 0..a.cfg.keys.len() {
@@ -1465,7 +2174,6 @@ priv fn App.key(mut a: App, k: Key, code: u32) needs { Host, std.sys.Fs } {
             if a.cfg.keys[i].mods == mods && (b == k.plain || b == k.sym || (us != 0 && b == us)) { found = .Some(i) }
         }
         if found is .Some(i) {
-            // With one pane, the keys for the other panes go to the program, such as tmux.
             let alone = !a.is_split() && (a.cfg.keys[i].action is .FocusPane(_) || a.cfg.keys[i].action is .GrowPane(_))
             let menu_only = a.menu != .None && !(a.cfg.keys[i].name == "shaders" || a.cfg.keys[i].name == "layouts" || a.cfg.keys[i].name == "backgrounds" || a.cfg.keys[i].name == "search" || a.cfg.keys[i].name == "help")
             if !menu_only && !alone {
@@ -1491,7 +2199,7 @@ priv fn App.key(mut a: App, k: Key, code: u32) needs { Host, std.sys.Fs } {
     a.send(out)
 }
 
-priv fn App.event(mut a: App, e: Event) needs { Host, std.sys.Fs } {
+pub fn App.event(mut a: App, e: Event) needs { Host, std.sys.Fs } {
     let text: Vec<u8> = []
     if e.text_len > 0 && e.kind != EV_PICTURE { text = Vec.filled(e.text_len.to_u64(), 0u8); Sys.text(mut text) }
     match e.kind {
@@ -1501,10 +2209,42 @@ priv fn App.event(mut a: App, e: Event) needs { Host, std.sys.Fs } {
             a.h = std.num.max(e.b.to_u64(), 1)
             a.fullscreen = e.d != 0
             let scale = e.c.to_f32() / 120.0
-            if scale != a.scale { a.scale = scale; a.new_font(false) } else { a.arrange() }
+            let (dpi, sw, sh, st): (f32, u32, u32, u32) = (a.dpi, a.screen_w.to_u32(), a.screen_h.to_u32(), a.state_bits)
+            Sys.win_metrics(mut dpi, mut sw, mut sh, mut st)
+            let dpi_changed = a.cfg.dpi_aware && std.f32.abs(dpi - a.dpi) > 0.5
+            a.dpi = dpi; a.screen_w = sw.to_u64(); a.screen_h = sh.to_u64()
+            if scale != a.scale || dpi_changed { a.scale = scale; a.new_font(false) } else { a.arrange() }
+            if a.cfg.resize_by_cells && (a.state_bits & (WIN_FULLSCREEN | WIN_MAXIMIZED | WIN_TILED | WIN_RESIZING)) == 0 {
+                let c = a.r.fonts.cell
+                let (title_h, border, _) = a.csd_dims()
+                let pad_x = std.f32.round((a.cfg.padding[1] + a.cfg.padding[3] + a.cfg.margin[1] + a.cfg.margin[3]) * a.scale).to_u64() + border * 2
+                let pad_y = std.f32.round((a.cfg.padding[0] + a.cfg.padding[2] + a.cfg.margin[0] + a.cfg.margin[2]) * a.scale).to_u64() + title_h + border * 2 + a.l.bar_h
+                let snap_w = a.l.cols * c.w + pad_x
+                let snap_h = a.l.rows * c.h + pad_y
+                if snap_w != a.w || snap_h != a.h { Sys.win_resize_request(snap_w.to_i32(), snap_h.to_i32()) }
+            }
+        }
+        EV_STATE => {
+            let was_resizing = (a.state_bits & WIN_RESIZING) != 0
+            a.state_bits = e.a
+            a.fullscreen = (e.a & WIN_FULLSCREEN) != 0
+            a.maximized = (e.a & WIN_MAXIMIZED) != 0
+            let now_resizing = (e.a & WIN_RESIZING) != 0
+            if (was_resizing && !now_resizing) || true { a.arrange() }
+        }
+        EV_VISIBILITY => {
+            let vis = e.a != 0
+            for i in 0..a.panes.len() {
+                a.panes[i].term.visible = vis
+                if a.panes[i].term.modes.visibility_reports {
+                    a.panes[i].term.report_visibility()
+                    a.answer(i)
+                }
+            }
         }
         EV_FOCUS => {
             a.focus = e.a == 1
+            if a.focus && a.urgent_margin { a.urgent_margin = false }
             if !a.focus { a.swallow.clear() }
             a.tell_focus(a.focus)
             a.dirty = true
@@ -1513,18 +2253,42 @@ priv fn App.event(mut a: App, e: Event) needs { Host, std.sys.Fs } {
         EV_MOTION => a.motion(e)
         EV_BUTTON => a.button(e)
         EV_SCROLL => a.scroll(e)
+        EV_TOUCH => a.touch(e)
         EV_LEAVE => { a.look_at_link(0) }
         EV_PASTE => {
             if a.asked {
                 a.asked = false
-                a.send("\x1b]52;c;${base64_encode(text)}\x1b\\")
-            } else if a.menu != .None { a.query.push(std.text.from_utf8_lossy(text).replace("\n", " ")); a.query_changed() }
-            else { a.paste(text) }
+                let target = if a.asked_primary { "p" } else { "c" }
+                a.send("\x1b]52;$target;${base64_encode(text)}\x1b\\")
+            } else if a.menu == .Search {
+                let s = std.text.from_utf8_lossy(text).replace("\n", " ")
+                let (nq, nc) = search_insert(a.query, a.search_cursor, s)
+                a.query = nq; a.search_cursor = nc
+                a.query_changed()
+            } else if a.menu != .None && a.menu != .Hints && a.menu != .Unicode {
+                a.query.push(std.text.from_utf8_lossy(text).replace("\n", " "))
+                a.query_changed()
+            } else {
+                a.paste(text)
+            }
         }
         EV_PREEDIT => { let now = std.text.from_utf8_lossy(text); if now != a.preedit { a.preedit = now; a.dirty = true } }
-        EV_COMMIT => { if a.menu != .None { a.query.push(std.text.from_utf8_lossy(text)); a.query_changed() } else { a.typed(); a.send(text) } }
+        EV_COMMIT => {
+            let s = std.text.from_utf8_lossy(text)
+            if a.menu == .Search {
+                let (nq, nc) = search_insert(a.query, a.search_cursor, s)
+                a.query = nq; a.search_cursor = nc
+                a.query_changed()
+            } else if a.menu != .None && a.menu != .Hints && a.menu != .Unicode {
+                a.query.push(s); a.query_changed()
+            } else {
+                a.typed(); a.send(text)
+            }
+        }
         EV_DROP => { let words = shell_words(std.text.from_utf8_lossy(text)); a.paste(words) }
         EV_CHANGED | EV_RELOAD => { a.reload_at = Sys.now() + 0.08 }
+        EV_SIGNAL => a.handle_signal(e.a)
+        EV_NOTIFY_OUT => a.handle_notify_out(e.a, e.b != 0, std.text.from_utf8_lossy(text))
         EV_PICTURE => {
             if e.c == a.picture_tag {
                 if e.d == 1 {
@@ -1545,13 +2309,17 @@ priv fn App.event(mut a: App, e: Event) needs { Host, std.sys.Fs } {
 /// Read the settings and the theme again, and change only what is different.
 pub fn App.reload(mut a: App) needs { Host, std.sys.Fs } {
     let old = std.mem.replace(mut a.cfg, load_config(a.paths, a.start))
+    resolve_xkb_keys(mut a.cfg)
     if a.menu == .Shaders || a.menu == .Backgrounds { a.menu = .None }
-    a.theme = load_theme(a.paths, a.cfg)
+    a.theme = load_theme_for(a.paths, a.cfg, a.color_dark)
     for i in 0..a.panes.len() {
         a.panes[i].term.set_theme(a.theme)
         if a.panes[i].term.modes.scheme { a.panes[i].term.report_scheme() }
         a.panes[i].term.shape_default = a.cfg.cursor
         a.panes[i].term.blink_default = a.cfg.blink
+        a.panes[i].term.sixel_enabled = a.cfg.sixel
+        a.panes[i].term.modes.grapheme_shaping = a.cfg.grapheme_shaping
+        a.panes[i].term.grapheme_width = a.cfg.grapheme_width
     }
     a.r.looks = load_looks(a.paths, a.cfg)
     let name = a.cfg.shader.clone()
@@ -1570,22 +2338,159 @@ priv fn is_built_in(name: str) -> bool {
     false
 }
 
+// ---- Desktop Notifications (OSC 9, 777, 99, Bell) ----
+
+priv fn App.spawn_notification(mut a: App, pane_idx: u64, req: NotifyReq) needs { Host } {
+    if req.kind == "close" {
+        for idx in 0..a.notifies.len() {
+            if a.notifies[idx].osc_id == req.id {
+                let lid = a.notifies[idx].local_id
+                let did = a.notifies[idx].daemon_id.clone()
+                if !a.cfg.notify_close_cmd.is_empty() && !did.is_empty() {
+                    let argv = expand_template_argv(a.cfg.notify_close_cmd, [("$${id}", did)], "", [])
+                    let _ = Sys.launch(pack_argv(argv).view_of(), "")
+                } else {
+                    Sys.notify_kill(lid)
+                }
+                break
+            }
+        }
+        return
+    }
+    if req.kind == "alive" {
+        let ids: Vec<str> = []
+        for n in a.notifies { if !n.osc_id.is_empty() { ids.push(n.osc_id.clone()) } }
+        let id_part = if req.id.is_empty() { "" } else { "i=${req.id}:" }
+        let reply = "\x1b]99;${id_part}p=alive;${std.text.join(ids, ",")}\x1b\\"
+        a.send_to(pane_idx, reply)
+        return
+    }
+    // Check occasion / focus inhibition.
+    if req.occasion == 1 && a.focus { return }
+    if req.occasion == 2 && a.panes[pane_idx].term.visible { return }
+    let replace_id = "0"
+    if !req.id.is_empty() {
+        for n in a.notifies { if n.osc_id == req.id && !n.daemon_id.is_empty() { replace_id = n.daemon_id.clone(); break } }
+    }
+    let title = if req.title.is_empty() { "kaiju" } else { req.title.clone() }
+    let urg = match req.urgency { 0 => "low", 2 => "critical", _ => "normal" }
+    let exp = if req.expire_ms >= 0 { "${req.expire_ms}" } else { "0" }
+    let vars: Vec<(str, str)> = [
+        ("$${title}", title), ("$${body}", req.body.clone()), ("$${app-id}", a.start.app_id.clone())
+        ("$${window-title}", a.title_of(a.tab)), ("$${icon}", req.icon.clone()), ("$${category}", req.category.clone())
+        ("$${urgency}", urg), ("$${expire-time}", exp), ("$${replace-id}", replace_id)
+        ("$${muted}", if req.muted { "true" } else { "false" }), ("$${sound-name}", req.sound.clone())
+    ]
+    let actions: Vec<(str, str)> = [("default", "Activate")]
+    for bi in 0..req.buttons.len() { actions.push(("${bi + 1}", req.buttons[bi].clone())) }
+    let argv = expand_template_argv(a.cfg.notify_command, vars, a.cfg.notify_action_arg, actions)
+    let packed = pack_argv(argv)
+    if packed.is_empty() { return }
+    let lid = a.next_notify_id
+    a.next_notify_id += 1
+    if Sys.notify_spawn(a.win_id, lid, packed.view_of()) {
+        a.notifies.push(ActiveNotify {
+            local_id: lid, osc_id: req.id.clone(), daemon_id: ""
+            pane_id: a.panes[pane_idx].id, focus: req.focus
+            report_action: req.report_action, report_close: req.report_close
+        })
+    }
+}
+
+priv fn App.handle_notify_out(mut a: App, local_id: u32, exited: bool, line: str) needs { Host } {
+    let idx: Option<u64> = .None
+    for k in 0..a.notifies.len() { if a.notifies[k].local_id == local_id { idx = .Some(k); break } }
+    let .Some(k) = idx else { return }
+    if exited {
+        let gone = a.notifies.remove(k) ?? return
+        if gone.report_close && !gone.osc_id.is_empty() {
+            if a.index(gone.pane_id) is .Some(pi) {
+                a.send_to(pi, "\x1b]99;i=${gone.osc_id}:p=close;\x1b\\")
+            }
+        }
+        return
+    }
+    let s = line.trim()
+    if s.starts_with("xdgtoken=") {
+        if a.notifies[k].focus { Sys.activate_token(s[9..]) }
+        return
+    }
+    if s.starts_with("id=") {
+        a.notifies[k].daemon_id = s[3..].clone()
+        a.notifies[k].got_id = true
+        return
+    }
+    if s == "default" || s == "action=default" {
+        if a.notifies[k].report_action && !a.notifies[k].osc_id.is_empty() {
+            if a.index(a.notifies[k].pane_id) is .Some(pi) {
+                a.send_to(pi, "\x1b]99;i=${a.notifies[k].osc_id};\x1b\\")
+            }
+        }
+        return
+    }
+    if s.starts_with("action=") {
+        let act = s[7..].clone()
+        if a.notifies[k].report_action && !a.notifies[k].osc_id.is_empty() {
+            if a.index(a.notifies[k].pane_id) is .Some(pi) {
+                a.send_to(pi, "\x1b]99;i=${a.notifies[k].osc_id}:p=action;$act\x1b\\")
+            }
+        }
+        return
+    }
+    let is_num = try { let _ = std.num.parse_u64(s)?; true } catch { std.Overflow { .. } | std.Malformed { .. } => false }
+    if is_num {
+        if !a.notifies[k].got_id {
+            a.notifies[k].daemon_id = s
+            a.notifies[k].got_id = true
+        } else if a.notifies[k].report_action && !a.notifies[k].osc_id.is_empty() {
+            if a.index(a.notifies[k].pane_id) is .Some(pi) {
+                a.send_to(pi, "\x1b]99;i=${a.notifies[k].osc_id}:p=action;$s\x1b\\")
+            }
+        }
+    }
+}
+
 /// Do what the program of a pane asked for.
 priv fn App.answer(mut a: App, i: u64) needs { Host } {
     let events = std.mem.take(mut a.panes[i].term.events)
     for event in events {
         match event {
             .Title(_) => { if i == a.at { a.show_title() }; if a.l.bar_h > 0 { a.dirty = true } }
+            .IconTitle(_) => {}
             .Folder(_) => { if a.l.bar_h > 0 { a.dirty = true } }
             .Bell => {
                 if i != a.at { a.panes[i].bell = true; a.dirty = true }
-                if !a.focus && a.cfg.bell_urgent { Sys.urgent() }
+                if a.cfg.bell_system { Sys.system_bell() }
+                if !a.focus && (a.cfg.bell_urgent || a.panes[i].term.modes.bell_urgent) {
+                    if Sys.has_activation() { Sys.urgent() } else { a.urgent_margin = true; a.dirty = true }
+                }
+                if a.cfg.bell_visual { a.flash_until = Sys.now() + 0.16; a.dirty = true }
+                if a.cfg.bell_notify && (!a.focus || !a.cfg.notify_inhibit_focused) {
+                    a.spawn_notification(i, NotifyReq { title: a.title_of(a.tab), body: "Bell", occasion: if a.cfg.notify_inhibit_focused { 1 } else { 0 }, buttons: [] })
+                }
+                if !a.cfg.bell_command.is_empty() && (!a.focus || a.cfg.bell_command_focused) {
+                    let _ = Sys.launch(pack_argv(split_argv(a.cfg.bell_command)).view_of(), a.folder())
+                }
             }
-            .Copy { text, primary } => Sys.copy(text, primary)
-            .AskPaste { .. } => { if a.cfg.clipboard_read && i == a.at { a.asked = Sys.paste(false) } }
-            .Notify { title, body } => { let _ = Sys.launch("notify-send\0--app-name=kaiju\0--\0${if title.is_empty() { "kaiju" } else { title.clone() }}\0$body\0", "") }
+            .Flash => { a.flash_until = Sys.now() + 0.16; a.dirty = true }
+            .Copy { text, primary } => if a.cfg.osc52 & 1 != 0 { Sys.copy(text, primary) }
+            .AskPaste { primary, .. } => {
+                if (a.cfg.osc52 & 2 != 0 || a.cfg.clipboard_read) && i == a.at {
+                    a.asked_primary = primary
+                    a.asked = Sys.paste(primary)
+                }
+            }
+            .Notify { title, body } => {
+                if !a.focus || !a.cfg.notify_inhibit_focused {
+                    a.spawn_notification(i, NotifyReq { title: title.clone(), body: body.clone(), occasion: if a.cfg.notify_inhibit_focused { 1 } else { 0 }, buttons: [] })
+                }
+            }
+            .Notify99(req) => a.spawn_notification(i, req)
             .Pointer(name) => { a.panes[i].shape = name.clone(); a.set_pointer() }
             .Colors => { a.r.new_back(); a.dirty = true }
+            .Opacity(alpha) => { a.cfg.opacity = alpha; a.see_through = false; a.show_opacity() }
+            .AppId(id) => Sys.set_app_id(if id.is_empty() { a.start.app_id } else { id })
+            .Ime(on) => Sys.ime_enable(on)
             .Size { .. } => {}
         }
     }
@@ -1596,8 +2501,7 @@ priv fn App.answer(mut a: App, i: u64) needs { Host } {
     }
 }
 
-/// Read the output of a program. Return the byte count read so the caller can keep draining.
-priv fn App.pull(mut a: App, i: u64, mut buffer: Vec<u8>) -> u64 needs { Host, std.sys.Fs } {
+pub fn App.pull(mut a: App, i: u64, mut buffer: Vec<u8>) -> u64 needs { Host, std.sys.Fs } {
     let n = Sys.read(a.panes[i].pty, mut buffer)
     if n <= 0 { return 0 }
     let n = n.to_u64()
@@ -1605,7 +2509,6 @@ priv fn App.pull(mut a: App, i: u64, mut buffer: Vec<u8>) -> u64 needs { Host, s
     let view = a.panes[i].term.view
     let top = if view > 0 { a.panes[i].term.shown_top() } else { 0 }
     feed_all(mut a.panes[i].term, buffer[..n])
-    // The text that the user reads does not move while new text comes.
     if view > 0 && a.panes[i].term.view > 0 {
         let now = a.panes[i].term.shown_top()
         if now > top { a.panes[i].term.scroll_view((now - top).to_i64()) }
@@ -1616,11 +2519,10 @@ priv fn App.pull(mut a: App, i: u64, mut buffer: Vec<u8>) -> u64 needs { Host, s
     n
 }
 
-/// Close the panes of the programs that ended.
-priv fn App.reap(mut a: App, mut buffer: Vec<u8>) needs { Host, std.sys.Fs } {
+pub fn App.reap(mut a: App, mut buffer: Vec<u8>) needs { Host, std.sys.Fs } {
     let i: u64 = 0
     while i < a.panes.len() {
-        if a.panes[i].ended { i += 1; continue }
+        if a.panes[i].ended || a.panes[i].child <= 0 { i += 1; continue }
         let status = Sys.child_status(a.panes[i].child)
         if status < 0 { i += 1; continue }
         Sys.pty_finish(a.panes[i].pty)
@@ -1639,10 +2541,9 @@ priv fn App.reap(mut a: App, mut buffer: Vec<u8>) needs { Host, std.sys.Fs } {
     }
 }
 
-// ---- The loop ----
+// ---- The Loop ----
 
-/// The time of the next frame of the animation, or 0 when the picture stands still.
-priv fn App.next_frame(a: App, now: f64) -> f64 {
+pub fn App.next_frame(a: App, now: f64) -> f64 {
     let look = a.r.looks[a.r.look]
     let opening = now - a.began < 1.5 && look.fps > 0.0
     let moving = a.cfg.trail && now - a.last_change < 0.3
@@ -1654,7 +2555,8 @@ priv fn App.next_frame(a: App, now: f64) -> f64 {
 }
 
 priv fn App.cursor_shown(a: App, now: f64) -> bool {
-    !(a.panes[a.at].term.blink && a.focus && (now * 1.66).to_u64() % 2 == 1 && now - a.last_change > 0.5)
+    let rate_s = std.f64.max(a.cfg.cursor_blink_rate.to_f64() / 1000.0, 0.05)
+    !(a.panes[a.at].term.blink && a.focus && (now / rate_s).to_u64() % 2 == 1 && now - a.last_change > rate_s)
 }
 
 priv fn App.scene(a: App, i: u64, now: f64) -> Scene {
@@ -1662,7 +2564,7 @@ priv fn App.scene(a: App, i: u64, now: f64) -> Scene {
     Scene {
         focus: a.focus && on
         active: on
-        select: a.panes[i].term.range_of(a.panes[i].select)
+        select: a.panes[i].term.range_of_ex(a.panes[i].select, a.cfg.word_delimiters)
         hover: if a.hover_at == i { a.hover } else { .None }
         preedit: if on { a.preedit.clone() } else { "" }
         cursor_on: !on || a.cursor_shown(now)
@@ -1672,15 +2574,13 @@ priv fn App.scene(a: App, i: u64, now: f64) -> Scene {
     }
 }
 
-/// Draw the text of all panes in the window.
 priv fn App.draw_text(mut a: App, now: f64, colors: Colors) needs { Host } {
     a.draw_ui()
     for k in 0..a.views.len() { a.views[k].scene = a.scene(a.views[k].at, now) }
-    a.r.content(mut a.panes, a.views, colors, a.l, a.cfg, a.opacity())
+    a.r.content(mut a.panes, a.views, colors, a.l, a.cfg, a.opacity(), a.scale)
 }
 
-/// Draw the window. `frame` is 0 for the window, or the frame of a picture for the tests.
-priv fn App.draw(mut a: App, now: f64, frame: u32) needs { Host } {
+pub fn App.draw(mut a: App, now: f64, frame: u32) needs { Host } {
     if a.stale { a.arrange() }
     let scene = a.scene(a.at, now)
     let colors = a.colors()
@@ -1698,8 +2598,7 @@ priv fn App.draw(mut a: App, now: f64, frame: u32) needs { Host } {
     a.last_frame = now
 }
 
-/// The time until which a program in the window holds the picture while it draws, or 0.
-priv fn App.held_until(a: App, now: f64) -> f64 {
+pub fn App.held_until(a: App, now: f64) -> f64 {
     let until: f64 = 0.0
     for v in a.views {
         if !a.panes[v.at].term.modes.sync { continue }
@@ -1707,6 +2606,44 @@ priv fn App.held_until(a: App, now: f64) -> f64 {
         if now < end { until = std.f64.max(until, end) }
     }
     until
+}
+
+pub fn App.next_wake(a: App, now: f64) -> f64 needs { Host } {
+    let wake: f64 = 1.0e18
+    if !a.gl_ready { return wake }
+    let sync_until = a.held_until(now)
+    if sync_until > 0.0 && a.dirty { wake = std.f64.min(wake, sync_until) }
+    let next = a.next_frame(now)
+    if next > 0.0 && Sys.frame_ready() { wake = std.f64.min(wake, next) }
+    if a.toast_until > 0.0 { wake = std.f64.min(wake, a.toast_until) }
+    if a.flash_until > 0.0 { wake = std.f64.min(wake, a.flash_until) }
+    if a.reload_at > 0.0 { wake = std.f64.min(wake, a.reload_at) }
+    if a.resize_due > 0.0 { wake = std.f64.min(wake, a.resize_due) }
+    if a.drag_scroll != 0 { wake = std.f64.min(wake, a.drag_at) }
+    if a.panes[a.at].term.blink && a.focus {
+        let half = std.f64.max(a.cfg.cursor_blink_rate.to_f64() / 2000.0, 0.05)
+        wake = std.f64.min(wake, now + half)
+    }
+    wake
+}
+
+pub fn App.tick(mut a: App, now: f64) needs { Host, std.sys.Fs } {
+    if !a.gl_ready { return }
+    if a.toast_until > 0.0 && now >= a.toast_until { a.toast_until = 0.0; a.dirty = true }
+    if a.flash_until > 0.0 && now >= a.flash_until { a.flash_until = 0.0; a.dirty = true }
+    if a.reload_at > 0.0 && now >= a.reload_at { a.reload_at = 0.0; a.reload() }
+    if a.resize_due > 0.0 && now >= a.resize_due {
+        a.resize_due = 0.0
+        for v in a.views { a.fit(v.at, v.l) }
+        a.dirty = true
+    }
+    if a.panes[a.at].term.blink && a.focus && a.cursor_shown(now) != a.blink_on { a.blink_dirty = true }
+    if a.drag_scroll != 0 && now >= a.drag_at {
+        a.panes[a.at].term.scroll_view(a.drag_scroll)
+        a.panes[a.at].select.to = a.point(a.at)
+        a.drag_at = now + 0.03
+        a.dirty = true
+    }
 }
 
 priv fn App.finish_gl(mut a: App) needs { Host, std.sys.Fs } {
@@ -1733,7 +2670,6 @@ priv fn App.finish_gl(mut a: App) needs { Host, std.sys.Fs } {
     a.show_opacity()
     a.show_title()
     a.set_pointer()
-    // The first start writes a file with all settings and their default values.
     if a.start.config.is_empty() && read_file(a.paths.config) is .None { let _ = write_config(a.paths, EXAMPLE) }
     for dir in [config_folder(a.paths), "${a.paths.config_dir}/shaders", a.paths.omarchy.clone(), "${a.paths.home}/.config/fontconfig"] { Sys.watch(dir) }
     a.dirty = true
@@ -1743,7 +2679,6 @@ priv fn App.run(mut a: App) needs { Host, std.sys.Fs } {
     let buffer: Vec<u8> = Vec.filled(1 << 18, 0u8)
     let ptys: Vec<Pty> = Vec.with_capacity(8)
     let event = Event {}
-    // Drain any initial output already buffered from the child before drawing the first frame.
     for i in 0..a.panes.len() {
         let end = Sys.now() + 0.004
         while a.pull(i, mut buffer) > 0 { if Sys.now() > end { break } }
@@ -1752,7 +2687,6 @@ priv fn App.run(mut a: App) needs { Host, std.sys.Fs } {
     let burst_start: f64 = 0.0
     while !a.quit {
         let now = Sys.now()
-        // A program can hold the picture for a short time while it draws; bulk output bursts coalesce up to 16ms (~60fps).
         let sync_until = a.held_until(now)
         let sync_held = sync_until > 0.0
         let burst_held = coalesce_until > 0.0 && now < coalesce_until && now - burst_start < 0.016
@@ -1768,17 +2702,8 @@ priv fn App.run(mut a: App) needs { Host, std.sys.Fs } {
             }
         }
 
-        let wake: f64 = 1.0e18
-        if a.gl_ready {
-            if sync_held && a.dirty { wake = std.f64.min(wake, sync_until) }
-            if burst_held && a.dirty { wake = std.f64.min(wake, std.f64.min(coalesce_until, burst_start + 0.016)) }
-            let next = a.next_frame(now)
-            if next > 0.0 && Sys.frame_ready() && !burst_held { wake = std.f64.min(wake, next) }
-            if a.toast_until > 0.0 { wake = std.f64.min(wake, a.toast_until) }
-            if a.reload_at > 0.0 { wake = std.f64.min(wake, a.reload_at) }
-            if a.drag_scroll != 0 { wake = std.f64.min(wake, a.drag_at) }
-            if a.panes[a.at].term.blink && a.focus { wake = std.f64.min(wake, now + 0.3) }
-        }
+        let wake = a.next_wake(now)
+        if a.gl_ready && burst_held && a.dirty { wake = std.f64.min(wake, std.f64.min(coalesce_until, burst_start + 0.016)) }
         let timeout: i32 = if wake > 1.0e17 { -1 } else { std.f64.ceil(std.f64.clamp((wake - now) * 1000.0, 0.0, 60000.0)).to_i32() }
 
         ptys.clear()
@@ -1787,11 +2712,9 @@ priv fn App.run(mut a: App) needs { Host, std.sys.Fs } {
         }
         let bits = Sys.wait(mut ptys, timeout)
         if bits & 2 != 0 { a.lost = true; return }
-        // Read before the keys, because a key can close a pane and move the others.
         for i in 0..ptys.len() {
             if ptys[i].ready & 2 != 0 { a.flush(i) }
             if ptys[i].ready & 5 != 0 {
-                // Drain in batches up to 15ms (~60fps) so heavy output stays near raw PTY speed without starving draws.
                 let end = Sys.now() + 0.015
                 let pulls: u32 = 0
                 let got_bytes: u64 = 0
@@ -1816,30 +2739,77 @@ priv fn App.run(mut a: App) needs { Host, std.sys.Fs } {
         while Sys.next(mut event) { a.event(event); if a.quit { return } }
         if bits & 1 != 0 { a.reap(mut buffer) }
         if a.quit { return }
-        if a.gl_ready {
-            let now = Sys.now()
-            if a.toast_until > 0.0 && now >= a.toast_until { a.toast_until = 0.0; a.dirty = true }
-            if a.reload_at > 0.0 && now >= a.reload_at { a.reload_at = 0.0; a.reload() }
-            if a.panes[a.at].term.blink && a.focus && a.cursor_shown(now) != a.blink_on { a.blink_dirty = true }
-            if a.drag_scroll != 0 && now >= a.drag_at {
-                a.panes[a.at].term.scroll_view(a.drag_scroll)
-                a.panes[a.at].select.to = a.point(a.at)
-                a.drag_at = now + 0.03
-                a.dirty = true
-            }
-        }
+        a.tick(Sys.now())
     }
 }
 
-/// Open the window and run until all tabs are closed. Return the exit status, or a message.
+/// Compute initial window logical pixel dimensions from `cfg` (`initial-window-size-pixels` or `initial-window-size-chars`).
+priv fn initial_window_dims(cfg: Config, cell: Cell) -> (i32, i32) {
+    if cfg.initial_window_w > 0 && cfg.initial_window_h > 0 {
+        return (cfg.initial_window_w, cfg.initial_window_h)
+    }
+    if cfg.initial_cols > 0 && cfg.initial_rows > 0 {
+        let px_w = cfg.initial_cols * cell.w + std.f32.round(cfg.padding[1] + cfg.padding[3] + cfg.margin[1] + cfg.margin[3]).to_u64()
+        let px_h = cfg.initial_rows * cell.h + std.f32.round(cfg.padding[0] + cfg.padding[2] + cfg.margin[0] + cfg.margin[2]).to_u64()
+        return (px_w.to_i32(), px_h.to_i32())
+    }
+    (0, 0)
+}
+
+/// Open a new window hosted inside `kaiju --server`, sharing Wayland, EGL, and fonts.
+pub fn open_hosted_window(move start: Start, client_env: Vec<str>, dark: bool) -> Result<App, str> needs { Host, std.sys.Fs, std.sys.Env } {
+    let paths = Paths.new(start.config)
+    let cfg = load_config(paths, start)
+    resolve_xkb_keys(mut cfg)
+    let theme = load_theme_for(paths, cfg, dark)
+    let title = if start.title.is_empty() { "kaiju" } else { start.title.clone() }
+    let folder = expand(paths, start.folder)
+    let probe_opts = build_font_opts(cfg, 1.0, 96.0)
+    let fonts = Fonts.new_ex(cfg.font, effective_font_pixels(cfg, 0.0, 1.0, 96.0), cfg.line_height, false, probe_opts)
+    let .Some(fonts) = move fonts else { return .Err("The system has no font `${cfg.font}`.") }
+    let (iw, ih) = initial_window_dims(cfg, fonts.cell)
+    let win_id = Sys.win_create(title, start.app_id, cfg.toplevel_tag, iw, ih, cfg.csd_preferred, cfg.initial_window_mode == 1, cfg.initial_window_mode == 2)
+    if win_id == 0 { return .Err("Cannot create Wayland window.") }
+    let (w, h, units): (i32, i32, u32) = (0, 0, 120)
+    Sys.size(mut w, mut h, mut units)
+    let (dpi, sw, sh, st): (f32, u32, u32, u32) = (96.0, 1920, 1080, 0)
+    Sys.win_metrics(mut dpi, mut sw, mut sh, mut st)
+    let scale = units.to_f32() / 120.0
+    if scale != 1.0 || (cfg.dpi_aware && std.f32.abs(dpi - 96.0) > 0.5) {
+        let _ = fonts.load_ex(cfg.font, effective_font_pixels(cfg, 0.0, scale, dpi), cfg.line_height, false, build_font_opts(cfg, scale, dpi))
+    }
+    let list = load_looks(paths, cfg)
+    let renderer = match Renderer.new(move fonts, move list) { .Ok(r) => r, .Err(log) => { Sys.win_destroy(win_id); return .Err(log) } }
+    let a = App {
+        win_id, start, cfg, theme, color_dark: dark, paths, r: renderer
+        panes: [], tabs: [], views: [], holes: [], edges: [], swallow: [], items: [], hints: [], notifies: [], client_env: client_env.clone()
+        w: w.to_u64(), h: h.to_u64(), scale, dpi, screen_w: sw.to_u64(), screen_h: sh.to_u64(), state_bits: st
+        gl_ready: true, began: Sys.now()
+    }
+    if !a.open_tab(folder, true) { Sys.win_destroy(win_id); return .Err("The system has no free PTY.") }
+    let sname = a.cfg.shader.clone()
+    if !a.use_shader(sname) { let _ = a.use_shader("none") }
+    let bg = a.cfg.background.clone()
+    a.use_background(bg)
+    a.show_opacity()
+    a.show_title()
+    a.set_pointer()
+    .Ok(move a)
+}
+
+/// Open the standalone window and run until all tabs are closed.
 pub fn start_app(move start: Start, shot: Option<Shot>) -> Result<u8, str> needs { Host, std.sys.Fs, std.sys.Env } {
     Sys.start()
     let paths = Paths.new(start.config)
     let cfg = load_config(paths, start)
-    let theme = load_theme(paths, cfg)
+    resolve_xkb_keys(mut cfg)
+    let dark = cfg.initial_color_theme != "light"
+    let theme = load_theme_for(paths, cfg, dark)
     let title = if start.title.is_empty() { "kaiju" } else { start.title.clone() }
     let folder = expand(paths, start.folder)
-    // Overlap Fontconfig + FreeType startup with Wayland + EGL context initialization.
+    let depth = if cfg.surface_depth > 0 { cfg.surface_depth } else if cfg.gamma_correct { 16 } else { 8 }
+    Sys.surface_depth(depth)
+    Sys.fonts_options(cfg.font_bold, cfg.font_italic, cfg.font_bold_italic, cfg.font_features, 96.0, cfg.scaling_filter, cfg.ligatures)
     Sys.fonts_preload(cfg.font, font_pixels(cfg.size, 1.0))
     let early_pty: i32 = -1
     let early_child: i32 = 0
@@ -1853,12 +2823,22 @@ pub fn start_app(move start: Start, shot: Option<Shot>) -> Result<u8, str> needs
     }
     let problem = if shot is .Some(s) { Sys.open_offscreen(s.w, s.h, s.scale) } else {
         if !Sys.connect() { Sys.ctl_stop(); return .Err("Kaiju cannot connect to a Wayland compositor. It does not run on X11.") }
-        let p = Sys.open_surface(title, start.app_id, 0, 0)
+        Sys.open_options(cfg.csd_preferred, cfg.initial_window_mode == 1, cfg.initial_window_mode == 2, cfg.toplevel_tag)
+        let (iw, ih) = (cfg.initial_window_w, cfg.initial_window_h)
+        if iw == 0 && ih == 0 && cfg.initial_cols > 0 && cfg.initial_rows > 0 {
+            let est_w = std.f32.round(cfg.size * 96.0 / 72.0 * 0.6).to_u64()
+            let est_h = std.f32.round(cfg.size * 96.0 / 72.0 * 1.25 * cfg.line_height).to_u64()
+            let (cw, ch) = initial_window_dims(cfg, Cell { w: std.num.max(est_w, 4), h: std.num.max(est_h, 8) })
+            iw = cw; ih = ch
+        }
+        let p = Sys.open_surface(title, start.app_id, iw, ih)
         if p == 0 {
-            // Spawn the initial child in parallel with background EGL initialization.
             let args = std.bytes.Bytes.new()
             args.push_bytes(start.args)
             if args.is_empty() && !cfg.command.is_empty() { args.push_str("/bin/sh\0-c\0${cfg.command}\0") }
+            let env_set = pack_env_set(cfg.env_set)
+            let env_unset = pack_env_unset(cfg.env_unset)
+            Sys.spawn_config(cfg.term, cfg.login_shell, cfg.utmp_helper, start.existing_pty, env_set.view_of(), env_unset.view_of(), [])
             early_pty = Sys.spawn(args, folder, VERSION, 80, 24, 640, 384, 1, mut early_child)
             if early_pty < 0 { Sys.close(); return .Err("The system has no free PTY.") }
         }
@@ -1870,8 +2850,11 @@ pub fn start_app(move start: Start, shot: Option<Shot>) -> Result<u8, str> needs
         return .Err("Kaiju cannot open a window with OpenGL 3.3. Step $problem failed.")
     }
     Sys.size(mut w, mut h, mut units)
+    let (dpi, sw, sh, st): (f32, u32, u32, u32) = (96.0, 1920, 1080, 0)
+    Sys.win_metrics(mut dpi, mut sw, mut sh, mut st)
     let scale = units.to_f32() / 120.0
-    let fonts = Fonts.new(cfg.font, font_pixels(cfg.size, scale), cfg.line_height, false)
+    let opts = build_font_opts(cfg, scale, dpi)
+    let fonts = Fonts.new_ex(cfg.font, effective_font_pixels(cfg, 0.0, scale, dpi), cfg.line_height, false, opts)
     if fonts is .None {
         if early_pty >= 0 { Sys.hangup(early_child); Sys.close_pty(early_pty) }
         Sys.close()
@@ -1882,6 +2865,7 @@ pub fn start_app(move start: Start, shot: Option<Shot>) -> Result<u8, str> needs
         Sys.close()
         return .Err("The system has no font.")
     }
+    if cfg.font_monospace_warn && fonts.not_monospace { Sys.log(1, "Primary font `${cfg.font}` does not appear to be monospaced") }
     let list = load_looks(paths, cfg)
     let renderer = if is_shot {
         match Renderer.new(move fonts, move list) {
@@ -1892,11 +2876,12 @@ pub fn start_app(move start: Start, shot: Option<Shot>) -> Result<u8, str> needs
         Renderer.new_deferred(move fonts, move list)
     }
     let a = App {
-        start, cfg, theme, paths, r: renderer, panes: [], tabs: [], views: [], holes: [], edges: [], swallow: [], items: []
-        w: w.to_u64(), h: h.to_u64(), scale, focus: is_shot, gl_ready: is_shot, socket, began: Sys.now()
+        win_id: 1, start, cfg, theme, color_dark: dark, paths, r: renderer
+        panes: [], tabs: [], views: [], holes: [], edges: [], swallow: [], items: [], hints: [], notifies: [], client_env: []
+        w: w.to_u64(), h: h.to_u64(), scale, dpi, screen_w: sw.to_u64(), screen_h: sh.to_u64(), state_bits: st
+        focus: is_shot, gl_ready: is_shot, socket, began: Sys.now()
     }
     if early_pty >= 0 {
-        // The first program runs already. It gets its size now, and the other places of the layout get their programs.
         a.add_tab()
         let c = a.r.fonts.cell
         let main = a.tabs[0].focus
@@ -1925,7 +2910,6 @@ pub fn start_app(move start: Start, shot: Option<Shot>) -> Result<u8, str> needs
     .Ok((a.code & 255).to_u8())
 }
 
-/// A picture without a window: what to type, how long to wait and where to write the PNG file.
 pub struct Shot { pub path: str, pub w: i32 = 1440, pub h: i32 = 900, pub scale: u32 = 240, pub wait: f64 = 1.0, pub time: f64 = 3.0, pub keys: Vec<str>, pub text: bool = false }
 
 priv fn App.take(mut a: App, s: Shot) -> Result<u8, str> needs { Host, std.sys.Fs } {
@@ -1939,15 +2923,14 @@ priv fn App.take(mut a: App, s: Shot) -> Result<u8, str> needs { Host, std.sys.F
         for i in 0..ptys.len() { if ptys[i].ready & 1 != 0 { while a.pull(i, mut buffer) > 0 {} } }
         while Sys.next(mut event) { a.event(event) }
         if bits & 1 != 0 { a.start.hold = true; a.reap(mut buffer) }
-        // The keys come at equal times in the first 60% of the wait.
         if sent < s.keys.len() && Sys.now() - start > s.wait * 0.6 * (sent + 1).to_f64() / (s.keys.len() + 1).to_f64() {
             let key = s.keys[sent].clone()
             sent += 1
             if key.starts_with("@") { if parse_action(key[1..]) is .Some(action) { a.act(action) } }
             else if key.starts_with("menu:") {
-                // A line end accepts the menu.
                 let text = unescape(key[5..])
                 a.query = text.trim()
+                a.search_cursor = a.query.len()
                 a.query_changed()
                 if text.ends_with("\n") { a.close_menu(true) }
             }
@@ -1994,7 +2977,6 @@ test "the text in the frame of a pane" {
     let cell = Cell { w: 10, h: 20 }
     let l = place(c, cell, 1000, 600, 1.0, false)
     let p = place_pane(c, cell, l, Area { x: 15, y: 20, w: 481, h: 560 }, 1.0)
-    // 463 pixels are left for 46 columns, and 542 pixels for 27 rows.
     assert p.cols == 46 && p.rows == 27 && p.x == 15 + 9 + 1 && p.y == 20 + 9 + 1
     assert p.sw == l.sw && p.area.w == 481
     let tiny = place_pane(c, cell, l, Area { x: 15, y: 20, w: 3, h: 3 }, 1.0)
@@ -2020,7 +3002,7 @@ test "the help puts keys with the same action on one row" {
     let arrows: u64 = 0
     for item in list {
         if item.label.ends_with("+arrows") { arrows += 1 }
-        if item.note == "copy" { copy = item.label == "ctrl+shift+c, ctrl+insert" }
+        if item.note == "copy" { copy = item.label.starts_with("ctrl+shift+c, ctrl+insert") }
         if item.note.starts_with("tab-") { tabs += 1 }
     }
     assert copy && tabs == 1 && arrows == 2

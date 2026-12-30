@@ -8,11 +8,23 @@
 enum {
     EV_NONE, EV_CLOSE, EV_RESIZE, EV_FOCUS, EV_KEY, EV_MOTION, EV_BUTTON, EV_SCROLL, EV_LEAVE,
     EV_PASTE, EV_PREEDIT, EV_COMMIT, EV_CHANGED, EV_DROP, EV_RELOAD, EV_PICTURE, EV_CTL,
+    EV_TOUCH, EV_SIGNAL, EV_NOTIFY_OUT, EV_VISIBILITY, EV_STATE, EV_SERVER_REQ, EV_SERVER_SIG,
+};
+
+// Bits of EV_STATE.a
+enum {
+    WIN_FULLSCREEN = 1,
+    WIN_MAXIMIZED  = 2,
+    WIN_RESIZING   = 4,
+    WIN_TILED      = 8,
+    WIN_CSD        = 16,
+    WIN_SUSPENDED  = 32,
 };
 
 // One event. The text of an event stays valid until the next call of kj_next.
 typedef struct {
     uint32_t kind;
+    uint32_t win;
     uint32_t a, b, c, d;
     uint32_t mods;
     float x, y;
@@ -34,3 +46,5 @@ int kj_pty_read_fd(int32_t fd);
 bool kj_pty_has_data(int32_t fd);
 const char *kj_ctl_path(void);
 void kj_ctl_stop(void);
+void kj_server_stop(void);
+void kj_log_msg(int level, const char *msg, size_t len);

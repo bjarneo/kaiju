@@ -1,4 +1,6 @@
 // Fonts: fontconfig finds them, HarfBuzz shapes the text and FreeType draws the glyphs.
+// Supports comma-separated fallback lists, separate bold/italic/bold-italic specs,
+// OpenType fontfeatures, configurable bitmap/emoji scaling filters, and monospace heuristics.
 #include "shim.h"
 #include <fontconfig/fontconfig.h>
 #include <ft2build.h>
@@ -14,6 +16,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define MAX_EXPLICIT_FONTS 16
+#define MAX_HB_FEATURES 32
+
 typedef struct {
     FT_Face face;
     hb_font_t *hb;
@@ -22,10 +27,13 @@ typedef struct {
     bool color, fake_bold, fake_italic;
     // A bitmap font has fixed sizes, so its glyphs get this scale.
     float scale;
+    hb_feature_t features[MAX_HB_FEATURES];
+    unsigned feature_count;
 } Font;
 
 typedef struct {
     float width, ascent, descent, height, underline, thickness, strike;
+    uint32_t not_monospace;
 } KjMetrics;
 
 typedef struct {
@@ -36,11 +44,20 @@ typedef struct {
 static FT_Library ft;
 static Font *fonts[256];
 static uint32_t font_count;
-static uint32_t base[4];
-static bool base_loaded[4];
+
+// Per-style (0=regular, 1=bold, 2=italic, 3=bold-italic) explicit primary + fallback fonts.
+static uint32_t style_fonts[4][MAX_EXPLICIT_FONTS];
+static uint32_t style_font_count[4];
+static bool style_loaded[4];
+static char *style_specs[4];
 static FcFontSet *fallbacks[4];
+
 static float px;
-static char *family;
+static float current_dpi = 96.0f;
+static uint32_t current_scale_filter = 4; // 0=box, 1=nearest, 2=bicubic, 3=lanczos2, 4=lanczos3
+static bool current_ligatures = true;
+static hb_feature_t global_features[MAX_HB_FEATURES];
+static unsigned global_feature_count;
 static hb_buffer_t *shape_buffer;
 
 static pthread_t preload_tid;
@@ -56,7 +73,21 @@ static void close_font(Font *f) {
     free(f);
 }
 
-static int open_font(FcPattern *match, bool bold, bool italic) {
+static void parse_features_str(const char *s, hb_feature_t *out, unsigned *count) {
+    if (!s || !*s) return;
+    const char *p = s;
+    while (*p && *count < MAX_HB_FEATURES) {
+        while (*p == ' ' || *p == ',' || *p == '\t') p++;
+        if (!*p) break;
+        const char *end = p;
+        while (*end && *end != ',' && *end != ' ' && *end != '\t') end++;
+        hb_feature_t feat;
+        if (hb_feature_from_string(p, (int)(end - p), &feat)) out[(*count)++] = feat;
+        p = end;
+    }
+}
+
+static int open_font(FcPattern *match, bool bold, bool italic, float target_px, const hb_feature_t *extra_feats, unsigned extra_count) {
     FcChar8 *path;
     int index = 0, weight = FC_WEIGHT_REGULAR, slant = FC_SLANT_ROMAN;
     if (FcPatternGetString(match, FC_FILE, 0, &path) != FcResultMatch) return -1;
@@ -64,8 +95,22 @@ static int open_font(FcPattern *match, bool bold, bool italic) {
     FcPatternGetInteger(match, FC_WEIGHT, 0, &weight);
     FcPatternGetInteger(match, FC_SLANT, 0, &slant);
     bool fake_bold = bold && weight < FC_WEIGHT_DEMIBOLD, fake_italic = italic && slant == FC_SLANT_ROMAN;
-    for (uint32_t i = 0; i < font_count; i++)
-        if (fonts[i]->index == index && fonts[i]->fake_bold == fake_bold && fonts[i]->fake_italic == fake_italic && !strcmp(fonts[i]->path, (char *)path)) return i;
+    // Extract Fontconfig fontfeatures from matched pattern as well.
+    hb_feature_t feats[MAX_HB_FEATURES];
+    unsigned fcount = 0;
+    for (unsigned i = 0; i < extra_count && fcount < MAX_HB_FEATURES; i++) feats[fcount++] = extra_feats[i];
+    for (int fi = 0;; fi++) {
+        FcChar8 *fstr = NULL;
+        if (FcPatternGetString(match, FC_FONT_FEATURES, fi, &fstr) != FcResultMatch) break;
+        parse_features_str((const char *)fstr, feats, &fcount);
+    }
+    for (uint32_t i = 0; i < font_count; i++) {
+        if (fonts[i]->index == index && fonts[i]->fake_bold == fake_bold && fonts[i]->fake_italic == fake_italic &&
+            fonts[i]->feature_count == fcount && !strcmp(fonts[i]->path, (char *)path) &&
+            (fcount == 0 || !memcmp(fonts[i]->features, feats, fcount * sizeof(hb_feature_t)))) {
+            return (int)i;
+        }
+    }
     if (font_count == 256) return -1;
     Font *f = calloc(1, sizeof *f);
     if (FT_New_Face(ft, (char *)path, index & 0xffff, &f->face)) { free(f); return -1; }
@@ -76,28 +121,48 @@ static int open_font(FcPattern *match, bool bold, bool italic) {
     f->color = FT_HAS_COLOR(f->face);
     f->fake_bold = fake_bold;
     f->fake_italic = fake_italic;
-    if (FT_IS_SCALABLE(f->face)) FT_Set_Char_Size(f->face, 0, (FT_F26Dot6)lroundf(px * 64), 72, 72);
+    f->feature_count = fcount;
+    if (fcount) memcpy(f->features, feats, fcount * sizeof(hb_feature_t));
+    if (FT_IS_SCALABLE(f->face)) FT_Set_Char_Size(f->face, 0, (FT_F26Dot6)lroundf(target_px * 64), 72, 72);
     else if (f->face->num_fixed_sizes > 0) {
         int best = 0;
         for (int i = 1; i < f->face->num_fixed_sizes; i++) {
             float now = f->face->available_sizes[best].y_ppem / 64.f, next = f->face->available_sizes[i].y_ppem / 64.f;
-            if (now < px ? next > now : next >= px && next < now) best = i;
+            if (now < target_px ? next > now : next >= target_px && next < now) best = i;
         }
         FT_Select_Size(f->face, best);
-        f->scale = px / (f->face->available_sizes[best].y_ppem / 64.f);
+        f->scale = target_px / (f->face->available_sizes[best].y_ppem / 64.f);
     }
     f->hb = hb_ft_font_create_referenced(f->face);
     hb_ft_font_set_load_flags(f->hb, FT_LOAD_DEFAULT | FT_LOAD_NO_HINTING);
     fonts[font_count] = f;
-    return font_count++;
+    return (int)font_count++;
 }
 
-static FcPattern *pattern(uint32_t style) {
-    FcPattern *p = FcNameParse((const FcChar8 *)family);
+static FcPattern *pattern_from_spec(const char *spec, uint32_t style, bool force_style, float *out_px, hb_feature_t *out_feats, unsigned *out_fcount) {
+    *out_px = px;
+    *out_fcount = 0;
+    FcPattern *p = FcNameParse((const FcChar8 *)spec);
     if (!p) p = FcPatternCreate();
-    if (style & 1) { FcPatternDel(p, FC_WEIGHT); FcPatternAddInteger(p, FC_WEIGHT, FC_WEIGHT_BOLD); }
-    if (style & 2) { FcPatternDel(p, FC_SLANT); FcPatternAddInteger(p, FC_SLANT, FC_SLANT_ITALIC); }
-    FcPatternAddDouble(p, FC_PIXEL_SIZE, px);
+    // Extract explicit :fontfeatures= before Fontconfig substitution.
+    for (int i = 0;; i++) {
+        FcChar8 *fs = NULL;
+        if (FcPatternGetString(p, FC_FONT_FEATURES, i, &fs) != FcResultMatch) break;
+        parse_features_str((const char *)fs, out_feats, out_fcount);
+    }
+    double val = 0;
+    if (FcPatternGetDouble(p, FC_PIXEL_SIZE, 0, &val) == FcResultMatch && val > 0) {
+        *out_px = (float)val;
+    } else if (FcPatternGetDouble(p, FC_SIZE, 0, &val) == FcResultMatch && val > 0) {
+        *out_px = (float)(val * current_dpi / 72.0);
+        FcPatternAddDouble(p, FC_PIXEL_SIZE, *out_px);
+    } else {
+        FcPatternAddDouble(p, FC_PIXEL_SIZE, px);
+    }
+    if (force_style) {
+        if (style & 1) { FcPatternDel(p, FC_WEIGHT); FcPatternAddInteger(p, FC_WEIGHT, FC_WEIGHT_BOLD); }
+        if (style & 2) { FcPatternDel(p, FC_SLANT); FcPatternAddInteger(p, FC_SLANT, FC_SLANT_ITALIC); }
+    }
     FcConfigSubstitute(NULL, p, FcMatchPattern);
     FcDefaultSubstitute(p);
     return p;
@@ -108,36 +173,53 @@ static float advance(FT_Face f, uint32_t cp) {
     return f->glyph->linearHoriAdvance / 65536.f;
 }
 
-static uint32_t ensure_base(uint32_t style) {
+// Load comma-separated fonts for `style` (0..3).
+static uint32_t ensure_style(uint32_t style) {
     uint32_t s = style & 3;
-    if (base_loaded[s]) return base[s];
-    FcPattern *p = pattern(s);
-    FcResult r;
-    FcPattern *match = FcFontMatch(NULL, p, &r);
-    int f = match ? open_font(match, s & 1, s & 2) : -1;
-    if (match) FcPatternDestroy(match);
-    FcPatternDestroy(p);
-    base[s] = f < 0 ? base[0] : (uint32_t)f;
-    base_loaded[s] = true;
-    return base[s];
+    if (style_loaded[s]) return style_font_count[s] > 0 ? style_fonts[s][0] : style_fonts[0][0];
+    style_loaded[s] = true;
+    style_font_count[s] = 0;
+    bool custom = s != 0 && style_specs[s] && style_specs[s][0];
+    const char *list = custom ? style_specs[s] : (style_specs[0] ? style_specs[0] : "monospace");
+    const char *p = list;
+    while (*p && style_font_count[s] < MAX_EXPLICIT_FONTS) {
+        while (*p == ' ' || *p == '\t' || *p == ',') p++;
+        if (!*p) break;
+        const char *end = p;
+        while (*end && *end != ',') end++;
+        const char *trim = end;
+        while (trim > p && (trim[-1] == ' ' || trim[-1] == '\t')) trim--;
+        if (trim > p) {
+            char *one = strndup(p, (size_t)(trim - p));
+            float tpx = px;
+            hb_feature_t feats[MAX_HB_FEATURES];
+            unsigned fcount = 0;
+            FcPattern *pat = pattern_from_spec(one, s, !custom, &tpx, feats, &fcount);
+            FcResult r;
+            FcPattern *match = FcFontMatch(NULL, pat, &r);
+            int f = match ? open_font(match, (s & 1) && !custom, (s & 2) && !custom, tpx, feats, fcount) : -1;
+            if (match) FcPatternDestroy(match);
+            FcPatternDestroy(pat);
+            free(one);
+            if (f >= 0) style_fonts[s][style_font_count[s]++] = (uint32_t)f;
+        }
+        p = *end ? end + 1 : end;
+    }
+    if (style_font_count[s] == 0 && s != 0 && style_font_count[0] > 0) {
+        style_fonts[s][0] = style_fonts[0][0];
+        style_font_count[s] = 1;
+    }
+    return style_font_count[s] > 0 ? style_fonts[s][0] : 0;
 }
 
 static void *preload_worker(void *arg) {
     (void)arg;
     if (!ft && FT_Init_FreeType(&ft)) return NULL;
-    family = strdup(preload_family);
+    style_specs[0] = strdup(preload_family);
     px = preload_px;
-    FcPattern *p = pattern(0);
-    FcResult r;
-    FcPattern *match = FcFontMatch(NULL, p, &r);
-    int f0 = match ? open_font(match, false, false) : -1;
-    if (match) FcPatternDestroy(match);
-    FcPatternDestroy(p);
-    if (f0 >= 0) {
-        base[0] = (uint32_t)f0;
-        base_loaded[0] = true;
-        preload_ok = true;
-    }
+    style_loaded[0] = false;
+    ensure_style(0);
+    if (style_font_count[0] > 0) preload_ok = true;
     return NULL;
 }
 
@@ -166,17 +248,35 @@ static void resize_font_face(Font *f, float size) {
     hb_ft_font_changed(f->hb);
 }
 
+void kj_fonts_options(const uint8_t *bold, size_t bold_len, const uint8_t *italic, size_t italic_len,
+                      const uint8_t *bold_italic, size_t bi_len, const uint8_t *features, size_t feat_len,
+                      float dpi, uint32_t scale_filter, bool ligatures) {
+    free(style_specs[1]); style_specs[1] = bold_len ? strndup((const char *)bold, bold_len) : NULL;
+    free(style_specs[2]); style_specs[2] = italic_len ? strndup((const char *)italic, italic_len) : NULL;
+    free(style_specs[3]); style_specs[3] = bi_len ? strndup((const char *)bold_italic, bi_len) : NULL;
+    global_feature_count = 0;
+    if (feat_len) {
+        char *fcopy = strndup((const char *)features, feat_len);
+        parse_features_str(fcopy, global_features, &global_feature_count);
+        free(fcopy);
+    }
+    current_dpi = dpi > 1.0f ? dpi : 96.0f;
+    current_scale_filter = scale_filter;
+    current_ligatures = ligatures;
+}
+
 // Load the regular style of a font; bold/italic styles load lazily on first use.
 bool kj_fonts(const uint8_t *name, size_t len, float size, bool fresh, KjMetrics *m) {
     if (preload_active) {
         pthread_join(preload_tid, NULL);
         preload_active = false;
     }
-    if (!fresh && preload_ok && font_count == 1 && base_loaded[0] && preload_family && strlen(preload_family) == len && !memcmp(preload_family, name, len)) {
+    if (!fresh && preload_ok && style_loaded[0] && style_font_count[0] > 0 && preload_family &&
+        strlen(preload_family) == len && !memcmp(preload_family, name, len)) {
         preload_ok = false;
         if (fabsf(size - px) > 0.01f) {
             px = size;
-            resize_font_face(fonts[base[0]], size);
+            for (uint32_t i = 0; i < style_font_count[0]; i++) resize_font_face(fonts[style_fonts[0][i]], size);
         }
     } else {
         preload_ok = false;
@@ -187,24 +287,19 @@ bool kj_fonts(const uint8_t *name, size_t len, float size, bool fresh, KjMetrics
         for (int i = 0; i < 4; i++) {
             if (fallbacks[i]) FcFontSetDestroy(fallbacks[i]);
             fallbacks[i] = NULL;
-            base_loaded[i] = false;
-            base[i] = 0;
+            style_loaded[i] = false;
+            style_font_count[i] = 0;
         }
-        free(family);
-        family = strndup((const char *)name, len);
+        free(style_specs[0]);
+        style_specs[0] = strndup((const char *)name, len);
         px = size;
-        FcPattern *p = pattern(0);
-        FcResult r;
-        FcPattern *match = FcFontMatch(NULL, p, &r);
-        int f0 = match ? open_font(match, false, false) : -1;
-        if (match) FcPatternDestroy(match);
-        FcPatternDestroy(p);
-        if (f0 < 0) return false;
-        base[0] = (uint32_t)f0;
-        base_loaded[0] = true;
+        ensure_style(0);
+        if (style_font_count[0] == 0) return false;
     }
-    FT_Face f = fonts[base[0]]->face;
-    float k = fonts[base[0]]->scale, em = px / f->units_per_EM;
+    Font *primary = fonts[style_fonts[0][0]];
+    FT_Face f = primary->face;
+    float k = primary->scale, em = px / f->units_per_EM;
+    m->not_monospace = 0;
     if (FT_IS_SCALABLE(f)) {
         TT_OS2 *os2 = FT_Get_Sfnt_Table(f, FT_SFNT_OS2);
         float gap = 0;
@@ -219,6 +314,8 @@ bool kj_fonts(const uint8_t *name, size_t len, float size, bool fresh, KjMetrics
         m->strike = os2 && os2->yStrikeoutPosition ? os2->yStrikeoutPosition * em : m->ascent * 0.3f;
         m->width = advance(f, 'M');
         if (m->width <= 0) m->width = f->max_advance_width * em;
+        float ai = advance(f, 'i'), aw = advance(f, 'W');
+        if (ai > 0 && aw > 0 && fabsf(aw - ai) > 0.5f) m->not_monospace = 1;
     } else {
         FT_Size_Metrics *s = &f->size->metrics;
         m->ascent = s->ascender / 64.f * k; m->descent = -s->descender / 64.f * k; m->height = s->height / 64.f * k;
@@ -227,18 +324,32 @@ bool kj_fonts(const uint8_t *name, size_t len, float size, bool fresh, KjMetrics
     return m->width > 0 && m->height > 0;
 }
 
-// Find a font for a code point. The result has the font in the high 32 bits and the glyph in the low 32 bits. 0 is no glyph.
+// Find a font for a code point. Searches explicit primary+fallback fonts first, then FcFontSort.
 uint64_t kj_find(uint32_t style, uint32_t cp, bool want_color) {
-    uint32_t b = ensure_base(style);
-    uint32_t g = FT_Get_Char_Index(fonts[b]->face, cp);
-    if (g && !want_color) return ((uint64_t)b << 32) | g;
-    FcFontSet **set = &fallbacks[style & 3];
+    uint32_t s = style & 3;
+    ensure_style(s);
+    uint64_t first_mono = 0;
+    for (uint32_t i = 0; i < style_font_count[s]; i++) {
+        uint32_t fi = style_fonts[s][i];
+        uint32_t g = FT_Get_Char_Index(fonts[fi]->face, cp);
+        if (!g) continue;
+        if (!want_color || fonts[fi]->color) return ((uint64_t)fi << 32) | g;
+        if (!first_mono) first_mono = ((uint64_t)fi << 32) | g;
+    }
+    FcFontSet **set = &fallbacks[s];
     if (!*set) {
-        FcPattern *p = pattern(style);
+        const char *spec = (s != 0 && style_specs[s] && style_specs[s][0]) ? style_specs[s] : (style_specs[0] ? style_specs[0] : "monospace");
+        const char *comma = strchr(spec, ',');
+        char *first = comma ? strndup(spec, (size_t)(comma - spec)) : strdup(spec);
+        float tpx = px;
+        hb_feature_t dummy[MAX_HB_FEATURES];
+        unsigned dc = 0;
+        FcPattern *p = pattern_from_spec(first, s, s != 0 && !(style_specs[s] && style_specs[s][0]), &tpx, dummy, &dc);
+        free(first);
         FcResult r;
         *set = FcFontSort(NULL, p, FcTrue, NULL, &r);
         FcPatternDestroy(p);
-        if (!*set) return ((uint64_t)b << 32) | g;
+        if (!*set) return first_mono;
     }
     for (int pass = want_color ? 0 : 1; pass < 2; pass++) {
         for (int i = 0; i < (*set)->nfont; i++) {
@@ -248,22 +359,32 @@ uint64_t kj_find(uint32_t style, uint32_t cp, bool want_color) {
             FcBool color = FcFalse;
             FcPatternGetBool(p, FC_COLOR, 0, &color);
             if (pass == 0 && !color) continue;
-            int f = open_font(p, style & 1, style & 2);
+            int f = open_font(p, s & 1, s & 2, px, NULL, 0);
             if (f < 0) continue;
             uint32_t found = FT_Get_Char_Index(fonts[f]->face, cp);
             if (found) return ((uint64_t)(uint32_t)f << 32) | found;
         }
     }
-    return g ? ((uint64_t)b << 32) | g : 0;
+    return first_mono;
 }
 
-// Shape text with one font. Write the glyph and the x offset in pixels of each result, and return their number.
+// Shape text with one font using its OpenType fontfeatures + global features.
 uint32_t kj_shape(uint32_t font, const uint32_t *text, size_t len, uint32_t *glyphs, size_t room, uint32_t *clusters, size_t room2, float *xs, size_t room3) {
     if (!shape_buffer) shape_buffer = hb_buffer_create();
     hb_buffer_clear_contents(shape_buffer);
     hb_buffer_add_utf32(shape_buffer, text, len, 0, len);
     hb_buffer_guess_segment_properties(shape_buffer);
-    hb_shape(fonts[font]->hb, shape_buffer, NULL, 0);
+    hb_feature_t feats[MAX_HB_FEATURES * 2 + 4];
+    unsigned fc = 0;
+    if (!current_ligatures) {
+        hb_feature_from_string("-liga", 5, &feats[fc++]);
+        hb_feature_from_string("-clig", 5, &feats[fc++]);
+        hb_feature_from_string("-calt", 5, &feats[fc++]);
+    }
+    for (unsigned i = 0; i < global_feature_count; i++) feats[fc++] = global_features[i];
+    Font *f = fonts[font];
+    for (unsigned i = 0; i < f->feature_count; i++) feats[fc++] = f->features[i];
+    hb_shape(f->hb, shape_buffer, fc ? feats : NULL, fc);
     unsigned n;
     hb_glyph_info_t *info = hb_buffer_get_glyph_infos(shape_buffer, &n);
     hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(shape_buffer, &n);
@@ -284,6 +405,118 @@ static size_t drawn_cap;
 static uint8_t *room_for(size_t n) {
     if (n > drawn_cap) { drawn_cap = n * 2; drawn = realloc(drawn, drawn_cap); }
     return drawn;
+}
+
+static float sinc(float x) {
+    if (fabsf(x) < 1e-5f) return 1.0f;
+    float px_ = (float)M_PI * x;
+    return sinf(px_) / px_;
+}
+
+static float kernel_weight(float x, uint32_t filter, float *radius) {
+    float ax = fabsf(x);
+    switch (filter) {
+    case 2: { // Mitchell-Netravali bicubic (B=1/3, C=1/3)
+        *radius = 2.0f;
+        if (ax >= 2.0f) return 0.0f;
+        if (ax < 1.0f) return ((7.0f / 6.0f) * ax * ax * ax - 2.0f * ax * ax + 8.0f / 9.0f);
+        return ((-7.0f / 18.0f) * ax * ax * ax + 2.0f * ax * ax - (10.0f / 3.0f) * ax + 16.0f / 9.0f);
+    }
+    case 3: // Lanczos2
+        *radius = 2.0f;
+        return ax < 2.0f ? sinc(ax) * sinc(ax * 0.5f) : 0.0f;
+    case 4: // Lanczos3
+        *radius = 3.0f;
+        return ax < 3.0f ? sinc(ax) * sinc(ax / 3.0f) : 0.0f;
+    default: // Bilinear
+        *radius = 1.0f;
+        return ax < 1.0f ? 1.0f - ax : 0.0f;
+    }
+}
+
+static void resample_bgra_to_rgba(const FT_Bitmap *b, uint32_t tw, uint32_t th, uint8_t *to, uint32_t filter) {
+    uint32_t w = b->width, h = b->rows;
+    if (filter == 1) { // Nearest
+        for (uint32_t y = 0; y < th; y++) {
+            uint32_t sy = (uint32_t)((uint64_t)y * h / th);
+            for (uint32_t x = 0; x < tw; x++) {
+                uint32_t sx = (uint32_t)((uint64_t)x * w / tw);
+                const uint8_t *s = b->buffer + sy * b->pitch + sx * 4;
+                uint8_t *d = to + ((size_t)y * tw + x) * 4;
+                d[0] = s[2]; d[1] = s[1]; d[2] = s[0]; d[3] = s[3];
+            }
+        }
+        return;
+    }
+    if (filter == 0) { // Box average
+        for (uint32_t y = 0; y < th; y++) {
+            uint32_t y0 = (uint64_t)y * h / th, y1 = (uint64_t)(y + 1) * h / th;
+            if (y1 <= y0) y1 = y0 + 1;
+            for (uint32_t x = 0; x < tw; x++) {
+                uint32_t x0 = (uint64_t)x * w / tw, x1 = (uint64_t)(x + 1) * w / tw, sum[4] = {0};
+                if (x1 <= x0) x1 = x0 + 1;
+                for (uint32_t v = y0; v < y1; v++) for (uint32_t u = x0; u < x1; u++) for (int c = 0; c < 4; c++) sum[c] += b->buffer[v * b->pitch + u * 4 + c];
+                uint32_t n = (y1 - y0) * (x1 - x0);
+                uint8_t *p = to + ((size_t)y * tw + x) * 4;
+                p[0] = sum[2] / n; p[1] = sum[1] / n; p[2] = sum[0] / n; p[3] = sum[3] / n;
+            }
+        }
+        return;
+    }
+    // Separable filtered resample (bilinear / bicubic / lanczos2 / lanczos3).
+    float rad = 1.0f;
+    kernel_weight(0.0f, filter, &rad);
+    float *tmp = malloc((size_t)tw * h * 4 * sizeof(float));
+    if (!tmp) { resample_bgra_to_rgba(b, tw, th, to, 0); return; }
+    float scale_x = (float)w / (float)tw;
+    float support_x = rad * fmaxf(scale_x, 1.0f);
+    float inv_sx = fminf(1.0f / scale_x, 1.0f);
+    for (uint32_t y = 0; y < h; y++) {
+        const uint8_t *row = b->buffer + (ptrdiff_t)y * b->pitch;
+        for (uint32_t x = 0; x < tw; x++) {
+            float cx = ((float)x + 0.5f) * scale_x - 0.5f;
+            int x0 = (int)floorf(cx - support_x), x1 = (int)ceilf(cx + support_x);
+            if (x0 < 0) x0 = 0;
+            if (x1 >= (int)w) x1 = (int)w - 1;
+            float acc[4] = {0}, wsum = 0;
+            for (int sx = x0; sx <= x1; sx++) {
+                float r2;
+                float wt = kernel_weight((sx - cx) * inv_sx, filter, &r2);
+                const uint8_t *s = row + sx * 4;
+                acc[0] += s[2] * wt; acc[1] += s[1] * wt; acc[2] += s[0] * wt; acc[3] += s[3] * wt;
+                wsum += wt;
+            }
+            float *d = tmp + ((size_t)y * tw + x) * 4;
+            float inv = wsum > 1e-6f ? 1.0f / wsum : 0.0f;
+            for (int c = 0; c < 4; c++) d[c] = acc[c] * inv;
+        }
+    }
+    float scale_y = (float)h / (float)th;
+    float support_y = rad * fmaxf(scale_y, 1.0f);
+    float inv_sy = fminf(1.0f / scale_y, 1.0f);
+    for (uint32_t y = 0; y < th; y++) {
+        float cy = ((float)y + 0.5f) * scale_y - 0.5f;
+        int y0 = (int)floorf(cy - support_y), y1 = (int)ceilf(cy + support_y);
+        if (y0 < 0) y0 = 0;
+        if (y1 >= (int)h) y1 = (int)h - 1;
+        for (uint32_t x = 0; x < tw; x++) {
+            float acc[4] = {0}, wsum = 0;
+            for (int sy = y0; sy <= y1; sy++) {
+                float r2;
+                float wt = kernel_weight((sy - cy) * inv_sy, filter, &r2);
+                const float *s = tmp + ((size_t)sy * tw + x) * 4;
+                for (int c = 0; c < 4; c++) acc[c] += s[c] * wt;
+                wsum += wt;
+            }
+            uint8_t *d = to + ((size_t)y * tw + x) * 4;
+            float inv = wsum > 1e-6f ? 1.0f / wsum : 0.0f;
+            for (int c = 0; c < 4; c++) {
+                float v = acc[c] * inv;
+                d[c] = (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : lroundf(v)));
+            }
+        }
+    }
+    free(tmp);
 }
 
 // Draw a glyph. `fit_w` and `fit_h` are the largest size, or 0. Then kj_glyph_take copies the pixels.
@@ -318,19 +551,7 @@ bool kj_glyph(uint32_t font, uint32_t glyph, float shift, float fit_w, float fit
         if (fit_h > 0 && h * k > fit_h) k = fit_h / h;
         uint32_t tw = fmaxf(1, roundf(w * k)), th = fmaxf(1, roundf(h * k));
         uint8_t *to = room_for((size_t)tw * th * 4);
-        // Each new pixel is the mean of the old pixels that it covers.
-        for (uint32_t y = 0; y < th; y++) {
-            uint32_t y0 = (uint64_t)y * h / th, y1 = (uint64_t)(y + 1) * h / th;
-            if (y1 <= y0) y1 = y0 + 1;
-            for (uint32_t x = 0; x < tw; x++) {
-                uint32_t x0 = (uint64_t)x * w / tw, x1 = (uint64_t)(x + 1) * w / tw, sum[4] = {0};
-                if (x1 <= x0) x1 = x0 + 1;
-                for (uint32_t v = y0; v < y1; v++) for (uint32_t u = x0; u < x1; u++) for (int c = 0; c < 4; c++) sum[c] += b->buffer[v * b->pitch + u * 4 + c];
-                uint32_t n = (y1 - y0) * (x1 - x0);
-                uint8_t *p = to + ((size_t)y * tw + x) * 4;
-                p[0] = sum[2] / n; p[1] = sum[1] / n; p[2] = sum[0] / n; p[3] = sum[3] / n;
-            }
-        }
+        resample_bgra_to_rgba(b, tw, th, to, current_scale_filter);
         out->w = tw; out->h = th;
         out->left = roundf(out->left * k); out->top = roundf(out->top * k);
         return true;
@@ -346,7 +567,7 @@ bool kj_glyph(uint32_t font, uint32_t glyph, float shift, float fit_w, float fit
 
 void kj_glyph_take(uint8_t *to, size_t room) { memcpy(to, drawn, room); }
 bool kj_font_own(uint32_t font) {
-    for (int i = 0; i < 4; i++) if (base_loaded[i] && base[i] == font) return true;
+    for (int i = 0; i < 4; i++) if (style_loaded[i] && style_font_count[i] > 0 && style_fonts[i][0] == font) return true;
     return false;
 }
 bool kj_font_color(uint32_t font) { return fonts[font]->color; }

@@ -70,6 +70,50 @@ pub fn parse_color(text: [u8]) -> Option<u32> {
     .Some(v)
 }
 
+/// Read an optional URxvt/XTerm alpha color such as `[75]#ff00ff` or `rgba:ff/00/ff/bf`.
+/// Returns `(rgb, Option<alpha 0..1>)`.
+pub fn parse_color_alpha(text: [u8]) -> Option<(u32, Option<f32>)> {
+    if text.len() > 3 && text[0] == '[' {
+        let close = text.find_byte(1, text.len(), ']')
+        if close < text.len() {
+            if number(text[1..close]) is .Some(pct) {
+                if pct <= 100 {
+                    if parse_color(text[close + 1..]) is .Some(c) {
+                        return .Some((c, .Some(pct.to_f32() / 100.0)))
+                    }
+                }
+            }
+        }
+    }
+    if text.len() > 5 && text[0] == 'r' && text[1] == 'g' && text[2] == 'b' && text[3] == 'a' && text[4] == ':' {
+        let out: u32 = 0
+        let alpha: f32 = 1.0
+        let i: u64 = 5
+        for part in 0..4u64 {
+            let v: u32 = 0
+            let digits: u32 = 0
+            while i < text.len() && text[i] != '/' {
+                let h = hex(text[i])
+                if h == 99 || digits == 4 { return .None }
+                v = v * 16 + h
+                digits += 1
+                i += 1
+            }
+            if digits == 0 { return .None }
+            let most = (1u32 << (digits * 4)) - 1
+            if part < 3 {
+                out = (out << 8) | ((v * 255 + most / 2) / most)
+            } else {
+                alpha = v.to_f32() / most.to_f32()
+            }
+            if part < 3 { if i >= text.len() { return .None }; i += 1 }
+        }
+        return if i == text.len() { .Some((out, .Some(alpha))) } else { .None }
+    }
+    if parse_color(text) is .Some(c) { return .Some((c, .None)) }
+    .None
+}
+
 /// A color in the form that programs expect in an answer.
 priv fn color_text(rgb: u32) -> str {
     let r = std.text.fmt_hex_u64(((rgb >> 16) & 255).to_u64(), 2)
@@ -84,7 +128,16 @@ pub fn Term.osc(mut t: Term, d: [u8]) {
     let (head, rest) = cut(d)
     let .Some(code) = number(head) else { return }
     match code {
-        0 | 2 => {
+        0 => {
+            let title = clean(rest)
+            if title != t.icon_title { t.icon_title = title.clone(); t.events.push(.IconTitle(title.clone())) }
+            if title != t.title { t.title = title.clone(); t.events.push(.Title(title)) }
+        }
+        1 => {
+            let icon = clean(rest)
+            if icon != t.icon_title { t.icon_title = icon.clone(); t.events.push(.IconTitle(icon)) }
+        }
+        2 => {
             let title = clean(rest)
             if title != t.title { t.title = title.clone(); t.events.push(.Title(title)) }
         }
@@ -139,6 +192,8 @@ pub fn Term.osc(mut t: Term, d: [u8]) {
             let raw = base64_decode(data)
             t.events.push(.Copy { text: std.text.from_utf8_lossy(raw), primary })
         }
+        66 => t.osc66(rest),
+        99 => t.osc99(rest),
         104 => {
             if rest.len() == 0 { t.colors.list = t.theme.list.clone() }
             let left = rest
@@ -160,14 +215,181 @@ pub fn Term.osc(mut t: Term, d: [u8]) {
             match rest[0] {
                 'A' => { t.grid.info[slot].flags |= PROMPT }
                 'C' => { t.grid.info[slot].flags |= OUTPUT }
+                'D' => { t.grid.info[slot].flags |= OUTPUT_END }
                 _ => {}
             }
         }
+        176 => t.events.push(.AppId(clean(rest))),
+        555 => t.events.push(.Flash),
         777 => {
             let (kind, more) = cut(rest)
             if std.slice.eq(kind, b"notify") { let (title, body) = cut(more); t.events.push(.Notify { title: clean(title), body: clean(body) }) }
         }
         _ => {}
+    }
+}
+
+/// Kitty text sizing protocol (`OSC 66 ; params ; text ST`), supporting the `w` width parameter.
+priv fn Term.osc66(mut t: Term, rest: [u8]) {
+    let (params, text) = cut(rest)
+    if text.len() == 0 { return }
+    let width: u64 = 0
+    for kv in std.text.from_utf8_lossy(params).split(":") {
+        if kv.starts_with("w=") {
+            width = std.num.min(std.num.parse_u64(kv[2..]) ?? 0, 7)
+        }
+    }
+    let s = clean(text)
+    if s.is_empty() { return }
+    if width == 0 {
+        for c in s.chars() {
+            let cp: u32 = c + 0
+            if cp >= 32 && cp < 127 { t.ascii([cp.to_u8()]) } else { t.print(cp) }
+        }
+        return
+    }
+    if t.cur.wrap && t.modes.wrap { t.next_row_pub() }
+    let end = if t.cur.x > t.right { t.cols } else { t.right + 1 }
+    if t.cur.x + width > end {
+        if width > end || !t.modes.wrap { return }
+        t.next_row_pub()
+    }
+    let start_x = t.cur.x
+    let start_y = t.cur.y
+    // Fast case: single scalar forced to width 2 -> place as WIDE+TAIL cell.
+    if width == 2 && s.char_count() == 1 {
+        let cp: u32 = 0
+        for c in s.chars() { cp = c + 0 }
+        let slot = t.grid.line(t.cur.y)
+        t.split(slot, start_x, start_x + 2)
+        let at = slot * t.cols + start_x
+        t.grid.cells[at] = t.cur.pen | cp.to_u64() | WIDE
+        t.grid.cells[at + 1] = t.cur.pen | TAIL
+        t.grid.touch(slot)
+        let limit = if start_x > t.right { t.cols } else { t.right + 1 }
+        if start_x + 2 == limit { t.cur.x = limit - 1; t.cur.wrap = true } else { t.cur.x = start_x + 2 }
+        t.last = cp
+        return
+    }
+    for c in s.chars() {
+        if t.cur.y != start_y || t.cur.x >= start_x + width { break }
+        let cp: u32 = c + 0
+        if cp >= 32 && cp < 127 { t.ascii([cp.to_u8()]) } else { t.print(cp) }
+    }
+    while t.cur.y == start_y && t.cur.x < start_x + width && !t.cur.wrap { t.ascii(b" ") }
+}
+
+/// Kitty Desktop Notification Protocol (`OSC 99 ; metadata ; payload ST`).
+priv fn Term.osc99(mut t: Term, rest: [u8]) {
+    let (meta, raw_payload) = cut(rest)
+    let id = ""
+    let p_kind = "title"
+    let encoded = false
+    let done = true
+    let has_done = false
+    let act_focus = true
+    let act_report = false
+    let has_act = false
+    let urgency: u8 = 1
+    let has_urgency = false
+    let report_close = false
+    let has_close = false
+    let occasion: u8 = 0
+    let has_occ = false
+    let expire: i32 = -1
+    let has_expire = false
+    let category = ""
+    let icon = ""
+    let sound = ""
+    let muted = false
+    let has_sound = false
+    for kv in std.text.from_utf8_lossy(meta).split(":") {
+        let eq = kv.find("=") ?? continue
+        let k = kv[..eq].clone()
+        let v = kv[eq + 1..].clone()
+        match k {
+            "i" => { id = v }
+            "p" => { p_kind = v }
+            "e" => { encoded = v == "1" }
+            "d" => { done = v != "0"; has_done = true }
+            "a" => {
+                has_act = true
+                act_focus = false
+                act_report = false
+                for tok in v.split(",") {
+                    if tok == "focus" { act_focus = true }
+                    else if tok == "report" { act_report = true }
+                }
+            }
+            "u" => {
+                has_urgency = true
+                urgency = match v { "0" => 0, "2" => 2, _ => 1 }
+            }
+            "c" => { has_close = true; report_close = v == "1" }
+            "o" => {
+                has_occ = true
+                occasion = match v { "unfocused" => 1, "invisible" => 2, _ => 0 }
+            }
+            "w" => {
+                has_expire = true
+                expire = std.num.parse_i32(v) ?? -1
+            }
+            "t" => { category = v }
+            "n" => { icon = v }
+            "s" => {
+                has_sound = true
+                if v == "silent" { muted = true } else { sound = v }
+            }
+            _ => {}
+        }
+    }
+    if p_kind == "?" {
+        // Advertise supported OSC 99 capabilities.
+        let id_part = if id.is_empty() { "" } else { "i=$id:" }
+        t.reply.push_str("\x1b]99;${id_part}p=?;a=focus,report:o=always,unfocused,invisible:u=0,1,2:p=title,body,close,alive,buttons:c=1:w=1\x1b\\")
+        return
+    }
+    if p_kind == "close" {
+        if !id.is_empty() {
+            t.events.push(.Notify99(NotifyReq { id, kind: "close", buttons: [] }))
+        }
+        return
+    }
+    if p_kind == "alive" {
+        t.events.push(.Notify99(NotifyReq { id, kind: "alive", buttons: [] }))
+        return
+    }
+    let payload = if encoded { clean(base64_decode(raw_payload)) } else { clean(raw_payload) }
+    let req = if t.osc99_pending is .Some(_) {
+        let prev = std.mem.replace(mut t.osc99_pending, .None)
+        match move prev { .Some(r) => move r, .None => NotifyReq { buttons: [] } }
+    } else {
+        NotifyReq { buttons: [] }
+    }
+    if !id.is_empty() { req.id = id }
+    if has_act { req.focus = act_focus; req.report_action = act_report }
+    if has_urgency { req.urgency = urgency }
+    if has_close { req.report_close = report_close }
+    if has_occ { req.occasion = occasion }
+    if has_expire { req.expire_ms = expire }
+    if !category.is_empty() { req.category = category }
+    if !icon.is_empty() { req.icon = icon }
+    if has_sound { req.muted = muted; req.sound = sound }
+    match p_kind {
+        "title" => { req.title.push(payload) }
+        "body" => { req.body.push(payload) }
+        "buttons" => {
+            for btn in payload.split("\u{2028}") {
+                let b = btn.trim()
+                if !b.is_empty() { req.buttons.push(b) }
+            }
+        }
+        _ => {}
+    }
+    if has_done && !done {
+        t.osc99_pending = .Some(move req)
+    } else {
+        t.events.push(.Notify99(move req))
     }
 }
 
@@ -177,10 +399,16 @@ priv fn Term.dynamic_color(mut t: Term, code: u64, value: [u8]) {
         t.color_reply("$code", c)
         return
     }
+    if code == 11 {
+        let .Some((c, alpha)) = parse_color_alpha(value) else { return }
+        t.colors.bg = c
+        t.events.push(.Colors)
+        if alpha is .Some(a) { t.events.push(.Opacity(std.f32.clamp(a, 0.0, 1.0))) }
+        return
+    }
     let .Some(c) = parse_color(value) else { return }
     match code {
         10 => { t.colors.fg = c }
-        11 => { t.colors.bg = c }
         12 => { t.colors.cursor = c }
         17 => { t.colors.select_bg = c }
         19 => { t.colors.select_fg = c }
@@ -276,27 +504,119 @@ pub fn base64_encode(d: [u8]) -> str {
 pub fn Term.dcs(mut t: Term, d: [u8]) {
     if d.len() >= 2 && d[0] == '+' && d[1] == 'q' { t.termcap(d[2..d.len()]); return }
     if d.len() >= 2 && d[0] == '$' && d[1] == 'q' { t.setting(d[2..d.len()]); return }
+    // Legacy synchronized updates: `DCS = 1 s ST` (begin) / `DCS = 2 s ST` (end).
+    if d.len() == 3 && d[0] == '=' && d[2] == 's' {
+        if d[1] == '1' { t.modes.sync = true; return }
+        if d[1] == '2' { t.modes.sync = false; return }
+    }
     // The numbers before `q` start a Sixel image.
     let i: u64 = 0
     while i < d.len() && ((d[i] >= '0' && d[i] <= '9') || d[i] == ';') { i += 1 }
     if i < d.len() && d[i] == 'q' { t.sixel(d[0..i], d[i + 1..d.len()]) }
 }
 
-/// XTGETTCAP: tell a program about a capability.
+/// XTGETTCAP: full built-in terminfo capability lookup (boolean, numeric, and string).
 priv fn Term.termcap(mut t: Term, d: [u8]) {
+    let is_direct = t.term_name.ends_with("-direct")
     for name in std.text.from_utf8_lossy(d).split(";") {
         let raw: Vec<u8> = std.text.from_hex(name) ?? []
-        let value = match std.text.from_utf8_lossy(raw) {
-            "TN" | "name" => "xterm-256color",
-            "Co" | "colors" => "256",
+        let cap = std.text.from_utf8_lossy(raw)
+        let value = match cap {
+            // Special & identification
+            "TN" | "name" => t.term_name.clone(),
+            "Co" | "colors" => if is_direct { "16777216" } else { "256" },
+            "pairs" => "65536",
+            "cols" => "${t.cols}",
+            "lines" => "${t.rows}",
+            "it" => "8",
             "RGB" => "8/8/8",
-            "Tc" | "Su" => "",
+            // Boolean capabilities (present = empty value with 1+r)
+            "Tc" | "Su" | "am" | "bce" | "bw" | "ccc" | "hs" | "km" | "mc5i" | "mir" | "msgr" | "npc" | "xenl" | "xhpa" | "fullkbd" => "",
+            // Extended formatting & modern protocols
             "Smulx" => "\x1b[4:%p1%dm",
             "Setulc" => "\x1b[58:2::%p1%{65536}%/%d:%p1%{256}%/%{255}%&%d:%p1%{255}%&%d%;m",
             "Ss" => "\x1b[%p1%d q",
             "Se" => "\x1b[2 q",
-            "Ms" => "\x1b]52;%p1%s;%p2%s\x07",
+            "Cs" => "\x1b]12;%p1%s\x1b\\",
+            "Cr" => "\x1b]112\x1b\\",
+            "Ms" => "\x1b]52;%p1%s;%p2%s\x1b\\",
             "Sync" => "\x1b[?2026%?%p1%{1}%-%tl%eh%;",
+            "E3" => "\x1b[3J",
+            // SGR & colors
+            "sgr0" => "\x1b(B\x1b[m",
+            "bold" => "\x1b[1m",
+            "dim" => "\x1b[2m",
+            "sitm" => "\x1b[3m",
+            "ritm" => "\x1b[23m",
+            "smul" => "\x1b[4m",
+            "rmul" => "\x1b[24m",
+            "blink" => "\x1b[5m",
+            "rev" | "smso" => "\x1b[7m",
+            "rmso" => "\x1b[27m",
+            "invis" => "\x1b[8m",
+            "smxx" => "\x1b[9m",
+            "rmxx" => "\x1b[29m",
+            "op" => "\x1b[39;49m",
+            "oc" => "\x1b]104\x1b\\",
+            "setaf" => if is_direct { "\x1b[38:2::%p1%{65536}%/%d:%p1%{256}%/%{255}%&%d:%p1%{255}%&%d%;m" } else { "\x1b[%?%p1%{8}%<%t3%p1%d%e%p1%{16}%<%t9%p1%{8}%-%d%e38:5:%p1%d%;m" },
+            "setab" => if is_direct { "\x1b[48:2::%p1%{65536}%/%d:%p1%{256}%/%{255}%&%d:%p1%{255}%&%d%;m" } else { "\x1b[%?%p1%{8}%<%t4%p1%d%e%p1%{16}%<%t10%p1%{8}%-%d%e48:5:%p1%d%;m" },
+            // Screen, cursor & scrolling
+            "bel" => "\x07",
+            "cr" => "\r",
+            "ht" => "\t",
+            "hts" => "\x1bH",
+            "tbc" => "\x1b[3g",
+            "cbt" => "\x1b[Z",
+            "ind" | "cud1" => "\n",
+            "indn" => "\x1b[%p1%dS",
+            "ri" => "\x1bM",
+            "rin" => "\x1b[%p1%dT",
+            "nel" => "\x1bE",
+            "home" => "\x1b[H",
+            "clear" => "\x1b[H\x1b[2J",
+            "cup" => "\x1b[%i%p1%d;%p2%dH",
+            "cuu" => "\x1b[%p1%dA", "cuu1" => "\x1b[A",
+            "cud" => "\x1b[%p1%dB",
+            "cuf" => "\x1b[%p1%dC", "cuf1" => "\x1b[C",
+            "cub" => "\x1b[%p1%dD", "cub1" => "\x08",
+            "hpa" => "\x1b[%i%p1%dG", "vpa" => "\x1b[%i%p1%dd",
+            "csr" => "\x1b[%i%p1%d;%p2%dr",
+            "ed" => "\x1b[J", "el" => "\x1b[K", "el1" => "\x1b[1K",
+            "ich" => "\x1b[%p1%d@", "ich1" => "\x1b[@",
+            "dch" => "\x1b[%p1%dP", "dch1" => "\x1b[P",
+            "ech" => "\x1b[%p1%dX",
+            "il" => "\x1b[%p1%dL", "il1" => "\x1b[L",
+            "dl" => "\x1b[%p1%dM", "dl1" => "\x1b[M",
+            "rep" => "%p1%c\x1b[%p2%{1}%-%db",
+            "sc" => "\x1b7", "rc" => "\x1b8",
+            "civis" => "\x1b[?25l", "cnorm" => "\x1b[?25h", "cvvis" => "\x1b[?12;25h",
+            "smcup" => "\x1b[?1049h", "rmcup" => "\x1b[?1049l",
+            "smir" => "\x1b[4h", "rmir" => "\x1b[4l",
+            "smam" => "\x1b[?7h", "rmam" => "\x1b[?7l",
+            "smm" => "\x1b[?1034h", "rmm" => "\x1b[?1034l",
+            "smacs" => "\x1b(0", "rmacs" => "\x1b(B",
+            "smkx" => "\x1b[?1h\x1b=", "rmkx" => "\x1b[?1l\x1b>",
+            "flash" => "\x1b]555\x1b\\",
+            "tsl" => "\x1b]2;", "fsl" => "\x1b\\", "dsl" => "\x1b]2;\x1b\\",
+            "rs1" => "\x1bc", "rs2" => "\x1b[!p\x1b[?3;4l\x1b[4l\x1b>",
+            "u6" => "\x1b[%i%d;%dR", "u7" => "\x1b[6n", "u8" => "\x1b[?62;4;22;52c", "u9" => "\x1b[c",
+            // Key capabilities
+            "kbs" => "\x7f", "kcbt" => "\x1b[Z",
+            "kcuu1" => "\x1bOA", "kcud1" => "\x1bOB", "kcuf1" => "\x1bOC", "kcub1" => "\x1bOD",
+            "khome" => "\x1bOH", "kend" => "\x1bOF",
+            "kich1" => "\x1b[2~", "kdch1" => "\x1b[3~", "kpp" => "\x1b[5~", "knp" => "\x1b[6~",
+            "kf1" => "\x1bOP", "kf2" => "\x1bOQ", "kf3" => "\x1bOR", "kf4" => "\x1bOS",
+            "kf5" => "\x1b[15~", "kf6" => "\x1b[17~", "kf7" => "\x1b[18~", "kf8" => "\x1b[19~",
+            "kf9" => "\x1b[20~", "kf10" => "\x1b[21~", "kf11" => "\x1b[23~", "kf12" => "\x1b[24~",
+            "kf13" => "\x1b[1;2P", "kf14" => "\x1b[1;2Q", "kf15" => "\x1b[1;2R", "kf16" => "\x1b[1;2S",
+            "kf17" => "\x1b[15;2~", "kf18" => "\x1b[17;2~", "kf19" => "\x1b[18;2~", "kf20" => "\x1b[19;2~",
+            "kf21" => "\x1b[20;2~", "kf22" => "\x1b[21;2~", "kf23" => "\x1b[23;2~", "kf24" => "\x1b[24;2~",
+            "kUP" => "\x1b[1;2A", "kUP3" => "\x1b[1;3A", "kUP5" => "\x1b[1;5A",
+            "kDN" => "\x1b[1;2B", "kDN3" => "\x1b[1;3B", "kDN5" => "\x1b[1;5B",
+            "kRIT" => "\x1b[1;2C", "kRIT3" => "\x1b[1;3C", "kRIT5" => "\x1b[1;5C",
+            "kLFT" => "\x1b[1;2D", "kLFT3" => "\x1b[1;3D", "kLFT5" => "\x1b[1;5D",
+            "kHOM" => "\x1b[1;2H", "kEND" => "\x1b[1;2F",
+            "kIC" => "\x1b[2;2~", "kDC" => "\x1b[3;2~", "kPRV" => "\x1b[5;2~", "kNXT" => "\x1b[6;2~",
             _ => { t.reply.push_str("\x1bP0+r$name\x1b\\"); continue }
         }
         if value.is_empty() { t.reply.push_str("\x1bP1+r$name\x1b\\") } else { t.reply.push_str("\x1bP1+r$name=${std.text.to_hex(std.bytes.of_str(value))}\x1b\\") }
@@ -313,7 +633,7 @@ priv fn Term.setting(mut t: Term, d: [u8]) {
         "\"q" => if t.cur.protect { "1\"q" } else { "0\"q" },
         "\"p" => "62;1\"p",
         " q" => {
-            let n: u32 = match t.shape { .Block => 2, .Underline => 4, .Bar => 6 }
+            let n: u32 = match t.shape { .Block | .Hollow => 2, .Underline => 4, .Bar => 6 }
             "${if t.blink { n - 1 } else { n }} q"
         }
         _ => { t.reply.push_str("\x1bP0$$r\x1b\\"); return }

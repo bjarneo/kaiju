@@ -15,6 +15,8 @@ pub const WRAPPED: u8 = 1
 pub const PROMPT: u8 = 2
 /// The output of a command starts on this row (OSC 133 C).
 pub const OUTPUT: u8 = 4
+/// The output of a command ends on this row (OSC 133 D).
+pub const OUTPUT_END: u8 = 8
 
 @derive(Copy)
 pub struct RowInfo {
@@ -343,7 +345,7 @@ pub fn Grid.reflow(g: Grid, cols: u64, rows: u64, history: u64, mut marks: Vec<M
         let first = row
         let first_slot = g.slot(row)
         let first_flags = g.info[first_slot].flags
-        let flags = first_flags & (PROMPT | OUTPUT)
+        let flags = first_flags & (PROMPT | OUTPUT | OUTPUT_END)
         // Fast path: an unwrapped row whose used text already fits in the new width copies directly.
         if (first_flags & WRAPPED) == 0 && cols >= 2 {
             let cells = g.row(first_slot)

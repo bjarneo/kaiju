@@ -1,34 +1,75 @@
-/// The command line of Kaiju.
+/// The command line of Kaiju: standalone, server daemon (`--server`), client (`client` / `kaijuclient`), and `ctl`.
 namespace kaiju
 
 priv const HELP: str = "kaiju: a terminal for Wayland
 
 Usage:
   kaiju [options] [-e program arguments...]
+  kaiju --server[=PATH|FD] [options]
+  kaiju client [options] [-- program arguments...]
   kaiju ctl [--socket=PATH] [--json] <command> [options]
   kaiju shader [list | next | previous | NAME]
   kaiju background [list | next | none | omarchy | FILE]
   kaiju opacity NUMBER
   kaiju set KEY VALUE
 
-`kaiju ctl` controls a running window over its socket (`$$KAIJU_SOCKET`).
-The other commands change the settings file. All open windows follow at once.
-
 Options:
-  -e PROGRAM ...             Run a program instead of the shell
-  --title=TEXT               Set the title of the window
-  --class=ID                 Set the application id
-  --working-directory=DIR    Start in this folder
-  --hold                     Keep the window after the program ends
-  --layout=NAME              Start with panes in a layout, such as --layout=main
-  --socket=PATH              Listen on this control socket
-  --config=FILE              Read this settings file
-  --KEY=VALUE                Set one setting for this window, such as --shader=matrix
-  --version                  Show the version
-  --help                     Show this text
+  -e PROGRAM ...                  Run a program instead of the shell
+  -c, --config=FILE               Read this settings file
+  -C, --check-config              Verify configuration and exit (0 ok, 230 error)
+  -o, --override=[SEC.]KEY=VAL    Override a configuration option
+  -f, --font=FONT                 Primary/fallback font list (FontConfig syntax)
+  -w, --window-size-pixels=WxH    Initial window size in pixels
+  -W, --window-size-chars=CxR     Initial window size in characters
+  -t, --term=TERM                 Value for TERM environment variable
+  -T, --title=TEXT                Set the title of the window
+  -a, --app-id=ID, --class=ID     Set the Wayland application id
+  --toplevel-tag=TAG              Set the Wayland toplevel-tag
+  -m, --maximized                 Start maximized
+  -F, --fullscreen                Start fullscreen
+  -L, --login-shell               Start a login shell (prepend '-' to argv[0])
+  --pty=PATH                      Attach to an existing PTY device
+  -D, --working-directory=DIR     Start in this folder
+  -H, --hold                      Keep the window after the program ends
+  -s, --server[=PATH|FD]          Run as a multi-window server daemon
+  -p, --print-pid=FILE|FD         Write server PID to file or FD (--server only)
+  -d, --log-level=LEVEL           info, warning, error, or none
+  -l, --log-colorize[=MODE]       never, always, or auto
+  -S, --log-no-syslog             Disable syslog logging in server mode
+  --layout=NAME                   Start with panes in a layout (e.g. main)
+  --socket=PATH                   Listen on this control socket (`kaiju ctl`)
+  --KEY=VALUE                     Set any config setting for this window
+  -v, --version                   Show the version
+  -h, --help                      Show this text
 "
 
-priv struct Line { start: Start, shot: Option<Shot>, words: Vec<str>, show: str }
+priv struct Line {
+    start: Start
+    shot: Option<Shot>
+    words: Vec<str>
+    show: str
+    check_config: bool = false
+    server_mode: bool = false
+    server_sock: str = ""
+    server_fd: i32 = -1
+    print_pid: str = ""
+    log_level: i32 = 1
+    log_color: i32 = 2
+    no_syslog: bool = false
+}
+
+priv fn parse_log_level(v: str) -> Option<i32> {
+    match v.lower() { "info" => .Some(0), "warning" | "warn" => .Some(1), "error" => .Some(2), "none" => .Some(3), _ => .None }
+}
+
+priv fn parse_log_color(v: str) -> Option<i32> {
+    match v.lower() { "never" => .Some(0), "always" => .Some(1), "auto" => .Some(2), _ => .None }
+}
+
+priv fn need_val(flag: str, args: [str], mut i: u64) -> Result<str, str> {
+    if i < args.len() { let v = args[i].clone(); i += 1; return .Ok(v) }
+    .Err("`$flag` needs a value")
+}
 
 /// Read the command line.
 priv fn read_line(args: [str]) -> Result<Line, str> {
@@ -44,8 +85,53 @@ priv fn read_line(args: [str]) -> Result<Line, str> {
         }
         if arg == "-h" || arg == "--help" { line.show = "help"; continue }
         if arg == "-v" || arg == "--version" { line.show = "version"; continue }
-        if arg == "--hold" { line.start.hold = true; continue }
+        if arg == "-H" || arg == "--hold" { line.start.hold = true; continue }
+        if arg == "-C" || arg == "--check-config" { line.check_config = true; continue }
+        if arg == "-m" || arg == "--maximized" { line.start.settings.push(("initial-window-mode", "maximized")); continue }
+        if arg == "-F" || arg == "--fullscreen" { line.start.settings.push(("initial-window-mode", "fullscreen")); continue }
+        if arg == "-L" || arg == "--login-shell" { line.start.settings.push(("login-shell", "true")); continue }
+        if arg == "-S" || arg == "--log-no-syslog" { line.no_syslog = true; continue }
+        if arg == "-s" || arg == "--server" {
+            line.server_mode = true
+            continue
+        }
+        if arg.starts_with("--server=") {
+            line.server_mode = true
+            let v = arg[9..].clone()
+            let fd = std.num.parse_i32(v) ?? -1
+            if fd >= 0 { line.server_fd = fd } else { line.server_sock = v }
+            continue
+        }
+        // Short options with arguments
+        if arg == "-c" { line.start.config = need_val(arg, args, mut i)?; continue }
+        if arg == "-T" { line.start.title = need_val(arg, args, mut i)?; continue }
+        if arg == "-a" { line.start.app_id = need_val(arg, args, mut i)?; continue }
+        if arg == "-D" { line.start.folder = need_val(arg, args, mut i)?; continue }
+        if arg == "-f" { line.start.settings.push(("font", need_val(arg, args, mut i)?)); continue }
+        if arg == "-t" { line.start.settings.push(("term", need_val(arg, args, mut i)?)); continue }
+        if arg == "-w" { line.start.settings.push(("initial-window-size-pixels", need_val(arg, args, mut i)?)); continue }
+        if arg == "-W" { line.start.settings.push(("initial-window-size-chars", need_val(arg, args, mut i)?)); continue }
+        if arg == "-p" { line.print_pid = need_val(arg, args, mut i)?; continue }
+        if arg == "-o" {
+            let ov = need_val(arg, args, mut i)?
+            let eq = ov.find("=") ?? return .Err("`-o` needs KEY=VALUE")
+            line.start.settings.push((ov[..eq].trim(), ov[eq + 1..].trim()))
+            continue
+        }
+        if arg == "-d" {
+            let v = need_val(arg, args, mut i)?
+            line.log_level = parse_log_level(v) ?? return .Err("Invalid log level `$v`")
+            continue
+        }
+        if arg == "-l" {
+            if i < args.len() && !args[i].starts_with("-") {
+                if parse_log_color(args[i]) is .Some(m) { line.log_color = m; i += 1; continue }
+            }
+            line.log_color = 1
+            continue
+        }
         if !arg.starts_with("--") { line.words.push(arg); continue }
+        if arg == "--log-colorize" { line.log_color = 1; continue }
         let at = arg.find("=") ?? arg.len()
         let key = arg[2..at].clone()
         let value = if at < arg.len() { arg[at + 1..].clone() } else if i < args.len() { i += 1; args[i - 1].clone() } else { return .Err("`$arg` needs a value") }
@@ -55,7 +141,17 @@ priv fn read_line(args: [str]) -> Result<Line, str> {
             "working-directory" => { line.start.folder = value }
             "config" => { line.start.config = value }
             "socket" => { line.start.socket = value }
-            // These options make a picture without a window. The tests use them.
+            "pty" => { line.start.existing_pty = value }
+            "print-pid" => { line.print_pid = value }
+            "window-size-pixels" => line.start.settings.push(("initial-window-size-pixels", value))
+            "window-size-chars" => line.start.settings.push(("initial-window-size-chars", value))
+            "override" => {
+                let eq = value.find("=") ?? return .Err("`--override` needs KEY=VALUE")
+                line.start.settings.push((value[..eq].trim(), value[eq + 1..].trim()))
+            }
+            "log-level" => { line.log_level = parse_log_level(value) ?? return .Err("Invalid log level `$value`") }
+            "log-colorize" => { line.log_color = parse_log_color(value) ?? return .Err("Invalid log-colorize `$value`") }
+            // Headless screenshot options used by tests and docs.
             "shot" => { shot.path = value }
             "shot-size" => {
                 let x = value.find("x") ?? return .Err("`--shot-size` needs a value such as 1440x900")
@@ -72,6 +168,72 @@ priv fn read_line(args: [str]) -> Result<Line, str> {
     }
     if !shot.path.is_empty() || shot.text { line.shot = .Some(move shot) }
     .Ok(move line)
+}
+
+/// Parse and execute `kaiju client ...` (or `kaijuclient ...`).
+priv fn client_command(args: [str]) -> u8 needs { Sys, std.sys.Env, std.sys.Stdio } {
+    let sock = ""
+    let send_env = false
+    let req = ClientReq { args: [], overrides: [], client_env: [] }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "-e" || a == "--" {
+            for tail in args[i..] { req.args.push(tail.clone()) }
+            break
+        }
+        if a == "-h" || a == "--help" { say(HELP); return 0 }
+        if a == "-v" || a == "--version" { say("kaijuclient $VERSION"); return 0 }
+        if a == "-H" || a == "--hold" { req.hold = true; continue }
+        if a == "-N" || a == "--no-wait" { req.no_wait = true; continue }
+        if a == "-L" || a == "--login-shell" { req.login_shell = true; continue }
+        if a == "-E" || a == "--client-environment" { send_env = true; continue }
+        if a == "-m" || a == "--maximized" { req.maximized = true; req.fullscreen = false; continue }
+        if a == "-F" || a == "--fullscreen" { req.fullscreen = true; req.maximized = false; continue }
+        if !a.starts_with("-") {
+            req.args.push(a)
+            for tail in args[i..] { req.args.push(tail.clone()) }
+            break
+        }
+        let key = a.clone()
+        let val = ""
+        if a.starts_with("--") {
+            let at = a.find("=") ?? a.len()
+            key = a[2..at].clone()
+            val = if at < a.len() { a[at + 1..].clone() } else if i < args.len() { i += 1; args[i - 1].clone() } else { std.sys.Stdio.eprintln("kaiju client: `$a` needs a value"); return 220 }
+        } else {
+            val = if i < args.len() { i += 1; args[i - 1].clone() } else { std.sys.Stdio.eprintln("kaiju client: `$a` needs a value"); return 220 }
+        }
+        match key {
+            "-s" | "server-socket" => { sock = val }
+            "-T" | "title" => { req.title = val }
+            "-a" | "app-id" | "class" => { req.app_id = val }
+            "toplevel-tag" => { req.tag = val }
+            "-t" | "term" => { req.term = val }
+            "-c" | "config" => { req.config = val }
+            "-D" | "working-directory" => { req.cwd = val }
+            "-o" | "override" => { req.overrides.push(val) }
+            "-w" | "window-size-pixels" => {
+                let x = val.find("x") ?? val.find("X") ?? val.len()
+                if x < val.len() {
+                    req.win_w = std.num.parse_i32(val[..x]) ?? 0
+                    req.win_h = std.num.parse_i32(val[x + 1..]) ?? 0
+                }
+            }
+            "-W" | "window-size-chars" => {
+                let x = val.find("x") ?? val.find("X") ?? val.len()
+                if x < val.len() {
+                    req.cols = std.num.parse_u64(val[..x]) ?? 0
+                    req.rows = std.num.parse_u64(val[x + 1..]) ?? 0
+                }
+            }
+            _ => { req.overrides.push("$key=$val") }
+        }
+    }
+    if req.cwd.is_empty() { req.cwd = std.sys.Env.var_non_empty("PWD") ?? "" }
+    if send_env { req.client_env = capture_client_env() }
+    run_client(sock, req)
 }
 
 /// Do a command such as `kaiju shader next`. Return a message, or `.None` when the words are not a command.
@@ -137,7 +299,6 @@ priv fn command(line: Line) -> Option<Result<str, str>> needs { std.sys.Fs, std.
     .Some(.Ok("$key = $what\n"))
 }
 
-/// Detect `kaiju ctl ...` (or `kaiju --socket=PATH ctl ...`) before normal window flag parsing.
 priv fn find_ctl(args: [str]) -> Option<(str, u64)> {
     let sock = ""
     let i: u64 = 0
@@ -153,6 +314,12 @@ priv fn find_ctl(args: [str]) -> Option<(str, u64)> {
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let args = std.os.args()
+    // Auto-detect `kaijuclient` symlink or `kaiju client ...`.
+    let is_client = provide { Sys } { Sys.is_client_name() }
+    if is_client { return provide { Sys } { client_command(args) } }
+    if args.len() > 0 && args[0] == "client" {
+        return provide { Sys } { client_command(args[1..]) }
+    }
     if find_ctl(args) is .Some((sock, from)) {
         let answer = provide { Sys } { ctl_command(args[from..], sock) }
         return match answer {
@@ -163,8 +330,24 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let line = match read_line(args) { .Ok(line) => line, .Err(text) => { std.sys.Stdio.eprintln("kaiju: $text"); return 2 } }
     if line.show == "help" { say(HELP); return 0 }
     if line.show == "version" { say("kaiju $VERSION"); return 0 }
+    if line.check_config {
+        let paths = Paths.new(line.start.config)
+        let cfg = load_config(paths, line.start)
+        if cfg.problems.is_empty() { return 0 }
+        for prob in cfg.problems { std.sys.Stdio.eprintln("kaiju: config error: $prob") }
+        return 230
+    }
     if command(line) is .Some(answer) {
         return match answer { .Ok(text) => { say(text); 0 }, .Err(text) => { std.sys.Stdio.eprintln("kaiju: $text"); 2 } }
+    }
+    provide { Sys } { Sys.log_config(line.log_level, line.log_color, line.server_mode && !line.no_syslog) }
+    if line.server_mode {
+        let Line { start, server_sock, server_fd, print_pid, .. } = move line
+        let done = provide { Host } { start_server(start, server_sock, server_fd, print_pid) }
+        return match done {
+            .Ok(code) => code
+            .Err(text) => { std.sys.Stdio.eprintln("$text"); 230 }
+        }
     }
     let Line { start, shot, .. } = move line
     let done = provide { Host } { start_app(move start, shot) }
@@ -183,7 +366,13 @@ test "the command line" {
     assert line.show.is_empty() && line.shot is .None
 }
 
-/// Write a text to the standard output.
+test "foot-compatible cli options" {
+    let .Ok(l1) = read_line(["-C", "-c", "/tmp/k.conf", "-o", "bell.visual=yes", "-w", "800x600", "-L", "-t", "kaiju"]) else { assert false; return }
+    assert l1.check_config && l1.start.config == "/tmp/k.conf" && l1.start.settings.len() == 4
+    let .Ok(l2) = read_line(["--server=/tmp/k.sock", "-p", "/tmp/k.pid", "-S", "-d", "info"]) else { assert false; return }
+    assert l2.server_mode && l2.server_sock == "/tmp/k.sock" && l2.print_pid == "/tmp/k.pid" && l2.no_syslog && l2.log_level == 0
+}
+
 priv fn say(text: str) needs { std.sys.Stdio } {
     let line = "${text.trim_end()}\n"
     try { std.sys.Stdio.write_out(line)? } catch { std.sys.IoError { .. } => {} }

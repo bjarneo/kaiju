@@ -1,0 +1,325 @@
+/// Multi-window server daemon (`kaiju --server`) and client (`kaiju client` / `kaijuclient`).
+namespace kaiju
+
+@derive(std.Json)
+pub struct ClientReq {
+    pub args: Vec<str>
+    pub cwd: str = ""
+    pub title: str = ""
+    pub app_id: str = ""
+    pub tag: str = ""
+    pub term: str = ""
+    pub config: str = ""
+    pub hold: bool = false
+    pub login_shell: bool = false
+    pub no_wait: bool = false
+    pub win_w: i32 = 0
+    pub win_h: i32 = 0
+    pub cols: u64 = 0
+    pub rows: u64 = 0
+    pub maximized: bool = false
+    pub fullscreen: bool = false
+    pub overrides: Vec<str>
+    pub client_env: Vec<str>
+}
+
+pub fn encode_client_req(r: ClientReq) -> str { std.json.encode(r) }
+
+pub fn decode_client_req(raw: [u8]) -> Result<ClientReq, str> {
+    try {
+        let cur = std.json.Cursor.new(raw)
+        let args: Vec<str> = []
+        if cur.opt_field("args")? is .Some(fc) {
+            let m = fc
+            while m.next_elem()? is .Some(el) { args.push(el.as_str()?) }
+        }
+        let overrides: Vec<str> = []
+        if cur.opt_field("overrides")? is .Some(fc) {
+            let m = fc
+            while m.next_elem()? is .Some(el) { overrides.push(el.as_str()?) }
+        }
+        let client_env: Vec<str> = []
+        if cur.opt_field("client_env")? is .Some(fc) {
+            let m = fc
+            while m.next_elem()? is .Some(el) { client_env.push(el.as_str()?) }
+        }
+        .Ok(ClientReq {
+            args
+            cwd: cur.str_or("cwd", "")?
+            title: cur.str_or("title", "")?
+            app_id: cur.str_or("app_id", "")?
+            tag: cur.str_or("tag", "")?
+            term: cur.str_or("term", "")?
+            config: cur.str_or("config", "")?
+            hold: cur.bool_or("hold", false)?
+            login_shell: cur.bool_or("login_shell", false)?
+            no_wait: cur.bool_or("no_wait", false)?
+            win_w: cur.i64_or("win_w", 0)?.to_i32()
+            win_h: cur.i64_or("win_h", 0)?.to_i32()
+            cols: cur.u64_or("cols", 0)?
+            rows: cur.u64_or("rows", 0)?
+            maximized: cur.bool_or("maximized", false)?
+            fullscreen: cur.bool_or("fullscreen", false)?
+            overrides
+            client_env
+        })
+    } catch {
+        std.json.Bad { .. } => .Err("Invalid client launch request")
+    }
+}
+
+/// Dump current process environment into a `Vec<str>` for `kaiju client --client-environment`.
+pub fn capture_client_env() -> Vec<str> needs { Sys } {
+    let buf: Vec<u8> = Vec.filled(131072, 0u8)
+    let n = Sys.env_dump(mut buf)
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < n {
+        let start = i
+        while i < n && buf[i] != 0 { i += 1 }
+        if i > start { out.push(std.text.from_utf8_lossy(buf[start..i])) }
+        i += 1
+    }
+    out
+}
+
+/// Pack `client_env` strings into NUL-separated bytes for `Sys.spawn_config`.
+pub fn pack_client_env(env: Vec<str>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for kv in env { out.push_str(kv); out.push_byte(0) }
+    out
+}
+
+/// Run as a `kaiju client` connecting to a `kaiju --server` daemon.
+pub fn run_client(sock: str, req: ClientReq) -> u8 needs { Sys } {
+    let payload = encode_client_req(req)
+    let code = Sys.client_run(sock, payload, req.no_wait)
+    if code < 0 { 220 } else { (code & 255).to_u8() }
+}
+
+/// A window hosted inside `kaiju --server`.
+priv struct HostedWin {
+    app: App
+    client_id: u32 = 0
+    wait_client: bool = false
+}
+
+/// Run Kaiju in multi-window server mode (`kaiju --server`), sharing Wayland, EGL, and font caches.
+pub fn start_server(base_start: Start, sock_path: str, inherited_fd: i32, print_pid: str) -> Result<u8, str> needs { Host, std.sys.Fs, std.sys.Env } {
+    Sys.start()
+    let paths = Paths.new(base_start.config)
+    let base_cfg = load_config(paths, base_start)
+    let depth = if base_cfg.surface_depth > 0 { base_cfg.surface_depth } else if base_cfg.gamma_correct { 16 } else { 8 }
+    Sys.surface_depth(depth)
+    if !Sys.connect() { return .Err("Kaiju server cannot connect to a Wayland compositor.") }
+    if Sys.init_gl_headless() != 0 { Sys.close(); return .Err("Kaiju server cannot initialize OpenGL 3.3.") }
+
+    let out_sock: Vec<u8> = Vec.filled(256, 0u8)
+    let out_len: u64 = 0
+    if !Sys.server_start(sock_path, inherited_fd, mut out_sock, mut out_len) {
+        Sys.close()
+        return .Err("Kaiju server cannot bind socket `$sock_path`.")
+    }
+    let sock_str = std.text.from_utf8_lossy(out_sock[..out_len])
+    Sys.log(0, "kaiju server listening on $sock_str")
+    if !print_pid.is_empty() && !Sys.print_pid(print_pid) {
+        Sys.log(1, "kaiju server could not write PID to `$print_pid`")
+    }
+
+    let hosted: Vec<HostedWin> = []
+    let buffer: Vec<u8> = Vec.filled(1 << 18, 0u8)
+    let ptys: Vec<Pty> = Vec.with_capacity(32)
+    let pty_map: Vec<(u64, u64)> = Vec.with_capacity(32)
+    let event = Event {}
+    let default_dark = base_cfg.initial_color_theme != "light"
+
+    for dir in [config_folder(paths), "${paths.config_dir}/shaders", paths.omarchy.clone(), "${paths.home}/.config/fontconfig"] { Sys.watch(dir) }
+
+    while true {
+        let now = Sys.now()
+        // Render any dirty/animating windows.
+        for wi in 0..hosted.len() {
+            if !Sys.win_use(hosted[wi].app.win_id) { continue }
+            let sync_until = hosted[wi].app.held_until(now)
+            let sync_held = sync_until > 0.0
+            let next = hosted[wi].app.next_frame(now)
+            let due = ((hosted[wi].app.dirty || hosted[wi].app.blink_dirty) && !sync_held) || (next > 0.0 && now >= next)
+            if due && Sys.frame_ready() {
+                hosted[wi].app.draw(now, 0)
+                Sys.swap()
+            }
+        }
+
+        // Compute shortest wake timeout across all hosted windows.
+        let wake: f64 = 1.0e18
+        for wi in 0..hosted.len() {
+            let w_wake = hosted[wi].app.next_wake(now)
+            if w_wake < wake { wake = w_wake }
+        }
+        let timeout: i32 = if wake > 1.0e17 { -1 } else { std.f64.ceil(std.f64.clamp((wake - now) * 1000.0, 0.0, 60000.0)).to_i32() }
+
+        ptys.clear()
+        pty_map.clear()
+        for wi in 0..hosted.len() {
+            for pi in 0..hosted[wi].app.panes.len() {
+                let p = hosted[wi].app.panes[pi]
+                ptys.push(Pty { fd: if p.ended { -1 } else { p.pty }, want_write: if p.out.is_empty() { 0 } else { 1 } })
+                pty_map.push((wi, pi))
+            }
+        }
+
+        let bits = Sys.wait(mut ptys, timeout)
+        if bits & 2 != 0 { break }
+
+        // Drain ready PTYs across all windows.
+        for idx in 0..ptys.len() {
+            let (wi, pi) = pty_map[idx]
+            if wi >= hosted.len() || pi >= hosted[wi].app.panes.len() { continue }
+            if ptys[idx].ready & 2 != 0 { hosted[wi].app.flush(pi) }
+            if ptys[idx].ready & 5 != 0 {
+                let _ = Sys.win_use(hosted[wi].app.win_id)
+                let end = Sys.now() + 0.012
+                let pulls: u32 = 0
+                while hosted[wi].app.pull(pi, mut buffer) > 0 {
+                    pulls += 1
+                    if pulls & 3 == 0 && Sys.now() > end { break }
+                }
+            }
+        }
+
+        // Dispatch all Wayland/server/signal events.
+        while Sys.next(mut event) {
+            if event.kind == EV_SERVER_REQ {
+                let raw: Vec<u8> = Vec.filled(event.text_len.to_u64(), 0u8)
+                if event.text_len > 0 { Sys.text(mut raw) }
+                let cid = event.a
+                match decode_client_req(raw) {
+                    .Err(msg) => Sys.server_reply(cid, "err:$msg", true)
+                    .Ok(creq) => {
+                        let s = build_start_from_client(base_start, creq, default_dark)
+                        match open_hosted_window(move s, creq.client_env, default_dark) {
+                            .Ok(app) => {
+                                if creq.no_wait { Sys.server_reply(cid, "ok", true) }
+                                hosted.push(HostedWin { app: move app, client_id: cid, wait_client: !creq.no_wait })
+                            }
+                            .Err(msg) => Sys.server_reply(cid, "err:$msg", true)
+                        }
+                    }
+                }
+                continue
+            }
+            if event.kind == EV_SERVER_SIG {
+                let cid = event.a
+                let sig = event.b
+                for wi in 0..hosted.len() {
+                    if hosted[wi].client_id == cid {
+                        let _ = Sys.win_use(hosted[wi].app.win_id)
+                        hosted[wi].app.handle_signal(sig)
+                        break
+                    }
+                }
+                continue
+            }
+            if event.kind == EV_SIGNAL {
+                if event.a == 1 { default_dark = true }
+                else if event.a == 2 { default_dark = false }
+                for wi in 0..hosted.len() {
+                    let _ = Sys.win_use(hosted[wi].app.win_id)
+                    hosted[wi].app.handle_signal(event.a)
+                }
+                continue
+            }
+            if event.kind == EV_CHANGED || event.kind == EV_RELOAD {
+                for wi in 0..hosted.len() { hosted[wi].app.reload_at = Sys.now() + 0.08 }
+                continue
+            }
+            // Route window-specific event to matching hosted window.
+            let wid = event.win
+            for wi in 0..hosted.len() {
+                if hosted[wi].app.win_id == wid {
+                    let _ = Sys.win_use(wid)
+                    hosted[wi].app.event(event)
+                    break
+                }
+            }
+        }
+
+        // Reap finished children and run periodic timers across windows.
+        let now2 = Sys.now()
+        let wi: u64 = 0
+        while wi < hosted.len() {
+            let _ = Sys.win_use(hosted[wi].app.win_id)
+            if bits & 1 != 0 { hosted[wi].app.reap(mut buffer) }
+            hosted[wi].app.tick(now2)
+            if hosted[wi].app.quit {
+                let gone = hosted.remove(wi) ?? break
+                let wid = gone.app.win_id
+                let code = gone.app.code
+                for pane in gone.app.panes { Sys.hangup(pane.child); Sys.close_pty(pane.pty) }
+                Sys.win_destroy(wid)
+                if gone.wait_client { Sys.server_reply(gone.client_id, "exit:${code & 255}", true) }
+                continue
+            }
+            wi += 1
+        }
+    }
+
+    for h in hosted {
+        for pane in h.app.panes { Sys.hangup(pane.child); Sys.close_pty(pane.pty) }
+        if h.wait_client { Sys.server_reply(h.client_id, "exit:0", true) }
+    }
+    Sys.close()
+    .Ok(0)
+}
+
+priv fn build_start_from_client(base: Start, creq: ClientReq, default_dark: bool) -> Start {
+    let args = std.bytes.Bytes.new()
+    for a in creq.args { args.push_str(a); args.push_byte(0) }
+    let settings = base.settings.clone()
+    settings.push(("initial-color-theme", if default_dark { "dark" } else { "light" }))
+    if !creq.term.is_empty() { settings.push(("term", creq.term.clone())) }
+    if creq.login_shell { settings.push(("login-shell", "true")) }
+    if !creq.tag.is_empty() { settings.push(("toplevel-tag", creq.tag.clone())) }
+    if creq.win_w > 0 && creq.win_h > 0 { settings.push(("initial-window-size-pixels", "${creq.win_w}x${creq.win_h}")) }
+    if creq.cols > 0 && creq.rows > 0 { settings.push(("initial-window-size-chars", "${creq.cols}x${creq.rows}")) }
+    if creq.maximized { settings.push(("initial-window-mode", "maximized")) }
+    if creq.fullscreen { settings.push(("initial-window-mode", "fullscreen")) }
+    for ov in creq.overrides {
+        let at = ov.find("=") ?? ov.len()
+        if at < ov.len() { settings.push((ov[..at].trim(), ov[at + 1..].trim())) }
+    }
+    Start {
+        args
+        title: creq.title.clone()
+        app_id: if creq.app_id.is_empty() { "org.omarchy.kaiju.client" } else { creq.app_id.clone() }
+        folder: creq.cwd.clone()
+        hold: creq.hold
+        settings
+        config: if creq.config.is_empty() { base.config.clone() } else { creq.config.clone() }
+        socket: ""
+        existing_pty: ""
+    }
+}
+
+test "client request json roundtrip" {
+    let req = ClientReq {
+        args: ["htop", "-u", "root"]
+        cwd: "/tmp"
+        title: "monitor"
+        app_id: "kaijuclient"
+        tag: "ops"
+        term: "kaiju"
+        hold: true
+        login_shell: true
+        no_wait: false
+        win_w: 1000
+        win_h: 700
+        overrides: ["font-size=11", "bell.visual=yes"]
+        client_env: ["FOO=bar"]
+    }
+    let raw = encode_client_req(req)
+    let .Ok(dec) = decode_client_req(raw) else { assert false; return }
+    assert dec.args.len() == 3 && dec.args[0] == "htop" && dec.cwd == "/tmp" && dec.title == "monitor"
+    assert dec.tag == "ops" && dec.term == "kaiju" && dec.hold && dec.login_shell && dec.win_w == 1000
+    assert dec.overrides.len() == 2 && dec.client_env.len() == 1 && dec.client_env[0] == "FOO=bar"
+}
