@@ -26,8 +26,9 @@
 }
 
 /* The shape of the window decides the place of the painting, because many people tile their windows.
-   In a tall window, the painting is below the title. */
+   In a tall window, the painting is below the title. On a phone, it also fills the width. */
 @custom-variant tall (@media (max-aspect-ratio: 6/5));
+@custom-variant phone (@media (max-aspect-ratio: 2/3));
 
 /* All sections share this column, so they have the same left edge. */
 @utility w-column { width: min(100% - 2 * var(--spacing-side), 81rem) }
@@ -47,7 +48,7 @@
 
 @layer base {
   html { color-scheme: dark; scroll-behavior: smooth; scrollbar-color: #5b5250 var(--color-paper) }
-  body { @apply overflow-x-clip bg-paper bg-[url(../assets/paper-dark.webp)] bg-size-[560px] leading-[1.7] text-ash caret-bone }
+  body { @apply overflow-x-clip bg-paper leading-[1.7] text-ash caret-bone }
   h2 { @apply text-3xl leading-tight font-bold tracking-[-.01em] text-balance text-bone md:text-4xl }
   a { @apply text-bone underline decoration-bone/30 decoration-1 underline-offset-[.3em] transition-colors hover:decoration-bone }
   button:not(:disabled) { cursor: pointer }
