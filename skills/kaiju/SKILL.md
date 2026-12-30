@@ -96,7 +96,8 @@ kaiju ctl action <NAME>                          # Trigger any keybinding action
   ```
 
 Built-in shaders: `kaiju`, `phosphor`, `matrix`, `trinitron`, `plasma`, `vhs`,
-`hologram`, `neon`, `aurora`, `rain`, `paper`, `none`.
+`hologram`, `neon`, `aurora`, `rain`, `paper`, `ember`, `snow`, `starfield`,
+`water`, `amber`, `gameboy`, `blueprint`, `cyber`, `none`.
 
 ## Common Agent Workflows
 

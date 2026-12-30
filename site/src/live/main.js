@@ -29,7 +29,7 @@ function fetch_reel(name) {
 
 /** Show the recording of cliamp that belongs to the shader. */
 async function load_reel(name) {
-  const data = await fetch_reel(name === 'none' ? 'kaiju' : name)
+  const data = await fetch_reel(name === 'none' ? 'kaiju' : name).catch(() => fetch_reel('kaiju'))
   const screen = player.screen
   if (data.cols !== screen.cols || data === reel) return
   reel = data

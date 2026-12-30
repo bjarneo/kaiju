@@ -7,7 +7,7 @@
   </a>
 </h1>
 
-Kaiju is a fast Linux Wayland terminal written in Blood, with 11 shaders, transparent glass, split panes, tabs with kanji numbers, a shared server/client daemon, keyboard-driven URL and regex hints, modal scrollback search, client-side decorations, full `OSC 99` desktop notifications, and Omarchy theme integration.
+Kaiju is a fast Linux Wayland terminal written in Blood, with 19 shaders, transparent glass, split panes, tabs with kanji numbers, a shared server/client daemon, keyboard-driven URL and regex hints, modal scrollback search, client-side decorations, full `OSC 99` desktop notifications, and Omarchy theme integration.
 
 **Linux only.** Kaiju needs a Wayland desktop. It does not run on macOS, Windows or X11.
 

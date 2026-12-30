@@ -489,7 +489,8 @@ pub const EXAMPLE: str = "# Settings of Kaiju. Remove the # in front of a line t
 # padding-balance = true
 
 # ---- Shader ----
-# none, kaiju, phosphor, matrix, trinitron, plasma, vhs, hologram, neon, aurora, rain or paper.
+# none, kaiju, phosphor, matrix, trinitron, plasma, vhs, hologram, neon, aurora, rain, paper,
+# ember, snow, starfield, water, amber, gameboy, blueprint or cyber.
 # A file from ~/.config/kaiju/shaders also works. Use its name without the extension.
 # shader = none
 # shader-glow = 1

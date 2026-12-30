@@ -558,3 +558,15 @@ test "per-window shader toggle binding and action parsing" {
     }
     assert has_toggle
 }
+
+test "built-in shaders include all 19 effects plus none last" {
+    let all = looks()
+    assert all.len() == 20
+    assert all[all.len() - 1].name == "none"
+    let expected = ["ember", "snow", "starfield", "water", "amber", "gameboy", "blueprint", "cyber"]
+    for name in expected {
+        let found = false
+        for l in all { if l.name == name && !l.code.is_empty() && !l.note.is_empty() { found = true } }
+        assert found
+    }
+}

@@ -43,6 +43,14 @@ sed -i '1i org.omarchy.kaiju.desktop' ~/.config/xdg-terminals.list
 | `aurora` | Northern lights in the colors of the theme |
 | `rain` | Drops on a window at night |
 | `paper` | Dark ink on warm paper |
+| `ember` | Glowing embers drifting upward behind the text |
+| `snow` | Soft snowfall drifting behind the text |
+| `starfield` | Deep-space stars and subtle nebula drift |
+| `water` | Underwater caustic ripples shimmering behind the text |
+| `amber` | Warm amber CRT from 1982 with slow phosphor fade |
+| `gameboy` | Four-shade olive dot-matrix handheld screen |
+| `blueprint` | Architectural cyanotype grid with white drafting ink |
+| `cyber` | Edge chromatic aberration, hex grid, and cursor pulse |
 | `none` | No effect. This is the default |
 
 Press `ctrl+shift+s` to open the menu. The window shows each shader while you move through the list: press `Enter` to apply and sync across all windows, or **`Shift+Enter`** (`Alt+Enter`) to set the shader for **this window only**. Press **`ctrl+shift+x`** (`toggle-shader`) at any time to toggle the shader off/on for just the current window without affecting other windows (stays off even when other windows change the global shader). You can also use the command line:
