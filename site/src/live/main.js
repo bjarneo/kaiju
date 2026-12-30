@@ -1,5 +1,5 @@
 // The page: the tabs, the panes, the recorded screens, the shell, and the controls beside the window.
-import { VERSION, HELP, LOOKS } from 'virtual:kaiju'
+import { VERSION, HELP, LOOKS, REELS } from 'virtual:kaiju'
 import { Terminal, Screen, cells } from './terminal.js'
 import { LAYOUTS, PROGRAMS, tree, divide, split, remove, move_gap, even_gap, make_pane, draw_pane, load_king } from './panes.js'
 
@@ -21,6 +21,9 @@ let reel = null, reel_frame = 0, reel_time = 0
 // ---- Recorded screens ----
 
 const size = () => term.cols > 70 ? 'wide' : 'narrow'
+/** The recording for a shader. A shader without its own recording uses the one of `kaiju`. */
+const recording = (name) => REELS.includes(name) ? name : 'kaiju'
+
 function fetch_reel(name) {
   const path = `${BASE}reel/${size()}-${name}.json`
   if (!reels.has(path)) reels.set(path, fetch(path).then((r) => r.ok ? r.json() : Promise.reject(new Error(path))).catch((e) => { reels.delete(path); throw e }))
@@ -29,7 +32,7 @@ function fetch_reel(name) {
 
 /** Show the recording of cliamp that belongs to the shader. */
 async function load_reel(name) {
-  const data = await fetch_reel(name === 'none' ? 'kaiju' : name).catch(() => fetch_reel('kaiju'))
+  const data = await fetch_reel(recording(name))
   const screen = player.screen
   if (data.cols !== screen.cols || data === reel) return
   reel = data
@@ -213,7 +216,7 @@ function tour_to(i) {
   const { name } = LOOKS[i]
   set_opacity(name === 'hologram' ? 0.6 : 1)
   set_picture(name === 'rain' ? 'film' : 'none').catch(() => {})
-  if (i % 2) go(1); else { go(0); moves = [LATER[turn++ % LATER.length]]; fetch_reel(LOOKS[i + 1].name).catch(() => {}) }
+  if (i % 2) go(1); else { go(0); moves = [LATER[turn++ % LATER.length]]; fetch_reel(recording(LOOKS[i + 1].name)).catch(() => {}) }
   show(i)
 }
 function step_tour() {

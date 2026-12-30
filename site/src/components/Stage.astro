@@ -1,22 +1,23 @@
 ---
-// The painting stays in its place while the terminal moves over it. At the lower edge of the terminal, it goes over into the paper.
+// The painting stays in its place while the terminal moves over it. It is transparent where there is no paint,
+// and it fades out at the lower edge of the terminal.
 import Controls from './Controls.astro'
 import Hero from './Hero.astro'
 import Window from './Window.astro'
 
 const media = `${import.meta.env.BASE_URL}media`
-const narrow = '(max-aspect-ratio: 4/5)'
+const tall = '(max-aspect-ratio: 6/5)'
 ---
 
 <div class="group" data-live data-tab="panes">
   <div class="relative">
     <div class="absolute inset-0 [mask-image:linear-gradient(#000_calc(100%-45svh),transparent_calc(100%-2rem))]">
       <picture class="sticky top-0 block h-svh overflow-hidden">
-        <source media={narrow} type="image/avif" srcset={`${media}/ink-tall.avif`} />
-        <source media={narrow} srcset={`${media}/ink-tall.webp`} />
+        <source media={tall} type="image/avif" srcset={`${media}/ink-tall.avif`} />
+        <source media={tall} srcset={`${media}/ink-tall.webp`} />
         <source type="image/avif" srcset={`${media}/ink-1600.avif 1600w, ${media}/ink-2880.avif 2880w`} sizes="max(100vw, 178vh)" />
         <img
-          class="h-full w-full object-cover object-[62%_100%] tall:mt-[32svh] tall:h-[68svh] tall:object-[88%_100%] tall:[mask-image:linear-gradient(transparent,#000_14%)] [@media(max-aspect-ratio:4/5)]:object-[30%_100%]"
+          class="h-full w-full object-cover object-[62%_100%] tall:mt-[32svh] tall:h-[68svh] tall:object-contain tall:object-[100%_100%] phone:object-cover phone:object-[38%_100%]"
           src={`${media}/ink-1600.webp`}
           width="1600"
           height="900"
