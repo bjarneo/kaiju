@@ -645,14 +645,11 @@ priv fn match_rest_direct(cells: [u64], limit: u64, cols: u64, x: u64, want: [u3
     .Some(.Some(end_col))
 }
 
-/// Direct zero-allocation search on a single unwrapped row (fast path for 99%+ of rows).
-/// Uses a 4x-unrolled branchless prefilter (`((c & hit_mask) | fold_bit) == w0_64`) so LLVM emits AVX2 comparisons.
+/// Direct zero-allocation search on a single unwrapped row slice (fast path for 99%+ of rows).
+/// Uses a 4x-unrolled branchless prefilter (`((c & hit_mask) | fold_bit) == w0_64`) on `cells[0..limit]`.
 @overflow(wrap)
-priv fn Term.find_row_direct(t: Term, r: u64, want: [u32], exact: bool, w0: u32, fold_bit: u64, from: Point, first_pass: bool, back: bool) -> Option<Option<Range>> {
-    let .Some(slot) = t.slot_of(r) else { return .Some(.None) }
-    let cells = t.grid.row(slot)
-    let limit = std.num.min(t.cols, t.grid.info[slot].used.to_u64())
-    while limit > 0 && cells[limit - 1] == 0 { limit -= 1 }
+priv fn find_row_slice(cells: [u64], cols: u64, r: u64, want: [u32], exact: bool, w0: u32, fold_bit: u64, from: Point, first_pass: bool, back: bool) -> Option<Option<Range>> {
+    let limit = cells.len()
     let n = want.len()
     if limit < n { return .Some(.None) }
     let hit_mask: u64 = CP_MASK | CLUSTER | TAIL | FILLER
@@ -682,7 +679,7 @@ priv fn Term.find_row_direct(t: Term, r: u64, want: [u32], exact: bool, w0: u32,
                     cluster_seen |= c
                     if ((c & hit_mask) | fold_bit) != w0_64 { continue }
                     if (cluster_seen & CLUSTER) != 0 { return .None }
-                    match match_rest_direct(cells, limit, t.cols, x, want, exact) {
+                    match match_rest_direct(cells, limit, cols, x, want, exact) {
                         .Some(.Some(end_col)) => return .Some(.Some(Range { from: Point { row: r, col: x }, to: Point { row: r, col: end_col } }))
                         .Some(.None) => {}
                         .None => return .None
@@ -695,7 +692,7 @@ priv fn Term.find_row_direct(t: Term, r: u64, want: [u32], exact: bool, w0: u32,
                 cluster_seen |= c
                 if ((c & hit_mask) | fold_bit) != w0_64 { continue }
                 if (cluster_seen & CLUSTER) != 0 { return .None }
-                match match_rest_direct(cells, limit, t.cols, x, want, exact) {
+                match match_rest_direct(cells, limit, cols, x, want, exact) {
                     .Some(.Some(end_col)) => return .Some(.Some(Range { from: Point { row: r, col: x }, to: Point { row: r, col: end_col } }))
                     .Some(.None) => {}
                     .None => return .None
@@ -703,6 +700,9 @@ priv fn Term.find_row_direct(t: Term, r: u64, want: [u32], exact: bool, w0: u32,
             }
             return if (cluster_seen & CLUSTER) != 0 { .None } else { .Some(.None) }
         }
+        while limit > 0 && cells[limit - 1] == 0 { limit -= 1 }
+        if limit < n { return .Some(.None) }
+        if x > limit { x = limit }
         while x > 0 {
             x -= 1
             let c = cells[x]
@@ -710,7 +710,7 @@ priv fn Term.find_row_direct(t: Term, r: u64, want: [u32], exact: bool, w0: u32,
             let low = c & hit_mask
             if low != 32 && low != 0 { continue }
             if (cluster_seen & CLUSTER) != 0 { return .None }
-            match match_rest_direct(cells, limit, t.cols, x, want, exact) {
+            match match_rest_direct(cells, limit, cols, x, want, exact) {
                 .Some(.Some(end_col)) => return .Some(.Some(Range { from: Point { row: r, col: x }, to: Point { row: r, col: end_col } }))
                 .Some(.None) => {}
                 .None => return .None
@@ -742,7 +742,7 @@ priv fn Term.find_row_direct(t: Term, r: u64, want: [u32], exact: bool, w0: u32,
                 cluster_seen |= c
                 if ((c & hit_mask) | fold_bit) == w0_64 {
                     if (cluster_seen & CLUSTER) != 0 { return .None }
-                    match match_rest_direct(cells, limit, t.cols, cx, want, exact) {
+                    match match_rest_direct(cells, limit, cols, cx, want, exact) {
                         .Some(.Some(end_col)) => return .Some(.Some(Range { from: Point { row: r, col: cx }, to: Point { row: r, col: end_col } }))
                         .Some(.None) => {}
                         .None => return .None
@@ -756,7 +756,7 @@ priv fn Term.find_row_direct(t: Term, r: u64, want: [u32], exact: bool, w0: u32,
             cluster_seen |= c
             if ((c & hit_mask) | fold_bit) == w0_64 {
                 if (cluster_seen & CLUSTER) != 0 { return .None }
-                match match_rest_direct(cells, limit, t.cols, x, want, exact) {
+                match match_rest_direct(cells, limit, cols, x, want, exact) {
                     .Some(.Some(end_col)) => return .Some(.Some(Range { from: Point { row: r, col: x }, to: Point { row: r, col: end_col } }))
                     .Some(.None) => {}
                     .None => return .None
@@ -766,13 +766,15 @@ priv fn Term.find_row_direct(t: Term, r: u64, want: [u32], exact: bool, w0: u32,
         }
         return if (cluster_seen & CLUSTER) != 0 { .None } else { .Some(.None) }
     }
+    while limit > 0 && cells[limit - 1] == 0 { limit -= 1 }
+    if start_x >= limit { return .Some(.None) }
     while x < limit {
         let c = cells[x]
         cluster_seen |= c
         let low = c & hit_mask
         if low == 32 || low == 0 {
             if (cluster_seen & CLUSTER) != 0 { return .None }
-            match match_rest_direct(cells, limit, t.cols, x, want, exact) {
+            match match_rest_direct(cells, limit, cols, x, want, exact) {
                 .Some(.Some(end_col)) => return .Some(.Some(Range { from: Point { row: r, col: x }, to: Point { row: r, col: end_col } }))
                 .Some(.None) => {}
                 .None => return .None
@@ -825,21 +827,157 @@ priv fn Term.find_line_slow(t: Term, r0: u64, r1: u64, want: [u32], exact: bool,
     .None
 }
 
+/// Boyer-Moore-Horspool backward search on a simple (non-wrapped, non-complex) row slice.
+@inline
+@overflow(wrap)
+priv fn find_row_bmh_back(cells: [u64], r: u64, want: [u32], exact: bool, bmh: [u8], w0_shift: u64, non_ascii_shift: u64, want_space: bool, from: Point, first_pass: bool) -> Option<Range> {
+    let limit = cells.len()
+    let n = want.len()
+    if want_space {
+        while limit > 0 && cells[limit - 1] == 0 { limit -= 1 }
+    }
+    if limit < n { return .None }
+    let max_start = limit - n
+    if first_pass && r == from.row {
+        if from.col == 0 { return .None }
+        let cap_start = from.col - 1
+        if cap_start < max_start { max_start = cap_start }
+    }
+    let x = max_start
+    while true {
+        let cp = cells[x] & CP_MASK
+        let step: u64 = if cp < 128 { bmh[cp].to_u64() } else { non_ascii_shift }
+        if step == 0 {
+            let ok = true
+            let j: u64 = 1
+            while j < n {
+                let c = (cells[x + j] & CP_MASK).to_u32()
+                let got = if c == 0 { 32u32 } else if exact { c } else { fold(c) }
+                if got != want[j] { ok = false; break }
+                j += 1
+            }
+            if ok { return .Some(Range { from: Point { row: r, col: x }, to: Point { row: r, col: x + n - 1 } }) }
+            step = w0_shift
+        }
+        if x < step { break }
+        x -= step
+    }
+    .None
+}
+
+/// Boyer-Moore-Horspool forward search on a simple (non-wrapped, non-complex) row slice.
+@inline
+@overflow(wrap)
+priv fn find_row_bmh_fwd(cells: [u64], r: u64, want: [u32], exact: bool, bmh: [u8], wlast_shift: u64, non_ascii_shift: u64, want_space: bool, from: Point, first_pass: bool) -> Option<Range> {
+    let limit = cells.len()
+    let n = want.len()
+    if want_space {
+        while limit > 0 && cells[limit - 1] == 0 { limit -= 1 }
+    }
+    if limit < n { return .None }
+    let x: u64 = if first_pass && r == from.row { from.col + 1 } else { 0 }
+    let max_start = limit - n
+    let last_off = n - 1
+    while x <= max_start {
+        let cp = cells[x + last_off] & CP_MASK
+        let step: u64 = if cp < 128 { bmh[cp].to_u64() } else { non_ascii_shift }
+        if step == 0 {
+            let ok = true
+            let j: u64 = 0
+            while j < last_off {
+                let c = (cells[x + j] & CP_MASK).to_u32()
+                let got = if c == 0 { 32u32 } else if exact { c } else { fold(c) }
+                if got != want[j] { ok = false; break }
+                j += 1
+            }
+            if ok { return .Some(Range { from: Point { row: r, col: x }, to: Point { row: r, col: x + last_off } }) }
+            step = wlast_shift
+        }
+        x += step
+    }
+    .None
+}
+
 /// Find `query` before or after `from`, spanning wrapped lines and grapheme clusters.
 /// Case-insensitive when `query` has no uppercase letter.
+@overflow(wrap)
 pub fn Term.find(t: Term, query: str, from: Point, back: bool) -> Option<Range> {
     let want: Vec<u32> = []
     let exact = false
     for c in query.chars() { let u: u32 = c + 0; if u >= 'A' && u <= 'Z' { exact = true }; want.push(u) }
     if want.is_empty() || t.grid.count == 0 { return .None }
+    let want_space = false
     if !exact {
-        for i in 0..want.len() { want[i] = fold(want[i]) }
+        for i in 0..want.len() {
+            let f = fold(want[i])
+            if f == 32 { want_space = true }
+            want[i] = f
+        }
+    } else {
+        for i in 0..want.len() { if want[i] == 32 { want_space = true } }
     }
     let w0 = want[0]
+    let n = want.len()
     let fold_bit: u64 = if !exact && w0 >= 'a' && w0 <= 'z' { 32u64 } else { 0u64 }
+
+    // Build Boyer-Moore-Horspool ASCII skip table once per `find` for O(len / n) scanning on simple rows.
+    let use_bmh = n >= 2 && n <= 255 && (if back { w0 < 128 } else { want[n - 1] < 128 })
+    let bmh: [u8; 128] = [0u8; 128]
+    let key_shift: u64 = n
+    let non_ascii_shift: u64 = n
+    if use_bmh {
+        let def = n.to_u8()
+        for c in 0..128u64 { bmh[c] = def }
+        if back {
+            let j = n - 1
+            while j >= 1 {
+                let u = want[j]
+                if u < 128 {
+                    bmh[u.to_u64()] = j.to_u8()
+                    if !exact && u >= 'a' && u <= 'z' { bmh[(u - 32).to_u64()] = j.to_u8() }
+                    if u == 32 { bmh[0] = j.to_u8() }
+                } else {
+                    non_ascii_shift = j
+                }
+                j -= 1
+            }
+            key_shift = bmh[w0.to_u64()].to_u64()
+            bmh[w0.to_u64()] = 0
+            if !exact && w0 >= 'a' && w0 <= 'z' { bmh[(w0 - 32).to_u64()] = 0 }
+            if w0 == 32 { bmh[0] = 0 }
+        } else {
+            let last_off = n - 1
+            let j: u64 = 0
+            while j < last_off {
+                let d = last_off - j
+                let u = want[j]
+                if u < 128 {
+                    bmh[u.to_u64()] = d.to_u8()
+                    if !exact && u >= 'a' && u <= 'z' { bmh[(u - 32).to_u64()] = d.to_u8() }
+                    if u == 32 { bmh[0] = d.to_u8() }
+                } else {
+                    non_ascii_shift = d
+                }
+                j += 1
+            }
+            let wl = want[last_off]
+            key_shift = bmh[wl.to_u64()].to_u64()
+            bmh[wl.to_u64()] = 0
+            if !exact && wl >= 'a' && wl <= 'z' { bmh[(wl - 32).to_u64()] = 0 }
+            if wl == 32 { bmh[0] = 0 }
+        }
+    }
+
     let first = t.grid.dropped
-    let last = first + t.grid.count - 1
+    let count = t.grid.count
+    let last = first + count - 1
     let from_row = std.num.clamp(from.row, first, last)
+    let head = t.grid.head
+    let cap = t.grid.cap
+    let cols = t.cols
+    let order = t.grid.order.view_of()
+    let info = t.grid.info.view_of()
+    let all_cells = t.grid.cells.view_of()
 
     // Find logical line bounds `(start_r0, start_r1)` containing `from_row`.
     let start_r0 = from_row
@@ -854,11 +992,29 @@ pub fn Term.find(t: Term, query: str, from: Point, back: bool) -> Option<Range> 
     let first_pass = true
     while true {
         if r0 == r1 {
-            match t.find_row_direct(r0, want, exact, w0, fold_bit, from, first_pass, back) {
-                .Some(.Some(hit)) => return .Some(hit)
-                .Some(.None) => {}
-                .None => {
-                    if t.find_line_slow(r0, r1, want, exact, from, first_pass, back, mut cps, mut pts) is .Some(hit) { return .Some(hit) }
+            let idx = head + (r0 - first)
+            if idx >= cap { idx -= cap }
+            let slot = order[idx].to_u64()
+            let rinfo = info[slot]
+            let used = std.num.min(cols, rinfo.used.to_u64())
+            if used >= n {
+                let base = slot * cols
+                if use_bmh && (rinfo.flags & HAS_COMPLEX) == 0 {
+                    let bmh_view: [u8] = bmh[0..128]
+                    let hit = if back {
+                        find_row_bmh_back(all_cells[base..base + used], r0, want, exact, bmh_view, key_shift, non_ascii_shift, want_space, from, first_pass)
+                    } else {
+                        find_row_bmh_fwd(all_cells[base..base + used], r0, want, exact, bmh_view, key_shift, non_ascii_shift, want_space, from, first_pass)
+                    }
+                    if hit is .Some(h) { return .Some(h) }
+                } else {
+                    match find_row_slice(all_cells[base..base + used], cols, r0, want, exact, w0, fold_bit, from, first_pass, back) {
+                        .Some(.Some(hit)) => return .Some(hit)
+                        .Some(.None) => {}
+                        .None => {
+                            if t.find_line_slow(r0, r1, want, exact, from, first_pass, back, mut cps, mut pts) is .Some(hit) { return .Some(hit) }
+                        }
+                    }
                 }
             }
         } else {
@@ -869,11 +1025,21 @@ pub fn Term.find(t: Term, query: str, from: Point, back: bool) -> Option<Range> 
         if back {
             r1 = if r0 == first { last } else { r0 - 1 }
             r0 = r1
-            while r0 > first && t.wraps(r0 - 1) { r0 -= 1 }
+            while r0 > first {
+                let pidx = head + (r0 - 1 - first)
+                if pidx >= cap { pidx -= cap }
+                if (info[order[pidx].to_u64()].flags & WRAPPED) == 0 { break }
+                r0 -= 1
+            }
         } else {
             r0 = if r1 == last { first } else { r1 + 1 }
             r1 = r0
-            while r1 < last && t.wraps(r1) { r1 += 1 }
+            while r1 < last {
+                let pidx = head + (r1 - first)
+                if pidx >= cap { pidx -= cap }
+                if (info[order[pidx].to_u64()].flags & WRAPPED) == 0 { break }
+                r1 += 1
+            }
         }
     }
     .None

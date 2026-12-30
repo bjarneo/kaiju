@@ -12,6 +12,18 @@ priv const MOST_PARAMS: u64 = 32
 /// A longer string has no effect. Images are the only strings that become this large.
 priv const MOST_TEXT: u64 = 67_108_864
 
+/// 64-byte cache-line-aligned direct-mapped raw-SGR-bytes -> (sid, pen, blank) entry.
+@derive(Copy)
+priv struct SgrEntry {
+    raw: [u8; 32] = [0; 32]
+    pen: u64 = 0
+    blank: u64 = 0
+    gen: u32 = 0
+    prev_sid: u32 = 0
+    sid: u32 = 0
+    len: u8 = 0
+}
+
 pub struct Parser {
     state: u8 = 0
     params: [u32; 32] = [0; 32]
@@ -29,9 +41,11 @@ pub struct Parser {
     need: u8 = 0
     cp: u32 = 0
     least: u32 = 0
+    pub sgr_gen: u32 = 1
+    sgr_cache: Vec<SgrEntry>
 }
 
-pub fn Parser.new() -> Parser { Parser { text: std.bytes.Bytes.new() } }
+pub fn Parser.new() -> Parser { Parser { text: std.bytes.Bytes.new(), sgr_cache: Vec.filled(256, SgrEntry {}) } }
 
 /// The length of the printable ASCII that starts at `from`.
 @inline
@@ -54,6 +68,227 @@ pub fn Term.feed(mut t: Term, d: [u8]) {
     while at < d.len() { at += t.feed_some(d[at..]); t.images.job = .None }
 }
 
+/// Hash 1..31 SGR parameter bytes + previous style ID into a 256-slot direct-mapped cache index.
+@inline
+@overflow(wrap)
+priv fn sgr_cache_slot(d: [u8], pstart: u64, k: u64, cur_sid: u32) -> u64 {
+    let b0 = d[pstart].to_u64()
+    let b1 = d[pstart + k - 1].to_u64()
+    let b2 = d[pstart + (k >> 1)].to_u64()
+    let b3 = d[pstart + (k >> 2)].to_u64()
+    let b4 = d[pstart + k - 1 - (k >> 2)].to_u64()
+    let key = (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24) | (b4 << 32) | (k << 40)) ^ (cur_sid.to_u64() << 48)
+    (key.wrapping_mul(0x9e3779b97f4a7c15) >> 56) & 255
+}
+
+/// Pure leaf styled-line kernel: zero `Term` aliasing, hoisted `row` slice, AVX2 32-byte SGR scan & cache compare,
+/// and 8-cell ASCII widening. Status: 0 = break, 1 = EOL (`\r\n`), 2 = SGR cache miss, 3 = wrapped at `cols`.
+@inline(never)
+@overflow(wrap)
+priv fn write_styled_row(
+    mut row: [u64], d: [u8], from: u64, x_in: u64,
+    pen_in: u64, cur_sid_in: u32, blank_in: u64,
+    gen: u32, cache: [SgrEntry]
+) -> (u64, u64, u64, u32, u64, u32, bool, bool, u8, u64, u64) {
+    let i = from
+    let n = d.len()
+    let cols = row.len()
+    let x = x_in
+    let pen = pen_in
+    let cur_sid = cur_sid_in
+    let blank = blank_in
+    let last_ch: u32 = 0
+    let style_dirty = false
+    let dirty_row = false
+    let splat_m = std.simd.u8x32.splat('m')
+    while i < n {
+        let b = d[i]
+        if (b - 32) < 95 {
+            if x >= cols { return (i, x, pen, cur_sid, blank, last_ch, style_dirty, dirty_row, 0u8, 0, 0) }
+            let room = cols - x
+            let run: u64 = 0
+            if i + 32 <= n {
+                let v = std.simd.u8x32.load_slice(d, i)
+                let bad = std.simd.boolx32.bitmask(std.simd.u8x32.in_range(v, 32, 126)) ^ 0xffffffff
+                if bad != 0 {
+                    run = std.num.min(bad.trailing_zeros().to_u64(), room)
+                } else {
+                    run = std.num.min(32u64, room)
+                    while run < room && i + run + 32 <= n {
+                        let v2 = std.simd.u8x32.load_slice(d, i + run)
+                        let bad2 = std.simd.boolx32.bitmask(std.simd.u8x32.in_range(v2, 32, 126)) ^ 0xffffffff
+                        if bad2 != 0 { run = std.num.min(run + bad2.trailing_zeros().to_u64(), room); break }
+                        run = std.num.min(run + 32, room)
+                    }
+                    while run < room && i + run < n && (d[i + run] - 32) < 95 { run += 1 }
+                }
+            } else {
+                while run < room && i + run < n && (d[i + run] - 32) < 95 { run += 1 }
+            }
+            let k: u64 = 0
+            while k + 8 <= run {
+                row[x + k] = pen | d[i + k].to_u64()
+                row[x + k + 1] = pen | d[i + k + 1].to_u64()
+                row[x + k + 2] = pen | d[i + k + 2].to_u64()
+                row[x + k + 3] = pen | d[i + k + 3].to_u64()
+                row[x + k + 4] = pen | d[i + k + 4].to_u64()
+                row[x + k + 5] = pen | d[i + k + 5].to_u64()
+                row[x + k + 6] = pen | d[i + k + 6].to_u64()
+                row[x + k + 7] = pen | d[i + k + 7].to_u64()
+                k += 8
+            }
+            while k < run {
+                row[x + k] = pen | d[i + k].to_u64()
+                k += 1
+            }
+            x += run
+            i += run
+            last_ch = d[i - 1].to_u32()
+            dirty_row = true
+            if x == cols { return (i, x, pen, cur_sid, blank, last_ch, style_dirty, dirty_row, 3u8, 0, 0) }
+        } else if b == 27 && i + 2 < n && d[i + 1] == '[' {
+            let c2 = d[i + 2]
+            if c2 == 'm' {
+                pen = 0; cur_sid = 0; blank = 0; style_dirty = true
+                i += 3
+                continue
+            }
+            if c2 == '0' && i + 3 < n && d[i + 3] == 'm' {
+                pen = 0; cur_sid = 0; blank = 0; style_dirty = true
+                i += 4
+                continue
+            }
+            let pstart = i + 2
+            if pstart + 32 <= n {
+                let v = std.simd.u8x32.load_slice(d, pstart)
+                let m_mask = std.simd.boolx32.bitmask(v == splat_m)
+                if m_mask != 0 {
+                    let k = m_mask.trailing_zeros().to_u64()
+                    let ok_mask = std.simd.boolx32.bitmask(std.simd.u8x32.in_range(v, '0', ';'))
+                    let low_mask: u32 = (1u32 << k.to_u32()) - 1
+                    if (ok_mask & low_mask) == low_mask {
+                        let cslot = sgr_cache_slot(d, pstart, k, cur_sid)
+                        if cache[cslot].gen == gen && cache[cslot].prev_sid == cur_sid && cache[cslot].len.to_u64() == k {
+                            let ev = std.simd.u8x32.load_slice(cache[cslot].raw[0..32], 0)
+                            let eq_mask = std.simd.boolx32.bitmask(v == ev)
+                            if (eq_mask & low_mask) == low_mask {
+                                cur_sid = cache[cslot].sid
+                                pen = cache[cslot].pen
+                                blank = cache[cslot].blank
+                                style_dirty = true
+                                i = pstart + k + 1
+                                continue
+                            }
+                        }
+                        return (i, x, pen, cur_sid, blank, last_ch, style_dirty, dirty_row, 2u8, k, cslot)
+                    }
+                }
+            }
+            return (i, x, pen, cur_sid, blank, last_ch, style_dirty, dirty_row, 0u8, 0, 0)
+        } else if b == 13 && i + 1 < n && d[i + 1] == 10 && blank == 0 {
+            return (i + 2, x, pen, cur_sid, blank, last_ch, style_dirty, dirty_row, 1u8, 0, 0)
+        } else {
+            return (i, x, pen, cur_sid, blank, last_ch, style_dirty, dirty_row, 0u8, 0, 0)
+        }
+    }
+    (i, x, pen, cur_sid, blank, last_ch, style_dirty, dirty_row, 0u8, 0, 0)
+}
+
+/// Cold out-of-line SGR cache miss handler: parses once via `fast_csi` and populates the 256-slot AVX2 SGR cache.
+@cold
+priv fn Term.styled_sgr_miss(mut t: Term, d: [u8], pstart: u64, k: u64, cslot: u64, cur_sid: u32, pen: u64, blank: u64, style_dirty: bool) -> (u64, u32, u64, u64, bool) {
+    if style_dirty {
+        t.cur.style = t.styles.list[cur_sid.to_u64()]
+        t.cur.pen = pen
+        t.blank = blank
+    }
+    let next_i = t.fast_csi(d, pstart)
+    if t.p.state != GROUND { return (next_i, cur_sid, pen, blank, false) }
+    let new_pen = t.cur.pen
+    let new_sid = ((new_pen >> STYLE_SHIFT) & STYLE_MASK).to_u32()
+    let new_blank = t.blank
+    let raw: [u8; 32] = [0; 32]
+    for j in 0..k { raw[j] = d[pstart + j] }
+    t.p.sgr_cache[cslot] = SgrEntry { raw, pen: new_pen, blank: new_blank, gen: t.p.sgr_gen, prev_sid: cur_sid, sid: new_sid, len: k.to_u8() }
+    (next_i, new_sid, new_pen, new_blank, true)
+}
+
+/// Fast path: write multi-line styled ASCII streams (`ESC[...m` + ASCII + `\r\n`) scrolling on a clean bottom row.
+@overflow(wrap)
+priv fn Term.write_styled_lines(mut t: Term, d: [u8], from: u64) -> u64 {
+    let i = from
+    let n = d.len()
+    let cols = t.cols
+    let x = t.cur.x
+    let pen = t.cur.pen
+    let cur_sid = ((pen >> STYLE_SHIFT) & STYLE_MASK).to_u32()
+    let blank = t.blank
+    let gen = t.p.sgr_gen
+    let slot = t.grid.line(t.cur.y)
+    let stale_used: u64 = 0
+    let is_fresh = false
+    let base = slot * cols
+    let last_ch: u32 = 0
+    let dirty_row = false
+    let style_dirty = false
+    while i < n {
+        let (ni, nx, npen, nsid, nblank, nch, sdirty, rdirty, status, miss_k, miss_slot) =
+            write_styled_row(mut t.grid.cells.slice_mut(base, base + cols), d, i, x, pen, cur_sid, blank, gen, t.p.sgr_cache.view_of())
+        i = ni; x = nx; pen = npen; cur_sid = nsid; blank = nblank
+        if nch != 0 { last_ch = nch }
+        if sdirty { style_dirty = true }
+        if rdirty { dirty_row = true }
+        if status == 1 {
+            if is_fresh && stale_used > x { std.slice.fill(mut t.grid.cells.slice_mut(base + x, base + stale_used), 0u64) }
+            t.grid.clock += 1
+            t.grid.info[slot].gen = t.grid.clock
+            t.grid.info[slot].used = x.to_u32()
+            if is_fresh { t.grid.info[slot].flags = 0 }
+            x = 0
+            if t.grid.count == t.grid.cap && t.grid.cap < t.grid.max { t.grid.grow_pub() }
+            if t.grid.count < t.grid.cap {
+                t.grid.count += 1
+            } else {
+                t.grid.head += 1
+                if t.grid.head == t.grid.cap { t.grid.head = 0 }
+                t.grid.dropped += 1
+            }
+            slot = t.grid.slot(t.grid.count - 1)
+            stale_used = t.grid.info[slot].used.to_u64()
+            is_fresh = true
+            base = slot * cols
+            dirty_row = true
+            continue
+        }
+        if status == 2 {
+            let (mi, msid, mpen, mblank, ok) = t.styled_sgr_miss(d, i + 2, miss_k, miss_slot, cur_sid, pen, blank, style_dirty)
+            i = mi; cur_sid = msid; pen = mpen; blank = mblank; style_dirty = false
+            if !ok { break }
+            continue
+        }
+        if status == 3 {
+            t.cur.x = cols - 1
+            t.cur.wrap = true
+        }
+        break
+    }
+    if style_dirty {
+        t.cur.style = t.styles.list[cur_sid.to_u64()]
+        t.cur.pen = pen
+        t.blank = blank
+    }
+    if !t.cur.wrap { t.cur.x = x }
+    if dirty_row {
+        if is_fresh && stale_used > x { std.slice.fill(mut t.grid.cells.slice_mut(base + x, base + stale_used), 0u64) }
+        t.grid.clock += 1
+        t.grid.info[slot].gen = t.grid.clock
+        t.grid.info[slot].used = x.to_u32()
+        if is_fresh { t.grid.info[slot].flags = 0 }
+    }
+    if last_ch != 0 { t.last = last_ch }
+    i
+}
+
 /// Read output until the end, or until a picture needs a file or a PNG decoder. Return the number of bytes that are done.
 pub fn Term.feed_some(mut t: Term, d: [u8]) -> u64 {
     if t.styles.list.len() > t.sweep_at || t.clusters.list.len() > 100000 || t.links.list.len() > 60000 { t.sweep() }
@@ -69,7 +304,7 @@ pub fn Term.feed_some(mut t: Term, d: [u8]) -> u64 {
                 let b = d[i]
                 if b >= 32 && b < 127 {
                     let run = ascii_run(d, i)
-                    // Fast path: full `\r\n`-terminated ASCII lines scrolling on a clean bottom row (reuses `run` without re-scanning).
+                    // Fast path: full `\r\n`-terminated ASCII lines scrolling on a clean bottom row.
                     if i + run + 1 < n && d[i + run] == 13 && d[i + run + 1] == 10 && run < t.cols && t.single_shift == 0 && t.cur.x == 0 && !t.cur.wrap && t.cur.sets[t.cur.gl] == 'B' && !t.modes.insert && t.left == 0 && t.right + 1 == t.cols && t.top == 0 && t.bottom + 1 == t.rows && t.cur.y == t.bottom && t.view == 0 && t.blank == 0 && t.grid.max > t.grid.rows && t.grid.info[t.grid.line(t.cur.y)].used == 0 {
                         let (next, last_ch) = t.grid.write_ascii_lines(d, i, t.cur.pen)
                         if next > i {
@@ -82,6 +317,11 @@ pub fn Term.feed_some(mut t: Term, d: [u8]) -> u64 {
                     i += run
                 } else if b == 27 {
                     if i + 2 < n && d[i + 1] == '[' {
+                        // Fast path: multi-line styled ASCII + SGR streams on clean bottom row.
+                        if t.single_shift == 0 && t.cur.x == 0 && !t.cur.wrap && t.cur.sets[t.cur.gl] == 'B' && !t.modes.insert && t.left == 0 && t.right + 1 == t.cols && t.top == 0 && t.bottom + 1 == t.rows && t.cur.y == t.bottom && t.view == 0 && t.grid.max > t.grid.rows && t.cur.link == 0 && !t.cur.protect && d[i + 2] != '?' && d[i + 2] != '>' && t.grid.info[t.grid.line(t.cur.y)].used == 0 {
+                            let next = t.write_styled_lines(d, i)
+                            if next > i { i = next; continue }
+                        }
                         let c2 = d[i + 2]
                         if c2 == 'm' {
                             t.cur.style = Style {}
@@ -161,39 +401,42 @@ pub fn Term.feed_some(mut t: Term, d: [u8]) -> u64 {
     i
 }
 
-/// Fast-path a contiguous run of UTF-8 text (including interleaved ASCII, CJK, Hangul, box/block,
-/// standalone emoji, and cached ZWJ/skin-tone/flag clusters) in one tight row loop.
-priv fn Term.utf8_run(mut t: Term, d: [u8], from: u64) -> u64 {
+@inline
+@overflow(wrap)
+priv fn lookup_attach_slices(trans_key: [u64], trans_val: [u32], base_key: u64, cp: u32) -> u64 {
+    let k = (base_key << 21) | cp.to_u64()
+    let slot = (k.wrapping_mul(0x9e3779b97f4a7c15) >> 53) & 2047
+    if trans_key[slot] == k { trans_val[slot].to_u64() } else { 0 }
+}
+
+/// Pure leaf UTF-8 row writer: zero `Term` aliasing and register-friendly hot loop for CJK/Kana/Hangul/octants/emoji/clusters.
+/// Returns `(next_i, next_x, last_cp, dirty_row, touched_x, row_complex, status)`
+/// where status: 0 = break, 1 = EOL (`\r\n`), 2 = wrapped at `end`.
+@inline(never)
+@overflow(wrap)
+priv fn utf8_write_row(
+    mut row: [u64], d: [u8], from: u64, x_in: u64, end: u64, pen: u64,
+    ascii_ok: bool, can_scroll: bool, clean_tail: bool,
+    prev_zwj_in: bool, prev_regional_in: bool,
+    trans_key: [u64], trans_val: [u32]
+) -> (u64, u64, u32, bool, bool, bool, u8) {
     let i = from
     let n = d.len()
-    let cols = t.cols
-    let slot = t.grid.line(t.cur.y)
-    let base = slot * cols
-    let row = t.grid.cells.slice_mut(base, base + cols)
-    let end = if t.cur.x > t.right { cols } else { t.right + 1 }
-    let pen = t.cur.pen
-    let x = t.cur.x
-    let ascii_ok = t.cur.sets[t.cur.gl] == 'B'
+    let cols = row.len()
+    let x = x_in
     let touched_x = false
     let dirty_row = false
+    let row_complex = false
     let last_cp: u32 = 0
-    let prev_used = t.grid.info[slot].used.to_u64()
-    let clean_tail = prev_used <= x
-    // Check once whether the cell immediately before `x` is a ZWJ sequence or unpaired regional indicator.
-    let prev_zwj = false
-    let prev_regional = false
-    if x > 0 {
-        let px = if row[x - 1] & TAIL != 0 && x > 1 { x - 2 } else { x - 1 }
-        let pc = row[px]
-        if pc & CLUSTER != 0 {
-            prev_zwj = t.clusters.list[pc & CP_MASK].ends_with("\u{200d}")
-        } else if pc & CP_MASK != 0 {
-            prev_regional = (width_class(cell_cp(pc)) & W_REGIONAL) != 0
-        }
-    }
+    let prev_zwj = prev_zwj_in
+    let prev_regional = prev_regional_in
+    let prev_emoji = false
     while i < n {
         let a = d[i].to_u32()
         if a < 128 {
+            if a == 13 && i + 1 < n && d[i + 1] == 10 && can_scroll {
+                return (i + 2, x, last_cp, dirty_row, touched_x, row_complex, 1u8)
+            }
             if !ascii_ok || a < 32 || a == 127 || x >= end { break }
             if !touched_x {
                 if !clean_tail && x > 0 && x < cols && row[x] & TAIL != 0 {
@@ -201,14 +444,29 @@ priv fn Term.utf8_run(mut t: Term, d: [u8], from: u64) -> u64 {
                 }
                 touched_x = true
             }
-            row[x] = pen | a.to_u64()
+            while i + 4 <= n && x + 4 < end {
+                let b0 = d[i]; let b1 = d[i + 1]; let b2 = d[i + 2]; let b3 = d[i + 3]
+                if ((b0 - 32) | (b1 - 32) | (b2 - 32) | (b3 - 32)) >= 95 { break }
+                row[x] = pen | b0.to_u64()
+                row[x + 1] = pen | b1.to_u64()
+                row[x + 2] = pen | b2.to_u64()
+                row[x + 3] = pen | b3.to_u64()
+                x += 4
+                i += 4
+            }
+            while i < n && x < end {
+                let ch = d[i]
+                if (ch - 32) >= 95 { break }
+                row[x] = pen | ch.to_u64()
+                x += 1
+                i += 1
+            }
             dirty_row = true
-            x += 1
-            i += 1
-            last_cp = a
+            last_cp = d[i - 1].to_u32()
             prev_zwj = false
             prev_regional = false
-            if x == end { t.cur.x = end - 1; t.cur.wrap = true; break }
+            prev_emoji = false
+            if x == end { return (i, x, last_cp, dirty_row, touched_x, row_complex, 2u8) }
             continue
         }
         let cp: u32 = 0
@@ -235,8 +493,10 @@ priv fn Term.utf8_run(mut t: Term, d: [u8], from: u64) -> u64 {
         } else {
             break
         }
-        let class: u8 = if cp < 0x300 || (cp >= 0x2500 && cp <= 0x259f) { 1u8 }
-            else if cp >= 0x4e00 && cp <= 0x9fff { 2u8 }
+        let class: u8 = if cp < 0x300 || (cp >= 0x2500 && cp <= 0x259f) || (cp >= 0x1cd00 && cp <= 0x1cde5) || (cp >= 0x1fb00 && cp <= 0x1fb9b) { 1u8 }
+            else if (cp >= 0x4e00 && cp <= 0x9fff) || (cp >= 0x3041 && cp <= 0x3096) || (cp >= 0x30a0 && cp <= 0x30ff) || (cp >= 0xac00 && cp <= 0xd7a3) { 2u8 }
+            else if cp == 0x200d { 0u8 }
+            else if cp >= 0x1f3fb && cp <= 0x1f3ff { 2u8 | W_MODIFIER }
             else { width_class(cp) }
         if class == 1 {
             if x >= end { break }
@@ -253,7 +513,8 @@ priv fn Term.utf8_run(mut t: Term, d: [u8], from: u64) -> u64 {
             last_cp = cp
             prev_zwj = false
             prev_regional = false
-            if x == end { t.cur.x = end - 1; t.cur.wrap = true; break }
+            prev_emoji = false
+            if x == end { return (i, x, last_cp, dirty_row, touched_x, row_complex, 2u8) }
         } else if class == 2 || ((class & 3) == 2 && (class & (W_MODIFIER | W_REGIONAL)) == 0 && !prev_zwj) {
             if x + 2 > end { break }
             if !touched_x {
@@ -264,48 +525,56 @@ priv fn Term.utf8_run(mut t: Term, d: [u8], from: u64) -> u64 {
             }
             row[x] = pen | cp.to_u64() | WIDE
             row[x + 1] = pen | TAIL
+            row_complex = true
             dirty_row = true
             x += 2
             i += step
             last_cp = cp
             prev_zwj = false
             prev_regional = false
-            if x == end { t.cur.x = end - 1; t.cur.wrap = true; break }
+            prev_emoji = (class & W_EMOJI) != 0
+            if x == end { return (i, x, last_cp, dirty_row, touched_x, row_complex, 2u8) }
         } else if (class & 3) == 0 {
             if cp == 0xfe0f || x == 0 { break }
             let px = if row[x - 1] & TAIL != 0 && x > 1 { x - 2 } else { x - 1 }
             let pc = row[px]
             if pc & CP_MASK == 0 { break }
-            let id = t.clusters.lookup_attach(pc & (CLUSTER | CP_MASK), cp)
+            let id = lookup_attach_slices(trans_key, trans_val, pc & (CLUSTER | CP_MASK), cp)
             if id == 0 { break }
             row[px] = (pc & (std.u64.MAX ^ CP_MASK)) | CLUSTER | id
+            row_complex = true
             dirty_row = true
             i += step
             prev_zwj = cp == 0x200d
             prev_regional = false
+            prev_emoji = false
         } else if (class & W_MODIFIER) != 0 {
             if x == 0 { break }
             let px = if row[x - 1] & TAIL != 0 && x > 1 { x - 2 } else { x - 1 }
             let pc = row[px]
-            if pc & CLUSTER == 0 && (pc & CP_MASK == 0 || (width_class(cell_cp(pc)) & W_EMOJI) == 0) { break }
-            let id = t.clusters.lookup_attach(pc & (CLUSTER | CP_MASK), cp)
+            if !prev_emoji && pc & CLUSTER == 0 && (pc & CP_MASK == 0 || (width_class(cell_cp(pc)) & W_EMOJI) == 0) { break }
+            let id = lookup_attach_slices(trans_key, trans_val, pc & (CLUSTER | CP_MASK), cp)
             if id == 0 { break }
             row[px] = (pc & (std.u64.MAX ^ CP_MASK)) | CLUSTER | id
+            row_complex = true
             dirty_row = true
             i += step
             prev_zwj = false
             prev_regional = false
+            prev_emoji = false
         } else if (class & W_REGIONAL) != 0 {
             if prev_regional {
                 let px = if row[x - 1] & TAIL != 0 && x > 1 { x - 2 } else { x - 1 }
                 let pc = row[px]
-                let id = t.clusters.lookup_attach(pc & (CLUSTER | CP_MASK), cp)
+                let id = lookup_attach_slices(trans_key, trans_val, pc & (CLUSTER | CP_MASK), cp)
                 if id == 0 { break }
                 row[px] = (pc & (std.u64.MAX ^ CP_MASK)) | CLUSTER | id
+                row_complex = true
                 dirty_row = true
                 i += step
                 prev_zwj = false
                 prev_regional = false
+                prev_emoji = false
             } else {
                 if x + 2 > end { break }
                 if !touched_x {
@@ -316,40 +585,131 @@ priv fn Term.utf8_run(mut t: Term, d: [u8], from: u64) -> u64 {
                 }
                 row[x] = pen | cp.to_u64() | WIDE
                 row[x + 1] = pen | TAIL
+                row_complex = true
                 dirty_row = true
                 x += 2
                 i += step
                 last_cp = cp
                 prev_zwj = false
                 prev_regional = true
-                if x == end { t.cur.x = end - 1; t.cur.wrap = true; break }
+                prev_emoji = false
+                if x == end { return (i, x, last_cp, dirty_row, touched_x, row_complex, 2u8) }
             }
         } else if prev_zwj && (class & W_EMOJI) != 0 {
             let px = if row[x - 1] & TAIL != 0 && x > 1 { x - 2 } else { x - 1 }
             let pc = row[px]
-            let id = t.clusters.lookup_attach(pc & (CLUSTER | CP_MASK), cp)
+            let id = lookup_attach_slices(trans_key, trans_val, pc & (CLUSTER | CP_MASK), cp)
             if id == 0 { break }
             row[px] = (pc & (std.u64.MAX ^ CP_MASK)) | CLUSTER | id
+            row_complex = true
             dirty_row = true
             i += step
             prev_zwj = false
             prev_regional = false
+            prev_emoji = true
         } else {
             break
         }
     }
-    if dirty_row {
-        if touched_x {
-            if !clean_tail && x < cols && row[x] & TAIL != 0 {
-                row[x] &= STYLE_MASK << STYLE_SHIFT
-            }
-            if !t.cur.wrap { t.cur.x = x }
-            if x > prev_used { t.grid.info[slot].used = x.to_u32() }
+    (i, x, last_cp, dirty_row, touched_x, row_complex, 0u8)
+}
+
+/// Fast-path contiguous UTF-8 text (including interleaved ASCII, CJK, Kana, Hangul, box/block,
+/// octants, legacy computing, standalone emoji, cached ZWJ/skin-tone/flag clusters, and in-place `\r\n` scrolling).
+@overflow(wrap)
+priv fn Term.utf8_run(mut t: Term, d: [u8], from: u64) -> u64 {
+    let i = from
+    let n = d.len()
+    let cols = t.cols
+    let slot = t.grid.line(t.cur.y)
+    let base = slot * cols
+    let end = if t.cur.x > t.right { cols } else { t.right + 1 }
+    let pen = t.cur.pen
+    let x = t.cur.x
+    let ascii_ok = t.cur.sets[t.cur.gl] == 'B'
+    let can_scroll = t.left == 0 && t.right + 1 == cols && t.top == 0 && t.bottom + 1 == t.rows && t.cur.y == t.bottom && t.view == 0 && t.blank == 0 && t.grid.max > t.grid.rows
+    let live_used = t.grid.info[slot].used.to_u64()
+    let stale_used: u64 = 0
+    let is_fresh = false
+    let clean_tail = live_used <= x
+    let last_cp: u32 = 0
+    let prev_zwj = false
+    let prev_regional = false
+    if x > 0 {
+        let px = if t.grid.cells[base + x - 1] & TAIL != 0 && x > 1 { x - 2 } else { x - 1 }
+        let pc = t.grid.cells[base + px]
+        if pc & CLUSTER != 0 {
+            prev_zwj = t.clusters.list[pc & CP_MASK].ends_with("\u{200d}")
+        } else if pc & CP_MASK != 0 {
+            prev_regional = (width_class(cell_cp(pc)) & W_REGIONAL) != 0
         }
-        if last_cp != 0 { t.last = last_cp }
-        t.grid.clock += 1
-        t.grid.info[slot].gen = t.grid.clock
     }
+    while i < n {
+        let (ni, nx, ncp, rdirty, rtouched, rcomplex, status) =
+            utf8_write_row(mut t.grid.cells.slice_mut(base, base + cols), d, i, x, end, pen, ascii_ok, can_scroll, clean_tail, prev_zwj, prev_regional, t.clusters.trans_key.view_of(), t.clusters.trans_val.view_of())
+        i = ni; x = nx
+        if ncp != 0 { last_cp = ncp }
+        if status == 1 {
+            if is_fresh {
+                if stale_used > x { std.slice.fill(mut t.grid.cells.slice_mut(base + x, base + stale_used), 0u64) }
+                t.grid.clock += 1
+                t.grid.info[slot].gen = t.grid.clock
+                t.grid.info[slot].used = x.to_u32()
+                t.grid.info[slot].flags = if rcomplex { HAS_COMPLEX } else { 0 }
+            } else if rdirty {
+                if rtouched && !clean_tail && x < cols && t.grid.cells[base + x] & TAIL != 0 {
+                    t.grid.cells[base + x] &= STYLE_MASK << STYLE_SHIFT
+                }
+                t.grid.clock += 1
+                t.grid.info[slot].gen = t.grid.clock
+                if x > live_used { t.grid.info[slot].used = x.to_u32() }
+                if rcomplex { t.grid.info[slot].flags |= HAS_COMPLEX }
+            }
+            x = 0
+            prev_zwj = false
+            prev_regional = false
+            if t.grid.count == t.grid.cap && t.grid.cap < t.grid.max { t.grid.grow_pub() }
+            if t.grid.count < t.grid.cap {
+                t.grid.count += 1
+            } else {
+                t.grid.head += 1
+                if t.grid.head == t.grid.cap { t.grid.head = 0 }
+                t.grid.dropped += 1
+            }
+            slot = t.grid.slot(t.grid.count - 1)
+            stale_used = t.grid.info[slot].used.to_u64()
+            live_used = 0
+            is_fresh = true
+            clean_tail = true
+            base = slot * cols
+            continue
+        }
+        if status == 2 {
+            t.cur.x = end - 1
+            t.cur.wrap = true
+        }
+        if is_fresh {
+            if stale_used > x { std.slice.fill(mut t.grid.cells.slice_mut(base + x, base + stale_used), 0u64) }
+            if !t.cur.wrap { t.cur.x = x }
+            t.grid.info[slot].used = x.to_u32()
+            t.grid.info[slot].flags = if rcomplex { HAS_COMPLEX } else { 0 }
+            t.grid.clock += 1
+            t.grid.info[slot].gen = t.grid.clock
+        } else if rdirty {
+            if rtouched {
+                if !clean_tail && x < cols && t.grid.cells[base + x] & TAIL != 0 {
+                    t.grid.cells[base + x] &= STYLE_MASK << STYLE_SHIFT
+                }
+                if !t.cur.wrap { t.cur.x = x }
+                if x > live_used { t.grid.info[slot].used = x.to_u32() }
+            }
+            if rcomplex { t.grid.info[slot].flags |= HAS_COMPLEX }
+            t.grid.clock += 1
+            t.grid.info[slot].gen = t.grid.clock
+        }
+        break
+    }
+    if last_cp != 0 { t.last = last_cp }
     i
 }
 
@@ -979,12 +1339,15 @@ priv fn Term.copy_box(mut t: Term) {
         let slot = t.grid.line(ty + y)
         let n = std.num.min(w, t.cols - tx)
         t.split(slot, tx, tx + n)
+        let any_complex = false
         for x in 0..n {
             let c = held[y * w + x]
             // A half of a wide character at the edge of the box has no other half.
             if (x == 0 && c & TAIL != 0) || (x + 1 == n && c & WIDE != 0) { c = 0 }
+            if c & (CLUSTER | WIDE | TAIL | FILLER) != 0 { any_complex = true }
             t.grid.cells[slot * t.cols + tx + x] = c
         }
+        if any_complex { t.grid.info[slot].flags |= HAS_COMPLEX }
         t.grid.touch(slot)
     }
 }

@@ -125,8 +125,8 @@ pub struct Clusters {
     pub list: Vec<str>
     priv index: Map<str, u64>
     /// Direct-mapped `(base_key << 21 | cp) -> cluster_id` cache for O(1) cluster attachment.
-    priv trans_key: Vec<u64>
-    priv trans_val: Vec<u32>
+    pub trans_key: Vec<u64>
+    pub trans_val: Vec<u32>
 }
 
 pub fn Clusters.new() -> Clusters {

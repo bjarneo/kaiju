@@ -265,6 +265,7 @@ priv fn Term.osc66(mut t: Term, rest: [u8]) {
         let at = slot * t.cols + start_x
         t.grid.cells[at] = t.cur.pen | cp.to_u64() | WIDE
         t.grid.cells[at + 1] = t.cur.pen | TAIL
+        t.grid.info[slot].flags |= HAS_COMPLEX
         t.grid.touch(slot)
         let limit = if start_x > t.right { t.cols } else { t.right + 1 }
         if start_x + 2 == limit { t.cur.x = limit - 1; t.cur.wrap = true } else { t.cur.x = start_x + 2 }

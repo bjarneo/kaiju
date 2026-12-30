@@ -6,7 +6,20 @@ pub struct Canvas { pub w: u64, pub h: u64, pub a: Vec<u8> }
 
 pub fn Canvas.new(w: u64, h: u64) -> Canvas { Canvas { w, h, a: Vec.filled(w * h, 0u8) } }
 
+/// Fill an exact integer pixel box with alpha 255.
+@inline
+@overflow(wrap)
+priv fn Canvas.rect_solid(mut c: Canvas, ix0: u64, iy0: u64, ix1: u64, iy1: u64) {
+    if ix1 <= ix0 || iy1 <= iy0 { return }
+    let w = c.w
+    for y in iy0..iy1 {
+        let base = y * w
+        std.slice.fill(mut c.a.slice_mut(base + ix0, base + ix1), 255u8)
+    }
+}
+
 /// Fill a box. The edges can be parts of a pixel.
+@inline
 priv fn Canvas.rect(mut c: Canvas, x0: f32, y0: f32, x1: f32, y1: f32, alpha: f32) {
     let w = c.w.to_f32()
     let h = c.h.to_f32()
@@ -53,14 +66,57 @@ priv fn Canvas.add(mut c: Canvas, x: u64, y: u64, alpha: f32) {
 }
 
 /// Fill the pixels where `inside` is true. Each pixel has 16 samples.
+@inline(always)
+@overflow(wrap)
 priv fn Canvas.paint(mut c: Canvas, inside: (f32, f32) -> bool) {
+    let w = c.w
     for y in 0..c.h {
-        for x in 0..c.w {
+        let fy = y.to_f32()
+        let base = y * w
+        for x in 0..w {
+            let fx = x.to_f32()
             let n: u32 = 0
-            for s in 0..16u64 {
-                if inside(x.to_f32() + ((s % 4).to_f32() + 0.5) / 4.0, y.to_f32() + ((s / 4).to_f32() + 0.5) / 4.0) { n += 1 }
+            for sy in 0..4u32 {
+                let py = fy + (sy.to_f32() + 0.5) * 0.25
+                for sx in 0..4u32 {
+                    if inside(fx + (sx.to_f32() + 0.5) * 0.25, py) { n += 1 }
+                }
             }
-            if n > 0 { c.add(x, y, n.to_f32() / 16.0) }
+            if n > 0 {
+                let v = ((n * 255 + 8) >> 4).to_u8()
+                if v > c.a[base + x] { c.a[base + x] = v }
+            }
+        }
+    }
+}
+
+/// Fast 4-corner early-out painter for solid polygon/half-plane regions (single closure call site so `@inline(always)` eliminates indirect calls).
+@inline(always)
+@overflow(wrap)
+priv fn Canvas.paint_solid(mut c: Canvas, inside: (f32, f32) -> bool) {
+    let w = c.w
+    for y in 0..c.h {
+        let fy = y.to_f32()
+        let base = y * w
+        for x in 0..w {
+            let fx = x.to_f32()
+            let n: u32 = 0
+            let k: u32 = 0
+            while k < 20 {
+                let px = if k < 4 { fx + (k & 1).to_f32() } else { fx + (((k - 4) & 3).to_f32() + 0.5) * 0.25 }
+                let py = if k < 4 { fy + ((k >> 1) & 1).to_f32() } else { fy + (((k - 4) >> 2).to_f32() + 0.5) * 0.25 }
+                if inside(px, py) { n += 1 }
+                k += 1
+                if k == 4 {
+                    if n == 4 { c.a[base + x] = 255; n = 0; break }
+                    if n == 0 { break }
+                    n = 0
+                }
+            }
+            if n > 0 {
+                let v = ((n * 255 + 8) >> 4).to_u8()
+                if v > c.a[base + x] { c.a[base + x] = v }
+            }
         }
     }
 }
@@ -141,14 +197,14 @@ priv fn Canvas.octant(mut c: Canvas, idx: u32) {
     let fw = c.w.to_f32()
     let fh = c.h.to_f32()
     let bits = OCTANT_BITS[idx.to_u64()].to_u32()
-    let mx = std.f32.round(fw / 2.0)
-    let ys: [f32; 5] = [0.0, std.f32.round(fh * 0.25), std.f32.round(fh * 0.5), std.f32.round(fh * 0.75), fh]
+    let mx = std.f32.round(fw * 0.5).to_u64()
+    let ys: [u64; 5] = [0, std.f32.round(fh * 0.25).to_u64(), std.f32.round(fh * 0.5).to_u64(), std.f32.round(fh * 0.75).to_u64(), c.h]
     for i in 0..8u32 {
         if bits & (1u32 << i) == 0 { continue }
-        let row = (i / 2).to_u64()
-        let x0 = if i % 2 == 0 { 0.0 } else { mx }
-        let x1 = if i % 2 == 0 { mx } else { fw }
-        c.rect(x0, ys[row], x1, ys[row + 1], 1.0)
+        let row = (i >> 1).to_u64()
+        let x0 = if (i & 1) == 0 { 0 } else { mx }
+        let x1 = if (i & 1) == 0 { mx } else { c.w }
+        c.rect_solid(x0, ys[row], x1, ys[row + 1])
     }
 }
 
@@ -161,14 +217,14 @@ priv fn Canvas.legacy(mut c: Canvas, i: u32, solid_shades: bool) {
         let bits = i + 1
         if bits >= 21 { bits += 1 }
         if bits >= 42 { bits += 1 }
-        let mx = std.f32.round(fw / 2.0)
+        let mx = std.f32.round(fw * 0.5).to_u64()
+        let ys: [u64; 4] = [0, std.f32.round(fh / 3.0).to_u64(), std.f32.round(fh * 2.0 / 3.0).to_u64(), c.h]
         for k in 0..6u32 {
             if bits & (1u32 << k) != 0 {
-                let x0 = if k % 2 == 0 { 0.0 } else { mx }
-                let x1 = if k % 2 == 0 { mx } else { fw }
-                let y0 = std.f32.round((k / 2).to_f32() * fh / 3.0)
-                let y1 = std.f32.round((k / 2 + 1).to_f32() * fh / 3.0)
-                c.rect(x0, y0, x1, y1, 1.0)
+                let row = (k >> 1).to_u64()
+                let x0 = if (k & 1) == 0 { 0 } else { mx }
+                let x1 = if (k & 1) == 0 { mx } else { c.w }
+                c.rect_solid(x0, ys[row], x1, ys[row + 1])
             }
         }
         return
@@ -177,15 +233,16 @@ priv fn Canvas.legacy(mut c: Canvas, i: u32, solid_shades: bool) {
     if i <= 0x6f {
         // Group of 12 per quadrant (3C..47 lower-left, 47..51 lower-right, 52..5C upper-left, 5D..67 upper-right, 68..6F triangles).
         if i >= 0x68 {
+            let iw = 1.0 / fw; let ih = 1.0 / fh
             match i {
-                0x68 => c.paint { x, y => !(y / fh > x / fw && y / fh < 1.0 - x / fw) },
-                0x69 => c.paint { x, y => !(y / fh < x / fw && y / fh < 1.0 - x / fw) },
-                0x6a => c.paint { x, y => !(y / fh < x / fw && y / fh > 1.0 - x / fw) },
-                0x6b => c.paint { x, y => !(y / fh > x / fw && y / fh > 1.0 - x / fw) },
-                0x6c => c.paint { x, y => y / fh > x / fw && y / fh < 1.0 - x / fw },
-                0x6d => c.paint { x, y => y / fh < x / fw && y / fh < 1.0 - x / fw },
-                0x6e => c.paint { x, y => y / fh < x / fw && y / fh > 1.0 - x / fw },
-                _ => c.paint { x, y => y / fh > x / fw && y / fh > 1.0 - x / fw },
+                0x68 => c.paint_solid { x, y => { let ux = x * iw; let uy = y * ih; !(uy > ux && uy < 1.0 - ux) } },
+                0x69 => c.paint_solid { x, y => { let ux = x * iw; let uy = y * ih; !(uy < ux && uy < 1.0 - ux) } },
+                0x6a => c.paint_solid { x, y => { let ux = x * iw; let uy = y * ih; !(uy < ux && uy > 1.0 - ux) } },
+                0x6b => c.paint_solid { x, y => { let ux = x * iw; let uy = y * ih; !(uy > ux && uy > 1.0 - ux) } },
+                0x6c => c.paint_solid { x, y => { let ux = x * iw; let uy = y * ih; uy > ux && uy < 1.0 - ux } },
+                0x6d => c.paint_solid { x, y => { let ux = x * iw; let uy = y * ih; uy < ux && uy < 1.0 - ux } },
+                0x6e => c.paint_solid { x, y => { let ux = x * iw; let uy = y * ih; uy < ux && uy > 1.0 - ux } },
+                _ => c.paint_solid { x, y => { let ux = x * iw; let uy = y * ih; uy > ux && uy > 1.0 - ux } },
             }
             return
         }
@@ -198,9 +255,10 @@ priv fn Canvas.legacy(mut c: Canvas, i: u32, solid_shades: bool) {
             (0.0, 0.0, 1.0, 0.333), (0.5, 0.0, 1.0, 1.0), (0.5, 0.0, 1.0, 0.667)
         ]
         let (ax, ay, bx, by) = pts[k.to_u64()]
-        c.paint { x, y => {
-            let ux = x / fw
-            let uy = y / fh
+        let iw = 1.0 / fw; let ih = 1.0 / fh
+        c.paint_solid { x, y => {
+            let ux = x * iw
+            let uy = y * ih
             let (px, py) = match q {
                 0 => (ux, uy),
                 1 => (1.0 - ux, uy),
@@ -275,10 +333,58 @@ priv fn Canvas.legacy(mut c: Canvas, i: u32, solid_shades: bool) {
                 }
             }
         }
-        0x98 => { let iw = 1.0 / fw; let ih = 1.0 / fh; c.paint { x, y => (((x * iw + y * ih) * 4.0).to_i64() & 1) == 0 } }
-        0x99 => { let iw = 1.0 / fw; let ih = 1.0 / fh; c.paint { x, y => (((1.0 - x * iw + y * ih) * 4.0).to_i64() & 1) == 0 } }
-        0x9a => { let iw = 1.0 / fw; let ih = 1.0 / fh; c.paint { x, y => { let ux = x * iw; let uy = y * ih; (uy < ux && uy < 1.0 - ux) || (uy > ux && uy > 1.0 - ux) } } }
-        0x9b => { let iw = 1.0 / fw; let ih = 1.0 / fh; c.paint { x, y => { let ux = x * iw; let uy = y * ih; (uy > ux && uy < 1.0 - ux) || (uy < ux && uy > 1.0 - ux) } } }
+        0x98 => {
+            let sw = 4.0 / fw; let sh = 4.0 / fh
+            let w = c.w
+            for y in 0..c.h {
+                let fy = y.to_f32() * sh
+                let base = y * w
+                for x in 0..w {
+                    let t0 = x.to_f32() * sw + fy
+                    let b0 = t0.to_i64()
+                    let b1 = (t0 + sw + sh).to_i64()
+                    if b0 == b1 {
+                        if (b0 & 1) == 0 { c.a[base + x] = 255 }
+                        continue
+                    }
+                    let n: u32 = 0
+                    for sy in 0..4u32 {
+                        let ty = fy + (sy.to_f32() + 0.5) * 0.25 * sh
+                        for sx in 0..4u32 {
+                            if (((x.to_f32() + (sx.to_f32() + 0.5) * 0.25) * sw + ty).to_i64() & 1) == 0 { n += 1 }
+                        }
+                    }
+                    if n > 0 { c.a[base + x] = ((n * 255 + 8) >> 4).to_u8() }
+                }
+            }
+        }
+        0x99 => {
+            let sw = 4.0 / fw; let sh = 4.0 / fh
+            let w = c.w
+            for y in 0..c.h {
+                let fy = 4.0 + y.to_f32() * sh
+                let base = y * w
+                for x in 0..w {
+                    let fx0 = x.to_f32() * sw
+                    let lo = (fy - (fx0 + sw)).to_i64()
+                    let hi = (fy + sh - fx0).to_i64()
+                    if lo == hi {
+                        if (lo & 1) == 0 { c.a[base + x] = 255 }
+                        continue
+                    }
+                    let n: u32 = 0
+                    for sy in 0..4u32 {
+                        let ty = fy + (sy.to_f32() + 0.5) * 0.25 * sh
+                        for sx in 0..4u32 {
+                            if ((ty - (x.to_f32() + (sx.to_f32() + 0.5) * 0.25) * sw).to_i64() & 1) == 0 { n += 1 }
+                        }
+                    }
+                    if n > 0 { c.a[base + x] = ((n * 255 + 8) >> 4).to_u8() }
+                }
+            }
+        }
+        0x9a => { let iw = 1.0 / fw; let ih = 1.0 / fh; c.paint_solid { x, y => { let ux = x * iw; let uy = y * ih; (uy < ux && uy < 1.0 - ux) || (uy > ux && uy > 1.0 - ux) } } }
+        0x9b => { let iw = 1.0 / fw; let ih = 1.0 / fh; c.paint_solid { x, y => { let ux = x * iw; let uy = y * ih; (uy > ux && uy < 1.0 - ux) || (uy < ux && uy > 1.0 - ux) } } }
         _ => {}
     }
 }

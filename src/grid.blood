@@ -17,6 +17,8 @@ pub const PROMPT: u8 = 2
 pub const OUTPUT: u8 = 4
 /// The output of a command ends on this row (OSC 133 D).
 pub const OUTPUT_END: u8 = 8
+/// The row may contain a grapheme cluster, wide cell, tail, or filler.
+pub const HAS_COMPLEX: u8 = 16
 
 @derive(Copy)
 pub struct RowInfo {
@@ -187,6 +189,10 @@ pub fn Grid.write_ascii_lines(mut g: Grid, d: [u8], from: u64, pen: u64) -> (u64
     (i, last_ch)
 }
 
+@cold
+pub fn Grid.grow_pub(mut g: Grid) { g.grow() }
+
+@cold
 priv fn Grid.grow(mut g: Grid) {
     let cap = std.num.min(g.cap * 2, g.max)
     let order = Vec.with_capacity<u32>(cap)
@@ -332,6 +338,7 @@ pub fn used_len(cells: [u64]) -> u64 {
 
 /// Make a grid with a new size and wrap the text again. `marks` holds logical positions, and they move with the text.
 /// The first mark is the cursor. The empty rows below it do not count as text.
+@overflow(wrap)
 pub fn Grid.reflow(g: Grid, cols: u64, rows: u64, history: u64, mut marks: Vec<Mark>) -> Grid {
     let est = std.num.max(g.count, rows + SPARE_ROWS)
     let to = Grid.new_cap(cols, rows, history, est)
@@ -345,44 +352,141 @@ pub fn Grid.reflow(g: Grid, cols: u64, rows: u64, history: u64, mut marks: Vec<M
     // For each mark in the current line: its offset in the line.
     let offsets: Vec<u64> = Vec.filled(marks.len(), std.u64.MAX)
     let done: Vec<bool> = Vec.filled(marks.len(), false)
+    let min_mark_row: u64 = std.u64.MAX
+    for i in 0..marks.len() { if marks[i].row < min_mark_row { min_mark_row = marks[i].row } }
     let row: u64 = 0
     while row < last {
         let first = row
         let first_slot = g.slot(row)
         let first_flags = g.info[first_slot].flags
         let flags = first_flags & (PROMPT | OUTPUT | OUTPUT_END)
-        // Fast path: an unwrapped row whose used text already fits in the new width copies directly.
+        let has_mark_here = row >= min_mark_row
+        // Fast path 1: unwrapped row -> direct copy (n <= cols) or zero-intermediate-buffer shrink-wrap (n > cols).
         if (first_flags & WRAPPED) == 0 && cols >= 2 {
             let cells = g.row(first_slot)
             let bound = std.num.min(g.cols, g.info[first_slot].used.to_u64())
-            let n = used_len(cells[0..bound])
-            for i in 0..marks.len() {
-                if marks[i].row == row && !done[i] && i == 0 && marks[i].col > n { n = std.num.min(marks[i].col, g.cols) }
+            let n = if bound > 0 && cells[bound - 1] != 0 { bound } else { used_len(cells[0..bound]) }
+            if has_mark_here {
+                for i in 0..marks.len() {
+                    if marks[i].row == row && !done[i] && i == 0 && marks[i].col > n { n = std.num.min(marks[i].col, g.cols) }
+                }
             }
             if n <= cols {
                 if first <= old_top { new_top = to.dropped + to.count }
                 let (dst, old_used) = to.alloc_row()
-                to.info[dst].flags = flags
+                to.info[dst].flags = flags | (first_flags & HAS_COMPLEX)
                 to.info[dst].used = n.to_u32()
                 let base = dst * cols
                 if n > 0 { let _ = std.slice.copy_from(mut to.cells.slice_mut(base, base + n), cells[0..n]) }
                 if old_used > n { std.slice.fill(mut to.cells.slice_mut(base + n, base + old_used), 0u64) }
-                for m in 0..marks.len() {
-                    if marks[m].row == row && !done[m] {
-                        marks[m] = Mark { row: to.dropped + to.count - 1, col: std.num.min(marks[m].col, cols) }
-                        done[m] = true
+                if has_mark_here {
+                    for m in 0..marks.len() {
+                        if marks[m].row == row && !done[m] {
+                            marks[m] = Mark { row: to.dropped + to.count - 1, col: std.num.min(marks[m].col, cols) }
+                            done[m] = true
+                        }
                     }
                 }
                 row += 1
                 continue
             }
+            // Fast shrink-wrap path for unwrapped non-wide row (`n > cols`, e.g. 120 -> 50): slice-copy chunks straight into `to.cells`!
+            if !has_mark_here {
+                let no_wide = (first_flags & HAS_COMPLEX) == 0
+                if !no_wide {
+                    let wide_bits: u64 = 0
+                    for c in cells[0..n] { wide_bits |= c }
+                    no_wide = (wide_bits & WIDE) == 0
+                }
+                if no_wide {
+                    if first <= old_top { new_top = to.dropped + to.count }
+                    let cflag = first_flags & HAS_COMPLEX
+                    let ci: u64 = 0
+                    let start = true
+                    while ci < n {
+                        let (dst, old_used) = to.alloc_row()
+                        if start { to.info[dst].flags = flags | cflag; start = false }
+                        else { to.info[dst].flags = cflag }
+                        let chunk = std.num.min(cols, n - ci)
+                        let base = dst * cols
+                        let _ = std.slice.copy_from(mut to.cells.slice_mut(base, base + chunk), cells[ci..ci + chunk])
+                        if old_used > chunk { std.slice.fill(mut to.cells.slice_mut(base + chunk, base + old_used), 0u64) }
+                        to.info[dst].used = chunk.to_u32()
+                        ci += chunk
+                        if ci < n { to.info[dst].flags |= WRAPPED }
+                    }
+                    row += 1
+                    continue
+                }
+            }
+        }
+        // Fast path 2: wrapped non-complex rows with no marks -> stream directly from `g.cells` into `to.cells` (zero `line` double-copy)!
+        if (first_flags & WRAPPED) != 0 && (first_flags & HAS_COMPLEX) == 0 && !has_mark_here && cols >= 2 {
+            let end_row = row
+            let any_complex: u8 = 0
+            while end_row + 1 < last && (g.info[g.slot(end_row)].flags & WRAPPED) != 0 {
+                end_row += 1
+                any_complex |= g.info[g.slot(end_row)].flags & HAS_COMPLEX
+            }
+            if any_complex == 0 && end_row < min_mark_row {
+                if first <= old_top { new_top = to.dropped + to.count }
+                let dst: u64 = 0
+                let dst_old: u64 = 0
+                let dst_open = false
+                let dst_x: u64 = 0
+                let start = true
+                let src_r = first
+                while src_r <= end_row {
+                    let s = g.slot(src_r)
+                    let scells = g.row(s)
+                    let sn = if src_r < end_row {
+                        g.cols
+                    } else {
+                        let b = std.num.min(g.cols, g.info[s].used.to_u64())
+                        if b > 0 && scells[b - 1] != 0 { b } else { used_len(scells[0..b]) }
+                    }
+                    let si: u64 = 0
+                    while si < sn {
+                        if !dst_open {
+                            let (ndst, nold) = to.alloc_row()
+                            dst = ndst; dst_old = nold; dst_x = 0; dst_open = true
+                            if start { to.info[dst].flags = flags; start = false }
+                        } else if dst_x == cols {
+                            to.info[dst].used = cols.to_u32()
+                            to.info[dst].flags |= WRAPPED
+                            let (ndst, nold) = to.alloc_row()
+                            dst = ndst; dst_old = nold; dst_x = 0
+                        }
+                        let take = std.num.min(cols - dst_x, sn - si)
+                        let base = dst * cols
+                        let _ = std.slice.copy_from(mut to.cells.slice_mut(base + dst_x, base + dst_x + take), scells[si..si + take])
+                        dst_x += take
+                        si += take
+                    }
+                    src_r += 1
+                }
+                if !dst_open {
+                    let (ndst, nold) = to.alloc_row()
+                    to.info[ndst].flags = flags
+                    if nold > 0 { std.slice.fill(mut to.cells.slice_mut(ndst * cols, ndst * cols + nold), 0u64) }
+                    to.info[ndst].used = 0
+                } else {
+                    if dst_old > dst_x { std.slice.fill(mut to.cells.slice_mut(dst * cols + dst_x, dst * cols + dst_old), 0u64) }
+                    to.info[dst].used = dst_x.to_u32()
+                }
+                row = end_row + 1
+                continue
+            }
         }
         line.clear()
         let has_wide = false
+        let has_complex = (first_flags & HAS_COMPLEX) != 0
         while true {
             let slot = g.slot(row)
             let cells = g.row(slot)
-            let wraps = g.info[slot].flags & WRAPPED != 0 && row + 1 < last
+            let sflags = g.info[slot].flags
+            if (sflags & HAS_COMPLEX) != 0 { has_complex = true }
+            let wraps = sflags & WRAPPED != 0 && row + 1 < last
             let bound = std.num.min(g.cols, g.info[slot].used.to_u64())
             let n = if wraps { g.cols } else { used_len(cells[0..bound]) }
             if wraps && cells[n - 1] & FILLER != 0 { n -= 1 }
@@ -405,11 +509,13 @@ pub fn Grid.reflow(g: Grid, cols: u64, rows: u64, history: u64, mut marks: Vec<M
         }
         if first <= old_top { new_top = to.dropped + to.count }
         let line_len = line.len()
+        let cflag: u8 = if has_complex || has_wide { HAS_COMPLEX } else { 0 }
         let i: u64 = 0
         let start = true
         while true {
             let (slot, old_used) = to.alloc_row()
-            if start { to.info[slot].flags = flags; start = false }
+            if start { to.info[slot].flags = flags | cflag; start = false }
+            else { to.info[slot].flags = cflag }
             let base = slot * cols
             let from = i
             let x: u64 = 0
@@ -476,6 +582,7 @@ pub fn Grid.crop(g: Grid, cols: u64, rows: u64, shift: u64) -> Grid {
             let base = slot * cols
             for x in 0..n { to.cells[base + x] = g.cells[from * g.cols + x] }
             if to.cells[base + n - 1] & WIDE != 0 { to.cells[base + n - 1] = 0 }
+            to.info[slot].flags |= g.info[from].flags & HAS_COMPLEX
         }
         to.touch(slot)
     }

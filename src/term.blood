@@ -314,6 +314,8 @@ pub fn Term.sweep(mut t: Term) {
     t.saved_other.link = links[t.saved_other.link].to_u64()
     t.last_bg = 0
     t.last_bg_blank = 0
+    t.p.sgr_gen = t.p.sgr_gen.wrapping_add(1)
+    if t.p.sgr_gen == 0 { t.p.sgr_gen = 1 }
     t.renew_pen()
     t.sweep_at = std.num.max(16384, t.styles.list.len() * 2)
 }
@@ -668,6 +670,7 @@ priv fn Term.attach(mut t: Term, cp: u32) -> bool {
     }
     t.grid.cells[at] = (c & (std.u64.MAX ^ CP_MASK)) | CLUSTER | id
     let slot = t.grid.line(t.cur.y)
+    t.grid.info[slot].flags |= HAS_COMPLEX
     t.grid.touch(slot)
     // An emoji selector makes a narrow symbol wide (unless grapheme-width-method is wcswidth).
     let widen = t.grapheme_width != .WcsWidth && c & WIDE == 0 && (
@@ -726,6 +729,7 @@ pub fn Term.print(mut t: Term, cp: u32) {
         let slot = t.grid.line(t.cur.y)
         t.split(slot, t.cur.x, t.cur.x + 1)
         t.grid.cells[slot * t.cols + t.cur.x] = t.blank | FILLER
+        t.grid.info[slot].flags |= HAS_COMPLEX
         t.grid.touch(slot)
         t.next_row()
         end = t.edge_right() + 1
@@ -739,6 +743,7 @@ pub fn Term.print(mut t: Term, cp: u32) {
     if w == 2 {
         t.grid.cells[at] = t.cur.pen | cp.to_u64() | WIDE
         t.grid.cells[at + 1] = t.cur.pen | TAIL
+        t.grid.info[slot].flags |= HAS_COMPLEX
     } else {
         t.grid.cells[at] = t.cur.pen | cp.to_u64()
     }
