@@ -774,24 +774,6 @@ float water(vec2 p, float dry) {
     h = max(h, running(p / 34.0, 3.0) * mix(0.55, 1.0, dry));
     return max(h, running(p / 21.0 + 17.0, 11.0) * 0.8 * dry);
 }
-// The lights of a city that are out of focus.
-vec3 city(vec2 p) {
-    vec3 sum = vec3(0.0);
-    for (int i = 0; i < 3; i++) {
-        float size = 92.0 - 24.0 * float(i);
-        vec2 q = p / size + vec2(iTime * 0.006 * float(i + 1), float(i) * 7.3);
-        vec2 id = floor(q), f = fract(q) - 0.5;
-        float a = random(id + float(i) * 3.0);
-        if (a < 0.60) continue;
-        float b = random(id * 1.9 + 5.0);
-        float r = 0.20 + 0.16 * b;
-        float d = length(f - (vec2(b, a) - 0.5) * 0.24);
-        float disk = smoothstep(r, r - 0.035, d) * (0.62 + 0.38 * smoothstep(r * 0.5, r, d));
-        vec3 tone = a < 0.80 ? vec3(1.0, 0.56, 0.22) : a < 0.88 ? iPalette[1] : a < 0.95 ? iPalette[6] : iPalette[5];
-        sum += tone * disk * (0.40 + 0.6 * b);
-    }
-    return sum * smoothstep(1.05, 0.10, p.y * iUnit / iResolution.y);
-}
 vec4 look(vec2 at) {
     vec2 p = at / iUnit;
     float dry = exp(-texture(iGlow, at / iResolution).a * 38.0);
@@ -808,9 +790,8 @@ vec4 look(vec2 at) {
     vec3 color = f.rgb + glow(uv) * 0.32;
     if (f.a < 0.998) {
         float wet = smoothstep(0.02, 0.12, h);
-        vec3 far = city(p + move * 6.0) * mix(0.085, 0.42, wet) + vec3(0.010, 0.014, 0.022);
-        far *= mix(0.6, 1.0, iFocus) * exp(-light(texture(iGlow, uv).rgb) * mix(4.0, 0.5, wet));
-        color += (b.rgb + far * iOpacity) * (1.0 - f.a);
+        vec3 tint = vec3(0.010, 0.014, 0.022) * mix(0.6, 1.0, iFocus) * exp(-light(texture(iGlow, uv).rgb) * mix(4.0, 0.5, wet));
+        color += (b.rgb + tint * iOpacity) * (1.0 - f.a);
     }
     if (h > 0.001) {
         // The light comes from the upper left.

@@ -136,7 +136,7 @@ pub fn start_server(base_start: Start, sock_path: str, inherited_fd: i32, print_
     let event = Event {}
     let default_dark = base_cfg.initial_color_theme != "light"
 
-    for dir in [config_folder(paths), "${paths.config_dir}/shaders", paths.omarchy.clone(), "${paths.home}/.config/fontconfig"] { Sys.watch(dir) }
+    for dir in [config_folder(paths), "${paths.config_dir}/shaders", "${paths.config_dir}/layouts", paths.omarchy.clone(), "${paths.home}/.config/fontconfig"] { Sys.watch(dir) }
 
     while true {
         let now = Sys.now()

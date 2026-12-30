@@ -8,7 +8,8 @@ Usage:
   kaiju --server[=PATH|FD] [options]
   kaiju client [options] [-- program arguments...]
   kaiju ctl [--socket=PATH] [--json] <command> [options]
-  kaiju shader [list | next | previous | NAME]
+  kaiju shader [list | next | previous | NAME | new NAME [--shadertoy]]
+  kaiju layout [list | next | previous | none | NAME | new NAME]
   kaiju background [list | next | none | omarchy | FILE]
   kaiju opacity NUMBER
   kaiju set KEY VALUE
@@ -132,6 +133,7 @@ priv fn read_line(args: [str]) -> Result<Line, str> {
         }
         if !arg.starts_with("--") { line.words.push(arg); continue }
         if arg == "--log-colorize" { line.log_color = 1; continue }
+        if arg == "--shadertoy" || arg == "--ghostty" { line.words.push("shadertoy"); continue }
         let at = arg.find("=") ?? arg.len()
         let key = arg[2..at].clone()
         let value = if at < arg.len() { arg[at + 1..].clone() } else if i < args.len() { i += 1; args[i - 1].clone() } else { return .Err("`$arg` needs a value") }
@@ -236,13 +238,108 @@ priv fn client_command(args: [str]) -> u8 needs { Sys, std.sys.Env, std.sys.Stdi
     run_client(sock, req)
 }
 
-/// Do a command such as `kaiju shader next`. Return a message, or `.None` when the words are not a command.
+priv const SHADER_TEMPLATE_KAIJU: str = "// @kaiju note: Custom Kaiju shader
+// @kaiju fps: 30
+// @kaiju glow: true
+// @kaiju wide: false
+// @kaiju fade: false
+// @kaiju glyphs: false
+// @kaiju tube: false
+// @kaiju curve: 0 0
+//
+// Available helpers & uniforms:
+//   front(uv), back(uv), scene(uv), glow(uv), wide(uv), grain(at), noise(p), random(p), tube(p, most, corner)
+//   iFront, iBack, iGlow, iWide, iFade, iGlyphs, iResolution, iTime, iOpen, iFocus, iUnit,
+//   iCursor, iCursorBefore, iCursorAge, iCursorColor, iBackgroundColor, iForegroundColor, iAccent,
+//   iPalette[16], iOpacity, iPower (glow, curve, lines, noise).
+
+vec4 look(vec2 at) {
+    vec2 uv = at / iResolution;
+    vec4 base = scene(uv);
+    vec3 tint = glow(uv) * 0.25 + iAccent * (0.04 + 0.02 * sin(iTime * 2.0)) * (1.0 - base.a);
+    return vec4(base.rgb + tint, base.a);
+}
+"
+
+priv const SHADER_TEMPLATE_SHADERTOY: str = "// @kaiju note: Custom Shadertoy / Ghostty shader
+// @kaiju fps: 60
+//
+// Available uniforms:
+//   iChannel0, iResolution, iTime, iTimeDelta, iFrame, iFocus, iOpacity,
+//   iCurrentCursor, iPreviousCursor, iCurrentCursorColor, iPreviousCursorColor, iTimeCursorChange,
+//   iBackgroundColor, iForegroundColor, iCursorColor, iPalette[256].
+
+void mainImage(out vec4 fragColor, in vec2 fragCoord) {
+    vec2 uv = fragCoord / iResolution.xy;
+    uv.x += sin(uv.y * 24.0 + iTime * 2.5) * 0.0015;
+    fragColor = texture(iChannel0, uv);
+}
+"
+
+priv const LAYOUT_TEMPLATE: str = "# Custom Kaiju layout.
+# Activate with `kaiju layout <name>`, `kaiju --layout=<name>`, or ctrl+shift+l.
+#
+# Option A: arbitrary nested splits (`*` marks the primary/focused pane):
+note = Editor on the left, shell and logs stacked on the right
+splits = cols(*65, 35: rows(60, 40))
+overflow = last
+#
+# Option B: simple columns or rows (comment out `splits` above to use these):
+# direction = columns
+# sizes = 20 60 20
+# order = 2 1 3
+# overflow = last
+# panes = 3
+"
+
+priv fn valid_custom_name(name: str) -> bool {
+    if name.is_empty() || name == "none" || name == "list" || name == "next" || name == "previous" || name == "new" { return false }
+    if name.contains("/") || name.contains("\\") || name.contains("..") { return false }
+    true
+}
+
+/// Do a command such as `kaiju shader next` or `kaiju layout new dev`. Return a message, or `.None` when the words are not a command.
 priv fn command(line: Line) -> Option<Result<str, str>> needs { std.sys.Fs, std.sys.Env } {
     if line.words.is_empty() { return .None }
     let paths = Paths.new(line.start.config)
     let cfg = load_config(paths, line.start)
     let verb = line.words[0].clone()
     let what = if line.words.len() > 1 { line.words[1].clone() } else { "list" }
+    if verb == "shader" && what == "new" {
+        if line.words.len() < 3 { return .Some(.Err("Give a shader name, such as `kaiju shader new wave`")) }
+        let name = line.words[2].clone()
+        if !valid_custom_name(name) { return .Some(.Err("`$name` is not a valid shader name")) }
+        let shadertoy = line.words.len() > 3 && (line.words[3] == "shadertoy" || line.words[3] == "ghostty")
+        for (k, _) in line.start.settings { if k == "shadertoy" || k == "ghostty" { shadertoy = true } }
+        let dir = "${paths.config_dir}/shaders"
+        let path = "$dir/$name.glsl"
+        if read_file(path) is .Some(_) { return .Some(.Err("`$path` already exists")) }
+        let body = if shadertoy { SHADER_TEMPLATE_SHADERTOY } else { SHADER_TEMPLATE_KAIJU }
+        let raw: [u8] = body
+        try {
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.Fs.write(path, raw.to_vec())?
+        } catch {
+            std.sys.IoError { .. } => return .Some(.Err("Kaiju cannot write `$path`"))
+        }
+        return .Some(.Ok("Created $path\nRun `kaiju shader $name` or press ctrl+shift+s to use it.\n"))
+    }
+    if verb == "layout" && what == "new" {
+        if line.words.len() < 3 { return .Some(.Err("Give a layout name, such as `kaiju layout new dev`")) }
+        let name = line.words[2].clone()
+        if !valid_custom_name(name) { return .Some(.Err("`$name` is not a valid layout name")) }
+        let dir = "${paths.config_dir}/layouts"
+        let path = "$dir/$name.conf"
+        if read_file(path) is .Some(_) { return .Some(.Err("`$path` already exists")) }
+        let raw: [u8] = LAYOUT_TEMPLATE
+        try {
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.Fs.write(path, raw.to_vec())?
+        } catch {
+            std.sys.IoError { .. } => return .Some(.Err("Kaiju cannot write `$path`"))
+        }
+        return .Some(.Ok("Created $path\nRun `kaiju layout $name` or press ctrl+shift+l to use it.\n"))
+    }
     let key = ""
     let now = ""
     let names: Vec<str> = []
@@ -252,6 +349,12 @@ priv fn command(line: Line) -> Option<Result<str, str>> needs { std.sys.Fs, std.
             key = "shader"
             now = cfg.shader.clone()
             for look in load_looks(paths, cfg) { names.push(look.name.clone()); notes.push(look.note.clone()) }
+        }
+        "layout" => {
+            key = "layout"
+            now = cfg.layout.clone()
+            names.push("none"); notes.push("One pane")
+            for p in cfg.all_presets() { names.push(p.name.clone()); notes.push(p.note.clone()) }
         }
         "background" => {
             key = "background-image"
@@ -286,6 +389,10 @@ priv fn command(line: Line) -> Option<Result<str, str>> needs { std.sys.Fs, std.
         let known = what.contains("/")
         for name in names { if name == what { known = true } }
         if !known { return .Some(.Err("There is no shader `$what`. Run `kaiju shader list`")) }
+    } else if verb == "layout" {
+        let known = what == "none"
+        for name in names { if name == what { known = true } }
+        if !known { return .Some(.Err("There is no layout `$what`. Run `kaiju layout list`")) }
     } else if verb == "background" && what != "none" && what != "omarchy" {
         what = try {
             let resolved = std.sys.Fs.resolve(what)?
@@ -293,8 +400,9 @@ priv fn command(line: Line) -> Option<Result<str, str>> needs { std.sys.Fs, std.
             resolved
         } catch { std.sys.IoError { .. } => return .Some(.Err("There is no file `$what`")) }
     }
-    let trial = Config.new()
+    let trial = cfg.clone()
     if !trial.set(key, what) { return .Some(.Err("`$key = $what` is not valid")) }
+    if key == "layout" && what != "none" && trial.preset(what) is .None { return .Some(.Err("`$key = $what` is not a known layout")) }
     if !save_setting(paths, key, what) { return .Some(.Err("Kaiju cannot write ${paths.config}")) }
     .Some(.Ok("$key = $what\n"))
 }

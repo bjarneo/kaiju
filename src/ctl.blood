@@ -370,7 +370,7 @@ priv fn App.ctl_get_text(a: App, req: CtlRequest) -> str {
 }
 
 priv fn App.ctl_new_tab(mut a: App, req: CtlRequest) -> str needs { Host } {
-    if !req.layout.is_empty() && req.layout != "none" && preset(req.layout) is .None {
+    if !req.layout.is_empty() && req.layout != "none" && a.cfg.preset(req.layout) is .None {
         return ctl_err("There is no layout `${req.layout}`")
     }
     let folder = if req.cwd.is_empty() { a.folder() } else { expand(a.paths, req.cwd) }
@@ -440,7 +440,7 @@ priv fn App.ctl_layout(mut a: App, req: CtlRequest) -> str needs { Host, std.sys
     let name = req.value.clone()
     if name == "next" { a.act(.NextLayout(1)); return ctl_ok(a.panes[a.at].id, a.tab + 1, if a.tabs[a.tab].plan is .Some(p) { p.name.clone() } else { "none" }) }
     if name == "previous" { a.act(.NextLayout(-1)); return ctl_ok(a.panes[a.at].id, a.tab + 1, if a.tabs[a.tab].plan is .Some(p) { p.name.clone() } else { "none" }) }
-    let .Some(p) = preset(name) else { return ctl_err("There is no layout `$name`") }
+    let .Some(p) = a.cfg.preset(name) else { return ctl_err("There is no layout `$name`") }
     a.show_all()
     let next = a.tabs[a.tab].clone()
     next.use_plan(p, a.last_id + 1, req.fill)

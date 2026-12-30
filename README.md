@@ -50,6 +50,8 @@ Kaiju starts without a shader. To choose one, press `ctrl+shift+s`. You can also
 
 ```sh
 kaiju shader kaiju
+kaiju shader new wave      # create ~/.config/kaiju/shaders/wave.glsl
+kaiju layout new ide       # create ~/.config/kaiju/layouts/ide.conf
 kaiju background next
 kaiju opacity 0.8
 ```

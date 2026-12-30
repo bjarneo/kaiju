@@ -52,7 +52,35 @@ kaiju shader matrix
 kaiju shader next
 ```
 
-To add your own shader, put a `.glsl` or `.frag` file with a `mainImage` function in `~/.config/kaiju/shaders`. Kaiju supports `iResolution`, `iTime` and `iChannel0`. The `ghostty.frag` file of the Kaiju theme runs without a change.
+### Writing your own shaders
+
+Drop any `.glsl` or `.frag` file into `~/.config/kaiju/shaders/` (or scaffold one with `kaiju shader new mylook` or `kaiju shader new mylook --shadertoy`). Open windows watch `~/.config/kaiju/shaders/` and reload live whenever you save. Naming a file after a built-in shader (such as `rain.glsl`) overrides that built-in cleanly.
+
+Kaiju supports **two** shader styles:
+
+1. **Ghostty / Shadertoy (`mainImage`)**: write `void mainImage(out vec4 fragColor, in vec2 fragCoord)` using `iChannel0`, `iResolution`, `iTime`, `iTimeDelta`, `iFrame`, `iFocus`, `iCurrentCursor`, `iPreviousCursor`, `iCurrentCursorColor`, `iPreviousCursorColor`, `iTimeCursorChange`, `iBackgroundColor`, `iForegroundColor`, `iCursorColor`, `iPalette[256]`, and `iOpacity`. Any leading `#version` or `precision` lines are stripped automatically so Ghostty/Shadertoy files run without edits.
+2. **Native Kaiju (`look`)**: write `vec4 look(vec2 at)` with full access to Kaiju's multi-pass textures (`iFront`, `iBack`, `iGlow`, `iWide`, `iFade`, `iGlyphs`), helpers (`front(uv)`, `back(uv)`, `scene(uv)`, `glow(uv)`, `wide(uv)`, `tube(p, most, corner)`, `grain(at)`, `noise(p)`, `random(p)`), and theme uniforms (`iAccent`, `iUnit`, `iPower`, `iPalette[16]`).
+
+You can optionally configure shader passes, frame rate, and curved-glass mouse hit-testing with `// @kaiju` comments at the top of the file:
+
+```glsl
+// @kaiju note: Warm amber CRT with slow phosphor fade
+// @kaiju fps: 30
+// @kaiju curve: 6.0 6.0
+// @kaiju tube: true
+// @kaiju glow: true
+// @kaiju wide: true
+// @kaiju fade: true
+// @kaiju glyphs: false
+
+vec4 look(vec2 at) {
+    vec2 uv = at / iResolution;
+    vec4 base = scene(uv);
+    return vec4(base.rgb + glow(uv) * 0.35, base.a);
+}
+```
+
+Shaders that do not reference `iTime`, `iFrame`, `iOpen`, or `iCursorAge` automatically default to `fps: 0` (zero idle GPU usage).
 
 ## Panes
 
@@ -101,6 +129,40 @@ kaiju --layout=main -e nvim
 ```
 
 `pane-gap = 8` sets the space between the panes.
+
+### Custom predefined layouts
+
+Define your own layouts either as `[layout:<name>]` sections in `~/.config/kaiju/config` or as standalone files in `~/.config/kaiju/layouts/<name>.conf` (or scaffold one with `kaiju layout new dev`). Open windows watch `~/.config/kaiju/layouts/` and reload live on save; every custom layout automatically appears with a miniature diagram in `ctrl+shift+l`, `kaiju layout list`, `kaiju --layout=<name>`, and `kaiju ctl layout <name>`. Naming a custom layout after a built-in (such as `[layout:main]`) overrides that built-in cleanly.
+
+Two definition styles are supported:
+
+1. **Nested split trees (`splits`)** — arbitrary nested `cols(...)` and `rows(...)` containers with relative weights (`weight: rows(...)`) and an optional `*` marking the primary/focused pane:
+
+```ini
+# ~/.config/kaiju/layouts/ide.conf (or [layout:ide] in ~/.config/kaiju/config)
+note = Editor left, build and logs stacked on the right
+splits = cols(*65, 35: rows(60, 40))
+overflow = last
+```
+
+2. **Columns or rows (`direction`, `sizes`, `order`, `overflow`, `panes`)** — simple proportional columns/rows (auto-normalized to 100 %; `order` uses 1-based slot numbers, or defaults to widest slot first):
+
+```ini
+[layout:ultrawide]
+note = Wide center with sidebars
+direction = columns
+sizes = 20 60 20
+order = 2 1 3
+overflow = last
+```
+
+Manage layouts from the command line:
+
+```sh
+kaiju layout new ide     # creates ~/.config/kaiju/layouts/ide.conf
+kaiju layout list        # lists all built-in and custom layouts
+kaiju layout ide         # sets default layout = ide
+```
 
 ## Keys
 

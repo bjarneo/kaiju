@@ -274,9 +274,20 @@ priv fn Renderer.ensure_fade(mut r: Renderer) needs { Host } {
     if r.fade_program.id == 0 { let (p, _) = new_program(FADE, false); r.fade_program = move p }
 }
 
+/// Strip leading `#version ...` or `precision ...;` lines from user shader files so Kaiju's prelude compiles cleanly.
+pub fn clean_shader_code(code: str) -> str {
+    let out: Vec<str> = []
+    for line in code.split("\n") {
+        let t = line.trim()
+        if t.starts_with("#version ") || (t.starts_with("precision ") && t.ends_with(";")) { continue }
+        out.push(line.clone())
+    }
+    std.text.join(out, "\n")
+}
+
 /// Use a shader. The result is empty, or the message of the graphics driver.
 pub fn Renderer.set_look(mut r: Renderer, i: u64, trail: bool) -> str needs { Host } {
-    let code = r.looks[i].code.clone()
+    let code = clean_shader_code(r.looks[i].code)
     if code.contains("mainImage") {
         let (id, log) = compile(VERTEX, "$GHOSTTY$code$GHOSTTY_MAIN")
         if id == 0 { return log }

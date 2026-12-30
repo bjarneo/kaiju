@@ -252,7 +252,7 @@ pub fn panes_at(places: [Place], pane: u64, side: Side) -> Vec<u64> {
 @derive(Copy, Eq)
 pub enum More { Last, First, Next, Grid }
 
-/// A layout: columns from left to right, or rows from top to bottom.
+/// A layout: columns from left to right, rows from top to bottom, or a nested split tree template.
 pub struct Preset {
     pub name: str
     pub note: str
@@ -261,6 +261,152 @@ pub struct Preset {
     /// The place of the first pane, of the second pane and so on.
     pub order: Vec<u64>
     pub more: More = .Last
+    /// Optional explicit starting pane count (0 uses the default for the layout).
+    pub panes: u64 = 0
+    /// Optional nested split tree template (leaf `pane` values are 1-based slot numbers; 1 is primary).
+    pub template: Option<Part> = .None
+}
+
+priv fn Part.leaf_count(p: Part) -> u64 {
+    if p.parts.is_empty() { return if p.pane > 0 { 1 } else { 0 } }
+    let n: u64 = 0
+    for child in p.parts { n += child.leaf_count() }
+    n
+}
+
+priv fn Part.map_template(p: Part, panes: [u64]) -> Option<Part> {
+    if p.parts.is_empty() {
+        if p.pane == 0 || p.pane > panes.len() { return .None }
+        return .Some(Part { pane: panes[p.pane - 1], across: false, size: p.size, parts: [] })
+    }
+    let kept: Vec<Part> = []
+    for child in p.parts {
+        if child.map_template(panes) is .Some(mapped) { kept.push(move mapped) }
+    }
+    if kept.is_empty() { return .None }
+    if kept.len() == 1 {
+        let only = kept.pop() ?? return .None
+        only.size = p.size
+        return .Some(move only)
+    }
+    .Some(Part { pane: 0, across: p.across, size: p.size, parts: move kept })
+}
+
+priv fn Part.parent_across(p: Part, pane: u64, cur_across: bool) -> Option<bool> {
+    if p.parts.is_empty() { return if p.pane == pane { .Some(cur_across) } else { .None } }
+    for child in p.parts {
+        if child.parent_across(pane, p.across) is .Some(a) { return .Some(a) }
+    }
+    .None
+}
+
+priv fn Part.copy_weights(mut dst: Part, src: Part) -> bool {
+    if dst.parts.len() != src.parts.len() || dst.across != src.across { return false }
+    for i in 0..dst.parts.len() {
+        dst.parts[i].size = src.parts[i].size
+        if !dst.parts[i].copy_weights(src.parts[i]) { return false }
+    }
+    true
+}
+
+priv struct TreeParser { s: [u8], pos: u64 = 0, next_slot: u64 = 1, focus_slot: u64 = 0 }
+
+priv fn TreeParser.skip_ws(mut p: TreeParser) {
+    while p.pos < p.s.len() {
+        let b = p.s[p.pos]
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { p.pos += 1 } else { break }
+    }
+}
+
+priv fn TreeParser.peek(p: TreeParser) -> u8 { if p.pos < p.s.len() { p.s[p.pos] } else { 0 } }
+
+priv fn TreeParser.read_word(mut p: TreeParser) -> str {
+    p.skip_ws()
+    let start = p.pos
+    while p.pos < p.s.len() {
+        let b = p.s[p.pos]
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '-' { p.pos += 1 } else { break }
+    }
+    std.text.from_utf8_lossy(p.s[start..p.pos])
+}
+
+priv fn TreeParser.read_number(mut p: TreeParser) -> Option<f32> {
+    p.skip_ws()
+    let start = p.pos
+    let dot = false
+    while p.pos < p.s.len() {
+        let b = p.s[p.pos]
+        if b >= '0' && b <= '9' { p.pos += 1 }
+        else if b == '.' && !dot { dot = true; p.pos += 1 }
+        else { break }
+    }
+    if p.pos == start { return .None }
+    let raw = std.text.from_utf8_lossy(p.s[start..p.pos])
+    let n = (std.num.parse_f64(raw) ?? return .None).to_f32()
+    if n > 0.0 && n <= 10000.0 { .Some(n) } else { .None }
+}
+
+priv fn TreeParser.parse_node(mut p: TreeParser, depth: u32) -> Result<Part, str> {
+    if depth > 12 { return .Err("layout splits nested too deeply") }
+    p.skip_ws()
+    let kind = p.read_word().lower()
+    let across = match kind {
+        "cols" | "col" | "columns" | "h" | "across" => true
+        "rows" | "row" | "v" | "down" => false
+        _ => return .Err("expected `cols(...)` or `rows(...)` in layout splits")
+    }
+    p.skip_ws()
+    if p.peek() != '(' { return .Err("expected `(` after `$kind`") }
+    p.pos += 1
+    let parts: Vec<Part> = []
+    while true {
+        p.skip_ws()
+        let focused = false
+        if p.peek() == '*' { focused = true; p.pos += 1; p.skip_ws() }
+        let b = p.peek()
+        if (b >= '0' && b <= '9') || b == '.' {
+            let .Some(w) = p.read_number() else { return .Err("invalid weight in layout splits") }
+            p.skip_ws()
+            if p.peek() == ':' {
+                if focused { return .Err("`*` focus marker can only be placed on a pane, not a container") }
+                p.pos += 1
+                let child = match p.parse_node(depth + 1) { .Ok(c) => c, .Err(e) => return .Err(e) }
+                child.size = w
+                parts.push(move child)
+            } else {
+                if p.next_slot > 64 { return .Err("layout has more than 64 panes") }
+                let slot = p.next_slot
+                p.next_slot += 1
+                if focused && p.focus_slot == 0 { p.focus_slot = slot }
+                parts.push(Part { pane: slot, across: false, size: w, parts: [] })
+            }
+        } else if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') {
+            if focused { return .Err("`*` focus marker can only be placed on a pane, not a container") }
+            let child = match p.parse_node(depth + 1) { .Ok(c) => c, .Err(e) => return .Err(e) }
+            child.size = 1.0
+            parts.push(move child)
+        } else {
+            return .Err("expected a pane weight or nested `cols(...)`/`rows(...)`")
+        }
+        p.skip_ws()
+        if p.peek() == ',' { p.pos += 1; continue }
+        if p.peek() == ')' { p.pos += 1; break }
+        return .Err("expected `,` or `)` in layout splits")
+    }
+    if parts.is_empty() { return .Err("empty container in layout splits") }
+    .Ok(group(move parts, across))
+}
+
+/// Parse a nested layout split expression such as `cols(65, 35: rows(60, 40))` or `rows(70: cols(*50, 50), 30)`.
+pub fn parse_layout_splits(spec: str) -> Result<Part, str> {
+    let bytes: [u8] = spec
+    let p = TreeParser { s: bytes }
+    let tree = match p.parse_node(0) { .Ok(t) => t, .Err(e) => return .Err(e) }
+    p.skip_ws()
+    if p.pos < p.s.len() { return .Err("unexpected trailing characters in layout splits") }
+    if p.next_slot <= 1 { return .Err("layout splits must define at least one pane") }
+    if p.focus_slot > 1 { tree.swap(1, p.focus_slot) }
+    .Ok(move tree)
 }
 
 pub fn presets() -> Vec<Preset> {
@@ -282,24 +428,68 @@ pub fn preset(name: str) -> Option<Preset> {
     .None
 }
 
+/// Built-in presets merged with user-defined presets (matching names override built-ins).
+pub fn all_presets_with(custom: [Preset]) -> Vec<Preset> {
+    let out = presets()
+    for c in custom {
+        let replaced = false
+        for i in 0..out.len() {
+            if out[i].name == c.name { out[i] = c.clone(); replaced = true; break }
+        }
+        if !replaced { out.push(c.clone()) }
+    }
+    out
+}
+
+pub fn preset_with(name: str, custom: [Preset]) -> Option<Preset> {
+    for c in custom { if c.name == name { return .Some(c.clone()) } }
+    preset(name)
+}
+
 /// The number of panes that a layout starts with.
-pub fn Preset.count(p: Preset) -> u64 { if p.more == .Grid { 4 } else { p.sizes.len() } }
+pub fn Preset.count(p: Preset) -> u64 {
+    if p.template is .Some(tmpl) {
+        let leaves = tmpl.leaf_count()
+        return if p.panes > 0 { std.num.max(p.panes, 1) } else { std.num.max(leaves, 1) }
+    }
+    if p.more == .Grid { return if p.panes > 0 { p.panes } else { 4 } }
+    let base = std.num.max(p.sizes.len(), p.order.len())
+    if p.panes > 0 { p.panes } else { std.num.max(base, 1) }
+}
 
 /// The panes in each place, for panes with the numbers from 0 to `n` - 1.
 priv fn Preset.fill(p: Preset, n: u64) -> Vec<Vec<u64>> {
-    let out: Vec<Vec<u64>> = Vec.from_fn(p.sizes.len()) { _ => [] }
+    let slots = p.sizes.len()
+    let out: Vec<Vec<u64>> = Vec.from_fn(slots) { _ => [] }
     for k in 0..n {
-        if k < p.order.len() { out[p.order[k]].push(k) }
+        if k < p.order.len() && p.order[k] < slots { out[p.order[k]].push(k) }
         else if p.more == .Next { out.push([k]) }
-        else { let at = if p.more == .First { 0 } else { p.sizes.len() - 1 }; out[at].push(k) }
+        else if slots > 0 { let at = if p.more == .First { 0 } else { slots - 1 }; out[at].push(k) }
     }
     out
 }
 
 /// Put panes into the places of the layout. The space of an empty place goes to the others.
 pub fn Preset.tree(p: Preset, panes: [u64]) -> Part {
+    if panes.is_empty() { return one_pane(0) }
+    if p.template is .Some(tmpl) {
+        let leaves = tmpl.leaf_count()
+        let base = tmpl.map_template(panes) ?? one_pane(panes[0])
+        if panes.len() > leaves {
+            for k in leaves..panes.len() {
+                if p.more == .Next && !base.parts.is_empty() {
+                    base.parts.push(one_pane(panes[k]))
+                } else {
+                    let target = if p.more == .First { panes[0] } else { panes[k - 1] }
+                    let pa = base.parent_across(target, base.across) ?? base.across
+                    let _ = base.split(target, panes[k], !pa)
+                }
+            }
+        }
+        return base
+    }
     let parts: Vec<Part> = []
-    if p.more == .Grid {
+    if p.more == .Grid || p.sizes.is_empty() {
         let cols: u64 = 1
         while cols * cols < panes.len() { cols += 1 }
         let at: u64 = 0
@@ -324,7 +514,14 @@ pub fn Preset.tree(p: Preset, panes: [u64]) -> Part {
 
 /// Keep the sizes that the user set, so that they stay when a pane opens or closes.
 pub fn Preset.learn(mut p: Preset, tree: Part, n: u64) {
-    if p.more == .Grid || n < 2 { return }
+    if p.template is .Some(tmpl) {
+        if n == tmpl.leaf_count() {
+            let next = tmpl.clone()
+            if next.copy_weights(tree) { p.template = .Some(move next) }
+        }
+        return
+    }
+    if p.more == .Grid || p.sizes.is_empty() || n < 2 { return }
     let places = p.fill(n)
     let at: u64 = 0
     for i in 0..places.len() {

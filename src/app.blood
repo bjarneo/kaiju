@@ -231,7 +231,7 @@ priv fn read_config_recursive(p: Paths, path: str, mut c: Config, depth: u32) ne
     }
 }
 
-/// The settings of the user (with XDG_CONFIG_DIRS fallback and `include` resolution), plus CLI overrides.
+/// The settings of the user (with XDG_CONFIG_DIRS fallback, `include` resolution, and `~/.config/kaiju/layouts/*.conf`), plus CLI overrides.
 pub fn load_config(p: Paths, s: Start) -> Config needs { std.sys.Fs } {
     let c = Config.new()
     if read_file(p.config) is .Some(_) {
@@ -244,7 +244,20 @@ pub fn load_config(p: Paths, s: Start) -> Config needs { std.sys.Fs } {
             }
         }
     }
+    for path in files_in("${p.config_dir}/layouts", [".conf", ".ini"]) {
+        if read_file(path) is .Some(text) {
+            let slash = path.rfind("/") ?? 0
+            let fname = path[slash + 1..].clone()
+            let dot = fname.rfind(".") ?? fname.len()
+            let lname = fname[..dot].clone()
+            if !lname.is_empty() { c.read_layout_file(lname, text) }
+        }
+    }
     for (key, value) in s.settings { if !c.set(key, value) { c.problems.push("`--$key=$value` is not valid") } }
+    c.finalize_layouts()
+    if c.layout != "none" && c.preset(c.layout) is .None {
+        c.problems.push("`layout = ${c.layout}` is not a known layout")
+    }
     c
 }
 
@@ -288,24 +301,89 @@ pub fn load_theme_for(p: Paths, c: Config, dark: bool) -> Colors needs { std.sys
 
 pub fn expand(p: Paths, path: str) -> str { if path.starts_with("~/") { "${p.home}${path[1..]}" } else { path.clone() } }
 
-/// The built-in shaders, and the files in `~/.config/kaiju/shaders`.
+/// The built-in shaders, plus custom `.glsl`/`.frag` shaders in `~/.config/kaiju/shaders`.
+/// A custom file with the same name as a built-in shader replaces it cleanly.
 pub fn load_looks(p: Paths, c: Config) -> Vec<Look> needs { std.sys.Fs } {
     let all = looks()
     for path in files_in("${p.config_dir}/shaders", [".glsl", ".frag"]) {
-        if read_file(path) is .Some(code) { all.push(file_look(path, code)) }
+        if read_file(path) is .Some(code) {
+            let look = file_look(path, code)
+            let replaced = false
+            for i in 0..all.len() {
+                if all[i].name == look.name { all[i] = look.clone(); replaced = true; break }
+            }
+            if !replaced { all.push(move look) }
+        }
     }
     if c.shader.contains("/") {
         let path = expand(p, c.shader)
-        if read_file(path) is .Some(code) { let look = file_look(path, code); look.name = c.shader.clone(); all.push(look) }
+        if read_file(path) is .Some(code) {
+            let look = file_look(path, code)
+            look.name = c.shader.clone()
+            let replaced = false
+            for i in 0..all.len() {
+                if all[i].name == look.name { all[i] = look.clone(); replaced = true; break }
+            }
+            if !replaced { all.push(move look) }
+        }
     }
     all
 }
 
+priv fn parse_meta_bool(v: str) -> Option<bool> {
+    match v.lower() { "true" | "yes" | "on" | "1" => .Some(true), "false" | "no" | "off" | "0" => .Some(false), _ => .None }
+}
+
+/// Build a `Look` from a user `.glsl`/`.frag` file, honoring optional `// @kaiju key: value` directives
+/// (`note`, `fps`, `curve`, `tube`, `glow`, `wide`, `fade`, `glyphs`) and auto-detecting static vs animated shaders.
 pub fn file_look(path: str, code: str) -> Look {
     let slash = path.rfind("/") ?? 0
     let name = path[slash + 1..].clone()
     let end = name.rfind(".") ?? name.len()
-    Look { name: name[..end].clone(), note: "From your folder", glow: true, wide: true, fps: 60.0, code: code.clone() }
+    let uses_time = code.contains("iTime") || code.contains("iFrame") || code.contains("iOpen") || code.contains("iCursorAge")
+    let look = Look {
+        name: name[..end].clone()
+        note: "Custom shader"
+        glow: true, wide: true
+        fps: if uses_time { 60.0 } else { 0.0 }
+        code: code.clone()
+    }
+    for raw in code.split("\n") {
+        let line = raw.trim()
+        if !line.starts_with("//") {
+            if !line.is_empty() { break }
+            continue
+        }
+        let body = line[2..].trim()
+        if !body.starts_with("@kaiju ") { continue }
+        let rest = body[7..].trim()
+        let sep = rest.find(":") ?? rest.find("=") ?? continue
+        let k = rest[..sep].trim().lower()
+        let v = rest[sep + 1..].trim()
+        match k {
+            "note" | "description" => { if !v.is_empty() { look.note = v.clone() } }
+            "fps" => {
+                let f = (std.num.parse_f64(v) ?? -1.0).to_f32()
+                if f >= 0.0 && f <= 240.0 { look.fps = f }
+            }
+            "curve" => {
+                let parts: Vec<f32> = []
+                for p in v.replace(",", " ").split_whitespace() {
+                    let f = (std.num.parse_f64(p) ?? -1.0).to_f32()
+                    if f >= 0.0 && f <= 40.0 { parts.push(f) }
+                }
+                if parts.len() == 1 { look.curve = [parts[0], parts[0]] }
+                else if parts.len() >= 2 { look.curve = [parts[0], parts[1]] }
+            }
+            "tube" => { if parse_meta_bool(v) is .Some(b) { look.tube = b } }
+            "glow" => { if parse_meta_bool(v) is .Some(b) { look.glow = b } }
+            "wide" => { if parse_meta_bool(v) is .Some(b) { look.wide = b } }
+            "fade" => { if parse_meta_bool(v) is .Some(b) { look.fade = b } }
+            "glyphs" => { if parse_meta_bool(v) is .Some(b) { look.glyphs = b } }
+            _ => {}
+        }
+    }
+    look
 }
 
 priv fn files_in(dir: str, ends: [str]) -> Vec<str> needs { std.sys.Fs } {
@@ -540,7 +618,7 @@ pub fn App.open_tab_custom(mut a: App, folder: str, layout: str, title: str, cmd
     let old = a.tab
     if !a.tabs.is_empty() { a.tell_focus(false) }
     let plan_name = if layout.is_empty() { a.cfg.layout.clone() } else { layout.clone() }
-    let tab = Tab.new(preset(plan_name), a.last_id + 1)
+    let tab = Tab.new(a.cfg.preset(plan_name), a.last_id + 1)
     a.last_id += tab.order.len()
     let focus_id = tab.focus
     let at = if a.tabs.is_empty() { 0 } else { a.tab + 1 }
@@ -579,7 +657,7 @@ pub fn App.split_custom(mut a: App, dir: str, folder: str, cmd: Vec<str>) -> Res
 }
 
 priv fn App.add_tab(mut a: App) needs { Host } {
-    let tab = Tab.new(preset(a.cfg.layout), a.last_id + 1)
+    let tab = Tab.new(a.cfg.preset(a.cfg.layout), a.last_id + 1)
     a.last_id += tab.order.len()
     let at = if a.tabs.is_empty() { 0 } else { a.tab + 1 }
     a.tabs.insert(at, move tab) ?? ()
@@ -897,7 +975,7 @@ pub fn App.act(mut a: App, action: Action) needs { Host, std.sys.Fs } {
         .EvenPanes => { a.show_all(); let t = a.tab; a.tabs[t].tree.even(); a.tabs[t].learn(); a.arrange() }
         .Layouts => a.open_menu(.Layouts)
         .NextLayout(by) => {
-            let list = presets()
+            let list = a.cfg.all_presets()
             let n = list.len().to_i64()
             let now: i64 = if by > 0 { -1 } else { 0 }
             if a.tabs[a.tab].plan is .Some(p) { for k in 0..list.len() { if list[k].name == p.name { now = k.to_i64() } } }
@@ -1233,7 +1311,7 @@ priv fn App.open_menu(mut a: App, m: Menu) needs { Host, std.sys.Fs } {
         }
         .Layouts => {
             let now = if a.tabs[a.tab].plan is .Some(p) { p.name.clone() } else { "" }
-            for p in presets() { if p.name == now { a.picked = a.items.len() }; a.items.push(Item { label: p.name.clone(), note: p.note.clone(), value: p.name.clone() }) }
+            for p in a.cfg.all_presets() { if p.name == now { a.picked = a.items.len() }; a.items.push(Item { label: p.name.clone(), note: p.note.clone(), value: p.name.clone() }) }
             a.saved = .Some(a.tabs[a.tab].clone())
             a.preview()
         }
@@ -1287,7 +1365,7 @@ priv fn App.preview(mut a: App) needs { Host, std.sys.Fs } {
     if a.menu == .Shaders { let _ = a.use_shader(value) } else if a.menu == .Backgrounds { a.use_background(value) }
     else if a.menu == .Layouts {
         a.restore_tab()
-        if preset(value) is .Some(p) { a.use_plan(p, true) }
+        if a.cfg.preset(value) is .Some(p) { a.use_plan(p, true) }
     }
 }
 
@@ -1729,7 +1807,7 @@ priv fn App.draw_list(mut a: App, colors: Colors) needs { Host } {
         if art > 0 {
             let air = c.h / 6
             let area = Area { x: at.0.to_u64(), y: y.to_u64() + air, w: (art - 2) * c.w, h: c.h - 2 * air }
-            if preset(a.items[i].value) is .Some(p) { a.draw_plan(p, area, if on { colors.accent } else { muted }, mix_rgb(colors.bg, if on { colors.accent } else { colors.fg }, if on { 0.5 } else { 0.28 })) }
+            if a.cfg.preset(a.items[i].value) is .Some(p) { a.draw_plan(p, area, if on { colors.accent } else { muted }, mix_rgb(colors.bg, if on { colors.accent } else { colors.fg }, if on { 0.5 } else { 0.28 })) }
         }
         let x = at.0 + (art * c.w).to_i64()
         let _ = a.r.label(x, y, item.label, if on { colors.accent } else { colors.fg }, on, std.num.min(label_w, width.saturating_sub(art + 2)))
@@ -2310,7 +2388,7 @@ pub fn App.event(mut a: App, e: Event) needs { Host, std.sys.Fs } {
 pub fn App.reload(mut a: App) needs { Host, std.sys.Fs } {
     let old = std.mem.replace(mut a.cfg, load_config(a.paths, a.start))
     resolve_xkb_keys(mut a.cfg)
-    if a.menu == .Shaders || a.menu == .Backgrounds { a.menu = .None }
+    if a.menu == .Shaders || a.menu == .Backgrounds || a.menu == .Layouts { a.close_menu(false) }
     a.theme = load_theme_for(a.paths, a.cfg, a.color_dark)
     for i in 0..a.panes.len() {
         a.panes[i].term.set_theme(a.theme)
@@ -2321,21 +2399,21 @@ pub fn App.reload(mut a: App) needs { Host, std.sys.Fs } {
         a.panes[i].term.modes.grapheme_shaping = a.cfg.grapheme_shaping
         a.panes[i].term.grapheme_width = a.cfg.grapheme_width
     }
+    let prev_code = if a.r.look < a.r.looks.len() { a.r.looks[a.r.look].code.clone() } else { "" }
+    let prev_fps = if a.r.look < a.r.looks.len() { a.r.looks[a.r.look].fps } else { -1.0 }
     a.r.looks = load_looks(a.paths, a.cfg)
     let name = a.cfg.shader.clone()
     let same = a.r.look < a.r.looks.len() && a.r.looks[a.r.look].name == name
-    if !same || old.trail != a.cfg.trail || !is_built_in(name) { if !a.use_shader(name) { if a.r.look >= a.r.looks.len() { let _ = a.use_shader("none") } } }
+    let changed = !same || a.r.looks[a.r.look].code != prev_code || a.r.looks[a.r.look].fps != prev_fps
+    if changed || old.trail != a.cfg.trail { if !a.use_shader(name) { if a.r.look >= a.r.looks.len() { let _ = a.use_shader("none") } } }
+    Sys.watch("${a.paths.config_dir}/shaders")
+    Sys.watch("${a.paths.config_dir}/layouts")
     if a.cfg.opacity != old.opacity { a.see_through = false }
     let background = a.cfg.background.clone()
     a.use_background(background)
     a.new_font(true)
     a.show_opacity()
     if !a.cfg.problems.is_empty() { a.say(a.cfg.problems[0]) }
-}
-
-priv fn is_built_in(name: str) -> bool {
-    for look in looks() { if look.name == name { return true } }
-    false
 }
 
 // ---- Desktop Notifications (OSC 9, 777, 99, Bell) ----
@@ -2671,7 +2749,7 @@ priv fn App.finish_gl(mut a: App) needs { Host, std.sys.Fs } {
     a.show_title()
     a.set_pointer()
     if a.start.config.is_empty() && read_file(a.paths.config) is .None { let _ = write_config(a.paths, EXAMPLE) }
-    for dir in [config_folder(a.paths), "${a.paths.config_dir}/shaders", a.paths.omarchy.clone(), "${a.paths.home}/.config/fontconfig"] { Sys.watch(dir) }
+    for dir in [config_folder(a.paths), "${a.paths.config_dir}/shaders", "${a.paths.config_dir}/layouts", a.paths.omarchy.clone(), "${a.paths.home}/.config/fontconfig"] { Sys.watch(dir) }
     a.dirty = true
 }
 
