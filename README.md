@@ -7,7 +7,7 @@
   </a>
 </h1>
 
-Kaiju is a fast Linux Wayland terminal written in Blood, with 19 shaders, an opt-in plugin system & community packs, transparent glass, split panes, tabs with kanji numbers, a shared server/client daemon, keyboard-driven URL and regex hints, modal scrollback search, client-side decorations, full `OSC 99` desktop notifications, and Omarchy theme integration.
+Kaiju is a fast terminal for Linux with Wayland, written in Blood. It has 19 shaders, split panes with layouts, plugins, and the colors of your Omarchy theme.
 
 **Linux only.** Kaiju needs a Wayland desktop. It does not run on macOS, Windows or X11.
 
@@ -16,6 +16,24 @@ Kaiju is a fast Linux Wayland terminal written in Blood, with 19 shaders, an opt
 [![Kaiju puts a red border around a production server, becomes a blueprint with 4 agents, and then plays 9 games on a handheld screen](assets/kaiju.webp)](https://bjarneo.github.io/kaiju/#film)
 
 Click the picture to see the film with sound.
+
+## Features
+
+- **Panes and tabs.** Split to the right or down, or choose one of 9 layouts. The tabs have kanji numbers.
+- **Shaders.** 19 looks, from an old green monitor to a Game Boy screen. Shadertoy and Ghostty shaders also work.
+- **Glass and pictures.** Make the window transparent, or put a picture behind the text.
+- **Command palette.** Find an action, a tab, a shader or a layout by its name.
+- **Sessions.** Save your tabs, folders and layouts, and open them again later.
+- **Broadcast.** Type in all panes at the same time.
+- **Safe production.** The window changes when you work on a production server, as root or over SSH.
+- **Coding agents.** See which agent works and which agent waits for you, and go to it with one key.
+- **Reactive shaders.** The shader reacts to the load of your computer and to your typing.
+- **Plugin packs.** Put shaders, layouts, themes, commands and scripts in one folder.
+- **Scripts.** `kaiju ctl` opens panes, sends keys, reads text and prints events.
+- **Links and search.** Open links from the keyboard, search the scrollback, and send output to any program.
+- **Server mode.** Run all windows in one process.
+
+The [full feature list](docs/features.md) has everything.
 
 ## Install
 
@@ -46,59 +64,55 @@ Download a build for x86_64 or arm64 from the [latest release](https://github.co
 
 ## Use
 
-Kaiju starts without a shader. To choose one, press `ctrl+shift+s`. You can also change the look from the command line:
+Kaiju starts without a shader and without plugins. Choose what you want:
 
 ```sh
-kaiju shader kaiju
-kaiju shader new wave      # create ~/.config/kaiju/shaders/wave.glsl
-kaiju layout new ide       # create ~/.config/kaiju/layouts/ide.conf
-kaiju plugin list          # list opt-in built-in plugins & community packs
-kaiju plugin enable palette
-kaiju background next
+kaiju shader matrix           # or press ctrl+shift+s
+kaiju layout main             # each new tab starts with this layout
+kaiju background omarchy      # your wallpaper behind the text
 kaiju opacity 0.8
+kaiju plugin list
+kaiju plugin enable palette   # then press ctrl+shift+p
 ```
 
 All open windows follow at once.
 
-To control one open window from a script, a Blood program or an agent, use `kaiju ctl`:
-
-```sh
-kaiju ctl ls
-kaiju ctl new-tab --layout=main -- nvim
-kaiju ctl split --direction=right -- make test
-kaiju ctl send --pane=2 --enter "git status"
-kaiju ctl get-text --pane=2
-kaiju ctl shader phosphor
-```
-
-Every Kaiju window listens on a private Unix socket and exports `KAIJU_SOCKET` and `KAIJU_PANE` to its shells. Pass `--json` to any `kaiju ctl` command for structured output.
-
-To share one Wayland connection, EGL context, and font cache across many windows, run Kaiju in server/client mode:
-
-```sh
-kaiju --server &
-kaijuclient            # or: kaiju client --working-directory="$PWD"
-```
-
 | Key | Action |
 |---|---|
-| `ctrl+shift+s` | Choose a shader (`Shift+Enter` for this window only) |
-| `ctrl+shift+x` | Toggle shader off/on for this window only |
+| `ctrl+shift+s` | Choose a shader |
 | `ctrl+shift+b` | Choose a background |
 | `ctrl+shift+o` | Turn the transparent mode on or off |
 | `ctrl+shift+t` | Open a tab |
 | `ctrl+shift+r`, `ctrl+shift+d` | Split to the right, or down |
 | `ctrl+shift+l` | Choose a layout for the panes |
-| `ctrl+shift+f` | Modal scrollback search |
-| `ctrl+shift+y` | Keyboard URL hint mode |
-| `ctrl+shift+u` | Unicode hex input |
+| `ctrl+shift+f` | Search the scrollback |
+| `ctrl+shift+y` | Open a link with the keyboard |
 | `ctrl+shift+f1` | Show all keys |
 
-[MANUAL.md](MANUAL.md) covers server/client mode, URL & custom regex hints, `pipe-*` bindings, modal search, CSD, `OSC 99` notifications, fonts & color themes, terminfo, `kaiju ctl`, Blood scripting, and benchmarks.
+To control an open window from a script, use `kaiju ctl`:
+
+```sh
+pane=$(kaiju ctl split --direction=right)
+kaiju ctl send --pane=$pane --enter "make test"
+kaiju ctl get-text --pane=$pane --lines=5
+```
+
+## Documentation
+
+- [Features](docs/features.md)
+- [Install](docs/install.md)
+- [Plugins](docs/plugins.md)
+- [Shaders](docs/shaders.md)
+- [Panes and layouts](docs/panes.md)
+- [Keys](docs/keys.md)
+- [Settings](docs/settings.md)
+- [Scripts](docs/scripting.md)
+- [Compatibility](docs/compatibility.md)
+- [Development](docs/development.md)
 
 ## Agent skill
 
-Kaiju ships an agent skill in [skills/kaiju/SKILL.md](skills/kaiju/SKILL.md) so AI coding agents can inspect panes, split layouts, run commands, and control shaders over `kaiju ctl`:
+The [agent skill](skills/kaiju/SKILL.md) teaches your coding agent to open panes, run commands, read their output and change the look of the window:
 
 ```sh
 npx skills add bjarneo/kaiju
