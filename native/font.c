@@ -65,6 +65,10 @@ static bool preload_active;
 static char *preload_family;
 static float preload_px;
 static bool preload_ok;
+static bool font_opts_dirty = true;
+static char *cached_features;
+static bool cached_metrics_valid;
+static KjMetrics cached_metrics;
 
 static void close_font(Font *f) {
     if (f->hb) hb_font_destroy(f->hb);
@@ -248,21 +252,35 @@ static void resize_font_face(Font *f, float size) {
     hb_ft_font_changed(f->hb);
 }
 
+static bool opt_eq(const char *a, const uint8_t *b, size_t blen) {
+    if (!a || !*a) return blen == 0;
+    return strlen(a) == blen && !memcmp(a, b, blen);
+}
+
 void kj_fonts_options(const uint8_t *bold, size_t bold_len, const uint8_t *italic, size_t italic_len,
                       const uint8_t *bold_italic, size_t bi_len, const uint8_t *features, size_t feat_len,
                       float dpi, uint32_t scale_filter, bool ligatures) {
+    float ndpi = dpi > 1.0f ? dpi : 96.0f;
+    if (opt_eq(style_specs[1], bold, bold_len) && opt_eq(style_specs[2], italic, italic_len) &&
+        opt_eq(style_specs[3], bold_italic, bi_len) && opt_eq(cached_features, features, feat_len) &&
+        fabsf(current_dpi - ndpi) < 0.01f && current_scale_filter == scale_filter && current_ligatures == ligatures) {
+        return;
+    }
     free(style_specs[1]); style_specs[1] = bold_len ? strndup((const char *)bold, bold_len) : NULL;
     free(style_specs[2]); style_specs[2] = italic_len ? strndup((const char *)italic, italic_len) : NULL;
     free(style_specs[3]); style_specs[3] = bi_len ? strndup((const char *)bold_italic, bi_len) : NULL;
+    free(cached_features); cached_features = feat_len ? strndup((const char *)features, feat_len) : NULL;
     global_feature_count = 0;
     if (feat_len) {
         char *fcopy = strndup((const char *)features, feat_len);
         parse_features_str(fcopy, global_features, &global_feature_count);
         free(fcopy);
     }
-    current_dpi = dpi > 1.0f ? dpi : 96.0f;
+    current_dpi = ndpi;
     current_scale_filter = scale_filter;
     current_ligatures = ligatures;
+    font_opts_dirty = true;
+    cached_metrics_valid = false;
 }
 
 // Load the regular style of a font; bold/italic styles load lazily on first use.
@@ -271,15 +289,23 @@ bool kj_fonts(const uint8_t *name, size_t len, float size, bool fresh, KjMetrics
         pthread_join(preload_tid, NULL);
         preload_active = false;
     }
-    if (!fresh && preload_ok && style_loaded[0] && style_font_count[0] > 0 && preload_family &&
-        strlen(preload_family) == len && !memcmp(preload_family, name, len)) {
+    bool same_family = style_loaded[0] && style_font_count[0] > 0 && style_specs[0] &&
+                       strlen(style_specs[0]) == len && !memcmp(style_specs[0], name, len);
+    if (!fresh && same_family && (!font_opts_dirty || preload_ok)) {
         preload_ok = false;
+        font_opts_dirty = false;
+        if (fabsf(size - px) <= 0.01f && cached_metrics_valid) {
+            *m = cached_metrics;
+            return m->width > 0 && m->height > 0;
+        }
         if (fabsf(size - px) > 0.01f) {
             px = size;
-            for (uint32_t i = 0; i < style_font_count[0]; i++) resize_font_face(fonts[style_fonts[0][i]], size);
+            for (uint32_t i = 0; i < font_count; i++) resize_font_face(fonts[i], size);
         }
     } else {
         preload_ok = false;
+        font_opts_dirty = false;
+        cached_metrics_valid = false;
         if (!ft && FT_Init_FreeType(&ft)) return false;
         if (fresh) FcInitReinitialize();
         for (uint32_t i = 0; i < font_count; i++) close_font(fonts[i]);
@@ -321,6 +347,8 @@ bool kj_fonts(const uint8_t *name, size_t len, float size, bool fresh, KjMetrics
         m->ascent = s->ascender / 64.f * k; m->descent = -s->descender / 64.f * k; m->height = s->height / 64.f * k;
         m->width = s->max_advance / 64.f * k; m->underline = 1; m->thickness = 1; m->strike = m->ascent * 0.3f;
     }
+    cached_metrics = *m;
+    cached_metrics_valid = true;
     return m->width > 0 && m->height > 0;
 }
 

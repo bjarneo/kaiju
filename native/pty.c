@@ -57,23 +57,39 @@ static PtyStream *find_stream(int32_t fd) {
     return NULL;
 }
 
+static char cached_utmp_path[256];
+static int cached_utmp_ok = -1;
+
 static void run_utmp(const char *helper, int master_fd, bool add) {
     if (!helper || !*helper || !strcmp(helper, "none")) return;
-    if (access(helper, X_OK) != 0) return;
+    if (strcmp(cached_utmp_path, helper) != 0) {
+        size_t l = strlen(helper);
+        if (l < sizeof cached_utmp_path) memcpy(cached_utmp_path, helper, l + 1);
+        cached_utmp_ok = (access(helper, X_OK) == 0) ? 1 : 0;
+    }
+    if (cached_utmp_ok != 1) return;
+    int dup_fd = dup(master_fd);
+    if (dup_fd < 0) return;
     pid_t pid = fork();
     if (pid == 0) {
-        dup2(master_fd, STDIN_FILENO);
-        int null_fd = open("/dev/null", O_RDWR);
-        if (null_fd >= 0) { dup2(null_fd, STDOUT_FILENO); dup2(null_fd, STDERR_FILENO); if (null_fd > 2) close(null_fd); }
-        sigset_t none; sigemptyset(&none); sigprocmask(SIG_SETMASK, &none, NULL);
-        if (add) {
-            const char *host = getenv("WAYLAND_DISPLAY");
-            execl(helper, helper, "add", (host && *host) ? host : "", (char *)NULL);
-        } else {
-            execl(helper, helper, "del", (char *)NULL);
+        pid_t gc = fork();
+        if (gc == 0) {
+            dup2(dup_fd, STDIN_FILENO);
+            if (dup_fd > 2) close(dup_fd);
+            int null_fd = open("/dev/null", O_RDWR);
+            if (null_fd >= 0) { dup2(null_fd, STDOUT_FILENO); dup2(null_fd, STDERR_FILENO); if (null_fd > 2) close(null_fd); }
+            sigset_t none; sigemptyset(&none); sigprocmask(SIG_SETMASK, &none, NULL);
+            if (add) {
+                const char *host = getenv("WAYLAND_DISPLAY");
+                execl(helper, helper, "add", (host && *host) ? host : "", (char *)NULL);
+            } else {
+                execl(helper, helper, "del", (char *)NULL);
+            }
+            _exit(127);
         }
-        _exit(127);
+        _exit(0);
     }
+    close(dup_fd);
     if (pid > 0) waitpid(pid, NULL, 0);
 }
 
@@ -98,6 +114,7 @@ static void *pty_reader_thread(void *arg) {
         }
         bool got_any = false;
         bool closed = false;
+        size_t batch = 0;
         while (free_space > 0) {
             size_t pos = head & RING_MASK;
             size_t chunk = RING_CAP - pos;
@@ -106,12 +123,16 @@ static void *pty_reader_thread(void *arg) {
             if (n > 0) {
                 head += (size_t)n;
                 free_space -= (size_t)n;
+                batch += (size_t)n;
                 got_any = true;
-                atomic_store_explicit(&s->head, head, memory_order_seq_cst);
-                if (!atomic_load_explicit(&s->ev_armed, memory_order_seq_cst)) {
-                    if (!atomic_exchange_explicit(&s->ev_armed, true, memory_order_seq_cst)) {
-                        uint64_t one = 1;
-                        if (write(s->ev_fd, &one, sizeof one) < 0) {}
+                if (batch >= 65536 || free_space == 0) {
+                    batch = 0;
+                    atomic_store_explicit(&s->head, head, memory_order_seq_cst);
+                    if (!atomic_load_explicit(&s->ev_armed, memory_order_seq_cst)) {
+                        if (!atomic_exchange_explicit(&s->ev_armed, true, memory_order_seq_cst)) {
+                            uint64_t one = 1;
+                            if (write(s->ev_fd, &one, sizeof one) < 0) {}
+                        }
                     }
                 }
                 continue;
@@ -120,6 +141,15 @@ static void *pty_reader_thread(void *arg) {
             if (n < 0 && errno == EAGAIN) break;
             closed = true;
             break;
+        }
+        if (batch > 0) {
+            atomic_store_explicit(&s->head, head, memory_order_seq_cst);
+            if (!atomic_load_explicit(&s->ev_armed, memory_order_seq_cst)) {
+                if (!atomic_exchange_explicit(&s->ev_armed, true, memory_order_seq_cst)) {
+                    uint64_t one = 1;
+                    if (write(s->ev_fd, &one, sizeof one) < 0) {}
+                }
+            }
         }
         if (closed) {
             atomic_store_explicit(&s->eof, true, memory_order_seq_cst);

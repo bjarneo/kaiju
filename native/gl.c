@@ -4,7 +4,26 @@
 #include <GL/gl.h>
 #include <GL/glext.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+
+#define PROG_CACHE_MAX 64
+
+typedef struct {
+    uint64_t vh, ph;
+    size_t vlen, plen;
+    uint8_t *vsrc, *psrc;
+    GLuint prog;
+} ProgCache;
+
+static ProgCache prog_cache[PROG_CACHE_MAX];
+static size_t prog_cache_len;
+
+static uint64_t fnv1a(const uint8_t *d, size_t n) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < n; i++) { h ^= d[i]; h *= 1099511628211ULL; }
+    return h;
+}
 
 static GLuint compile(GLenum kind, const uint8_t *text, size_t len, char *log, size_t room) {
     GLuint s = glCreateShader(kind);
@@ -19,9 +38,18 @@ static GLuint compile(GLenum kind, const uint8_t *text, size_t len, char *log, s
     return 0;
 }
 
-// Make a program. Return 0 after an error, and write the message into `log`.
+// Make a program (process-cached across shader switches and multi-window server sessions).
+// Return 0 after an error, and write the message into `log`.
 uint32_t kj_program(const uint8_t *vertex, size_t vn, const uint8_t *pixel, size_t pn, uint8_t *log, size_t room) {
     memset(log, 0, room);
+    uint64_t vh = fnv1a(vertex, vn), ph = fnv1a(pixel, pn);
+    for (size_t i = 0; i < prog_cache_len; i++) {
+        ProgCache *e = &prog_cache[i];
+        if (e->vh == vh && e->ph == ph && e->vlen == vn && e->plen == pn &&
+            !memcmp(e->vsrc, vertex, vn) && !memcmp(e->psrc, pixel, pn) && glIsProgram(e->prog)) {
+            return e->prog;
+        }
+    }
     GLuint v = compile(GL_VERTEX_SHADER, vertex, vn, (char *)log, room), f = v ? compile(GL_FRAGMENT_SHADER, pixel, pn, (char *)log, room) : 0;
     if (!v || !f) { if (v) glDeleteShader(v); return 0; }
     GLuint p = glCreateProgram();
@@ -30,8 +58,18 @@ uint32_t kj_program(const uint8_t *vertex, size_t vn, const uint8_t *pixel, size
     glDeleteShader(v); glDeleteShader(f);
     GLint ok;
     glGetProgramiv(p, GL_LINK_STATUS, &ok);
-    if (ok) return p;
-    glGetProgramInfoLog(p, room, NULL, (char *)log);
+    if (ok) {
+        if (prog_cache_len < PROG_CACHE_MAX) {
+            uint8_t *vc = malloc(vn ? vn : 1), *pc = malloc(pn ? pn : 1);
+            if (vc && pc) {
+                if (vn) memcpy(vc, vertex, vn);
+                if (pn) memcpy(pc, pixel, pn);
+                prog_cache[prog_cache_len++] = (ProgCache){vh, ph, vn, pn, vc, pc, p};
+            } else { free(vc); free(pc); }
+        }
+        return p;
+    }
+    glGetProgramInfoLog(p, room, NULL, log);
     glDeleteProgram(p);
     return 0;
 }

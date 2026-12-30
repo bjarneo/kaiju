@@ -15,7 +15,7 @@ Package {
                 "native/protocol/ext-background-effect.c", "native/protocol/xdg-system-bell.c", "native/protocol/xdg-toplevel-tag.c"
             ]
             include_dirs: ["native", "native/protocol"]
-            c_flags: ["-O2", "-std=gnu11", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Wno-missing-field-initializers", "-D_GNU_SOURCE", "-I/usr/include/freetype2", "-I/usr/include/harfbuzz"]
+            c_flags: ["-O3", "-std=gnu11", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Wno-missing-field-initializers", "-D_GNU_SOURCE", "-I/usr/include/freetype2", "-I/usr/include/harfbuzz"]
             libs: ["wayland-client", "wayland-egl", "EGL", "GL", "xkbcommon", "freetype", "harfbuzz", "fontconfig", "png", "turbojpeg", "webp", "m"]
         }
     }

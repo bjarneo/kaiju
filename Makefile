@@ -10,7 +10,7 @@ all: build/kaiju
 
 build/kaiju: $(SOURCES)
 	@mkdir -p build
-	$(BLOOD) build kaiju.main --opt 3 -o $@
+	$(BLOOD) build kaiju.main --opt 3 --lto thin -o $@
 
 test:
 	$(BLOOD) test --release

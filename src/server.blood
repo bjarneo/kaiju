@@ -113,6 +113,9 @@ pub fn start_server(base_start: Start, sock_path: str, inherited_fd: i32, print_
     Sys.surface_depth(depth)
     if !Sys.connect() { return .Err("Kaiju server cannot connect to a Wayland compositor.") }
     if Sys.init_gl_headless() != 0 { Sys.close(); return .Err("Kaiju server cannot initialize OpenGL 3.3.") }
+    // Pre-warm fontconfig/FreeType in the background so even the first client window launches instantly.
+    Sys.fonts_options(base_cfg.font_bold, base_cfg.font_italic, base_cfg.font_bold_italic, base_cfg.font_features, 96.0, base_cfg.scaling_filter, base_cfg.ligatures)
+    Sys.fonts_preload(base_cfg.font, font_pixels(base_cfg.size, 1.0))
 
     let out_sock: Vec<u8> = Vec.filled(256, 0u8)
     let out_len: u64 = 0
@@ -127,7 +130,7 @@ pub fn start_server(base_start: Start, sock_path: str, inherited_fd: i32, print_
     }
 
     let hosted: Vec<HostedWin> = []
-    let buffer: Vec<u8> = Vec.filled(1 << 18, 0u8)
+    let buffer: Vec<u8> = Vec.filled(1 << 20, 0u8)
     let ptys: Vec<Pty> = Vec.with_capacity(32)
     let pty_map: Vec<(u64, u64)> = Vec.with_capacity(32)
     let event = Event {}
@@ -178,7 +181,7 @@ pub fn start_server(base_start: Start, sock_path: str, inherited_fd: i32, print_
             if ptys[idx].ready & 2 != 0 { hosted[wi].app.flush(pi) }
             if ptys[idx].ready & 5 != 0 {
                 let _ = Sys.win_use(hosted[wi].app.win_id)
-                let end = Sys.now() + 0.012
+                let end = Sys.now() + 0.015
                 let pulls: u32 = 0
                 while hosted[wi].app.pull(pi, mut buffer) > 0 {
                     pulls += 1

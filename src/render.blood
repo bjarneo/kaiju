@@ -302,8 +302,7 @@ pub fn Renderer.set_look(mut r: Renderer, i: u64, trail: bool) -> str needs { Ho
 }
 
 priv fn Renderer.drop_program(mut r: Renderer) needs { Host } {
-    if r.program.id != 0 { Gl.delete_program(r.program.id) }
-    if r.custom.id != 0 { Gl.delete_program(r.custom.id) }
+    // Compiled programs are cached in native/gl.c across shader switches and server windows.
     r.program = Program {}
     r.custom = Custom {}
 }

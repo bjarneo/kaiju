@@ -2676,7 +2676,7 @@ priv fn App.finish_gl(mut a: App) needs { Host, std.sys.Fs } {
 }
 
 priv fn App.run(mut a: App) needs { Host, std.sys.Fs } {
-    let buffer: Vec<u8> = Vec.filled(1 << 18, 0u8)
+    let buffer: Vec<u8> = Vec.filled(1 << 20, 0u8)
     let ptys: Vec<Pty> = Vec.with_capacity(8)
     let event = Event {}
     for i in 0..a.panes.len() {
@@ -2756,7 +2756,7 @@ priv fn initial_window_dims(cfg: Config, cell: Cell) -> (i32, i32) {
     (0, 0)
 }
 
-/// Open a new window hosted inside `kaiju --server`, sharing Wayland, EGL, and fonts.
+/// Open a new window hosted inside `kaiju --server`, sharing Wayland, EGL, GLSL programs, and fonts.
 pub fn open_hosted_window(move start: Start, client_env: Vec<str>, dark: bool) -> Result<App, str> needs { Host, std.sys.Fs, std.sys.Env } {
     let paths = Paths.new(start.config)
     let cfg = load_config(paths, start)
@@ -2764,29 +2764,62 @@ pub fn open_hosted_window(move start: Start, client_env: Vec<str>, dark: bool) -
     let theme = load_theme_for(paths, cfg, dark)
     let title = if start.title.is_empty() { "kaiju" } else { start.title.clone() }
     let folder = expand(paths, start.folder)
-    let probe_opts = build_font_opts(cfg, 1.0, 96.0)
-    let fonts = Fonts.new_ex(cfg.font, effective_font_pixels(cfg, 0.0, 1.0, 96.0), cfg.line_height, false, probe_opts)
-    let .Some(fonts) = move fonts else { return .Err("The system has no font `${cfg.font}`.") }
-    let (iw, ih) = initial_window_dims(cfg, fonts.cell)
+
+    // Spawn the primary PTY immediately so shell initialization overlaps with Wayland configure & EGL attach.
+    let early_pty: i32 = -1
+    let early_child: i32 = 0
+    let args = std.bytes.Bytes.new()
+    args.push_bytes(start.args)
+    if args.is_empty() && !cfg.command.is_empty() { args.push_str("/bin/sh\0-c\0${cfg.command}\0") }
+    let env_set = pack_env_set(cfg.env_set)
+    let env_unset = pack_env_unset(cfg.env_unset)
+    let base_env = pack_client_env(client_env)
+    Sys.spawn_config(cfg.term, cfg.login_shell, cfg.utmp_helper, start.existing_pty, env_set.view_of(), env_unset.view_of(), base_env.view_of())
+    early_pty = Sys.spawn(args, folder, VERSION, 80, 24, 640, 384, 1, mut early_child)
+    if early_pty < 0 { return .Err("The system has no free PTY.") }
+
+    let (iw, ih) = (cfg.initial_window_w, cfg.initial_window_h)
+    if iw == 0 && ih == 0 && cfg.initial_cols > 0 && cfg.initial_rows > 0 {
+        let probe_opts = build_font_opts(cfg, 1.0, 96.0)
+        if Fonts.new_ex(cfg.font, effective_font_pixels(cfg, 0.0, 1.0, 96.0), cfg.line_height, false, probe_opts) is .Some(pf) {
+            let (cw, ch) = initial_window_dims(cfg, pf.cell)
+            iw = cw; ih = ch
+        }
+    }
     let win_id = Sys.win_create(title, start.app_id, cfg.toplevel_tag, iw, ih, cfg.csd_preferred, cfg.initial_window_mode == 1, cfg.initial_window_mode == 2)
-    if win_id == 0 { return .Err("Cannot create Wayland window.") }
+    if win_id == 0 {
+        Sys.hangup(early_child); Sys.close_pty(early_pty)
+        return .Err("Cannot create Wayland window.")
+    }
     let (w, h, units): (i32, i32, u32) = (0, 0, 120)
     Sys.size(mut w, mut h, mut units)
     let (dpi, sw, sh, st): (f32, u32, u32, u32) = (96.0, 1920, 1080, 0)
     Sys.win_metrics(mut dpi, mut sw, mut sh, mut st)
     let scale = units.to_f32() / 120.0
-    if scale != 1.0 || (cfg.dpi_aware && std.f32.abs(dpi - 96.0) > 0.5) {
-        let _ = fonts.load_ex(cfg.font, effective_font_pixels(cfg, 0.0, scale, dpi), cfg.line_height, false, build_font_opts(cfg, scale, dpi))
+    let fonts = Fonts.new_ex(cfg.font, effective_font_pixels(cfg, 0.0, scale, dpi), cfg.line_height, false, build_font_opts(cfg, scale, dpi))
+    let .Some(fonts) = move fonts else {
+        Sys.hangup(early_child); Sys.close_pty(early_pty); Sys.win_destroy(win_id)
+        return .Err("The system has no font `${cfg.font}`.")
     }
     let list = load_looks(paths, cfg)
-    let renderer = match Renderer.new(move fonts, move list) { .Ok(r) => r, .Err(log) => { Sys.win_destroy(win_id); return .Err(log) } }
+    let renderer = match Renderer.new(move fonts, move list) {
+        .Ok(r) => r
+        .Err(log) => { Sys.hangup(early_child); Sys.close_pty(early_pty); Sys.win_destroy(win_id); return .Err(log) }
+    }
     let a = App {
         win_id, start, cfg, theme, color_dark: dark, paths, r: renderer
         panes: [], tabs: [], views: [], holes: [], edges: [], swallow: [], items: [], hints: [], notifies: [], client_env: client_env.clone()
         w: w.to_u64(), h: h.to_u64(), scale, dpi, screen_w: sw.to_u64(), screen_h: sh.to_u64(), state_bits: st
         gl_ready: true, began: Sys.now()
     }
-    if !a.open_tab(folder, true) { Sys.win_destroy(win_id); return .Err("The system has no free PTY.") }
+    a.add_tab()
+    let c = a.r.fonts.cell
+    let main = a.tabs[0].focus
+    let holes = std.mem.take(mut a.holes)
+    for hole in holes { if hole.id == main { set_size(early_pty, hole.l, c); a.attach(hole, early_pty, early_child, true) } }
+    a.arrange()
+    if !a.holes.is_empty() { let _ = a.fill(folder, false) }
+    a.tab_changed()
     let sname = a.cfg.shader.clone()
     if !a.use_shader(sname) { let _ = a.use_shader("none") }
     let bg = a.cfg.background.clone()
@@ -2831,18 +2864,15 @@ pub fn start_app(move start: Start, shot: Option<Shot>) -> Result<u8, str> needs
             let (cw, ch) = initial_window_dims(cfg, Cell { w: std.num.max(est_w, 4), h: std.num.max(est_h, 8) })
             iw = cw; ih = ch
         }
-        let p = Sys.open_surface(title, start.app_id, iw, ih)
-        if p == 0 {
-            let args = std.bytes.Bytes.new()
-            args.push_bytes(start.args)
-            if args.is_empty() && !cfg.command.is_empty() { args.push_str("/bin/sh\0-c\0${cfg.command}\0") }
-            let env_set = pack_env_set(cfg.env_set)
-            let env_unset = pack_env_unset(cfg.env_unset)
-            Sys.spawn_config(cfg.term, cfg.login_shell, cfg.utmp_helper, start.existing_pty, env_set.view_of(), env_unset.view_of(), [])
-            early_pty = Sys.spawn(args, folder, VERSION, 80, 24, 640, 384, 1, mut early_child)
-            if early_pty < 0 { Sys.close(); return .Err("The system has no free PTY.") }
-        }
-        p
+        let args = std.bytes.Bytes.new()
+        args.push_bytes(start.args)
+        if args.is_empty() && !cfg.command.is_empty() { args.push_str("/bin/sh\0-c\0${cfg.command}\0") }
+        let env_set = pack_env_set(cfg.env_set)
+        let env_unset = pack_env_unset(cfg.env_unset)
+        Sys.spawn_config(cfg.term, cfg.login_shell, cfg.utmp_helper, start.existing_pty, env_set.view_of(), env_unset.view_of(), [])
+        early_pty = Sys.spawn(args, folder, VERSION, 80, 24, 640, 384, 1, mut early_child)
+        if early_pty < 0 { Sys.close(); return .Err("The system has no free PTY.") }
+        Sys.open_surface(title, start.app_id, iw, ih)
     }
     if problem != 0 {
         if early_pty >= 0 { Sys.hangup(early_child); Sys.close_pty(early_pty) }
