@@ -1,0 +1,71 @@
+# Install
+
+Kaiju is for Linux only. It needs a Wayland desktop and OpenGL 3.3. It does not run on X11.
+
+## Use a release
+
+The [latest release](https://github.com/bjarneo/kaiju/releases/latest) has archives for x86_64 and arm64 with SHA-256 sums. They need glibc 2.34 or newer.
+
+The archive has the folders `bin` and `share`. To install Kaiju for your user, unpack the archive in `~/.local`:
+
+```sh
+tar -xzf kaiju-*.tar.gz --strip-components=1 -C ~/.local
+~/.local/bin/kaiju
+```
+
+## Build from source
+
+1. Install the packages. These names are for Arch.
+
+   ```sh
+   sudo pacman -S --needed git make clang wayland libxkbcommon mesa freetype2 harfbuzz fontconfig libpng libjpeg-turbo libwebp
+   ```
+
+2. Install [Blood](https://blood-lang.org) 0.0.22.
+
+   ```sh
+   curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+   sh install.sh --version 0.0.22
+   export PATH="$HOME/.blood/bin:$PATH"
+   ```
+
+3. Build Kaiju and start it.
+
+   ```sh
+   git clone https://github.com/bjarneo/kaiju
+   cd kaiju
+   make install
+   ~/.local/bin/kaiju
+   ```
+
+`make install` writes these files into `~/.local`:
+
+- `bin/kaiju` and the link `bin/kaijuclient`
+- the desktop entry and the icon
+- the terminfo entries `kaiju` and `kaiju-direct`
+
+### Install for all users
+
+```sh
+make
+sudo make install PREFIX=/usr/local
+```
+
+### Use a newer Blood on the same computer
+
+Kaiju needs Blood 0.0.22. If you have a newer Blood, install version 0.0.22 beside it:
+
+```sh
+blood toolchain install 0.0.22
+BLOOD_TOOLCHAIN=0.0.22 make install
+```
+
+## Make Kaiju the default terminal
+
+Omarchy uses the first line of `~/.config/xdg-terminals.list`:
+
+```sh
+sed -i '1i org.omarchy.kaiju.desktop' ~/.config/xdg-terminals.list
+```
+
+To go back, delete that line.

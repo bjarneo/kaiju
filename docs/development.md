@@ -1,0 +1,78 @@
+# Development
+
+[Install](install.md#build-from-source) has the packages and the version of Blood.
+
+```sh
+make                          # build build/kaiju
+make test                     # run all tests
+.toolchain/blood bench        # run the 10 benchmarks
+```
+
+The path `.toolchain/blood` works if you put Blood in that folder. If not, use the `blood` command of your `PATH`.
+
+## Draw a window without a screen
+
+`--shot` draws a window into a PNG file:
+
+```sh
+build/kaiju --config=/dev/null --shader=neon --shot=neon.png --shot-size=720x450 -e fastfetch
+```
+
+| Option | Meaning |
+|---|---|
+| `--shot=FILE` | The PNG file |
+| `--shot-size=WxH` | The size of the window |
+| `--shot-scale=N` | The scale. 120 is 100 %, and 240 is 200 % |
+| `--shot-wait=N` | Wait this number of seconds before the picture |
+| `--shot-time=N` | The time of the shader in seconds |
+| `--shot-type=TEXT` | Type this text first |
+
+## Source files
+
+| Path | Content |
+|---|---|
+| `src/parse.blood`, `src/osc.blood` | The escape sequences and the modes |
+| `src/term.blood`, `src/grid.blood`, `src/cell.blood` | The screen, the reflow and the scrollback |
+| `src/select.blood` | The selection, the search, the link hints and the pipes |
+| `src/render.blood`, `src/shaders.blood` | The OpenGL 3.3 renderer and the shaders |
+| `src/glyphs.blood`, `src/sprite.blood` | The fonts, and the characters that Kaiju draws |
+| `src/app.blood`, `src/app_extras.blood`, `src/split.blood` | The window, the menus, the title bar and the panes |
+| `src/plugins.blood` | The plugins, the sessions and the packs |
+| `src/ctl.blood`, `src/server.blood` | `kaiju ctl` and server mode |
+| `src/config.blood`, `src/keys.blood`, `src/main.blood` | The settings, the keys and the command line |
+| `src/bench.blood`, `src/parity_tests.blood`, `src/qa_sim_tests.blood`, `src/term_tests.blood` | The benchmarks and the tests |
+| `native/` | C code for Wayland, EGL, PTY, sockets, fonts and pictures |
+| `skills/kaiju/` | The agent skill |
+| `tools/` | Generators for the width table and the Wayland protocols |
+| `docs/` | This documentation |
+| `site/` | The web page |
+
+## The web page
+
+The page at https://bjarneo.github.io/kaiju/ runs the shaders of the terminal in WebGL 2. It uses Astro and Tailwind CSS. The build reads the shaders, the version and the help text from `src/`.
+
+You need Node.js 22.23.4 or newer.
+
+```sh
+cd site
+npm install
+npm run dev
+```
+
+Then open `http://localhost:4321/kaiju/`.
+
+After a push to `main`, the workflow `.github/workflows/site.yml` builds the page and publishes it.
+
+## Release
+
+The workflow `.github/workflows/release.yml` builds Kaiju on x86_64 and arm64. It runs the tests, draws a window with each shader, and publishes the archives with their SHA-256 sums.
+
+1. Set `VERSION` in `src/osc.blood`, and commit the change.
+2. Push a tag with the same version:
+
+   ```sh
+   git tag -a v0.7.1 -m "Kaiju 0.7.1"
+   git push origin main v0.7.1
+   ```
+
+To test all steps without a release, run `gh workflow run release.yml`.

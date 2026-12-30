@@ -1,0 +1,206 @@
+# Scripts
+
+`kaiju ctl` controls an open window. It works in a shell, in a script and in a coding agent.
+
+```sh
+# Open a pane at the right, and run the tests in it
+pane=$(kaiju ctl split --direction=right)
+kaiju ctl send --pane=$pane --enter "make test"
+
+# Read the last 5 lines of that pane
+kaiju ctl get-text --pane=$pane --lines=5
+```
+
+- `kaiju shader matrix` changes the settings file, so all windows follow.
+- `kaiju ctl shader matrix` changes one window, and the settings file stays the same.
+- `--json` gives the answer as JSON.
+- The exit code is 0, or 2 with a message when the command fails.
+
+## Which window
+
+`kaiju ctl` uses the first of these windows:
+
+1. The window of `--socket=PATH`
+2. The window of `$KAIJU_SOCKET`. Kaiju sets this variable for each program that it starts
+3. The newest window in `$XDG_RUNTIME_DIR/kaiju/`
+
+`kaiju ctl windows` lists the windows. To choose the socket yourself, start Kaiju with `--socket=PATH`. Only your user can open the socket.
+
+## Read
+
+| Command | Effect |
+|---|---|
+| `kaiju ctl ls` | List the tabs and panes, with the size, the folder and the program |
+| `kaiju ctl status` | Show the shader, background, opacity, layout, tab, pane and title |
+| `kaiju ctl windows` | List the open windows |
+| `kaiju ctl get-text [--pane=ID] [--lines=N]` | Print the screen, or the last lines |
+| `kaiju ctl get-text --all` | Print the screen and the scrollback |
+| `kaiju ctl agents` | List the coding agents. The plugin `agent-monitor` must be on |
+| `kaiju ctl plugins` | List the plugins |
+
+## Tabs and panes
+
+| Command | Effect |
+|---|---|
+| `kaiju ctl new-tab [--cwd=DIR] [--layout=NAME] [--title=TEXT] [-- CMD...]` | Open a tab, and print the ID of its pane |
+| `kaiju ctl split [--pane=ID] [--direction=right\|down\|auto] [--cwd=DIR] [-- CMD...]` | Open a pane, and print its ID |
+| `kaiju ctl close [--pane=ID \| --tab=N]` | Close a pane or a tab |
+| `kaiju ctl focus [--pane=ID \| --tab=N \| left \| right \| up \| down]` | Move the focus |
+| `kaiju ctl layout NAME [--fill]` | Use a layout. `--fill` starts a shell in each empty place |
+| `kaiju ctl layout next`, `kaiju ctl layout previous` | Go to another layout |
+| `kaiju ctl resize left`, `right`, `up`, `down` | Change the size of the pane |
+| `kaiju ctl swap left`, `right`, `up`, `down` | Change places with the next pane |
+| `kaiju ctl zoom` | Show only this pane, or show all panes again |
+| `kaiju ctl even` | Give all panes the same size |
+
+`new-tab` and `split` move the focus to the new pane. A split ends the layout of the tab.
+
+## Send keys
+
+| Command | Effect |
+|---|---|
+| `kaiju ctl send [--pane=ID] [--enter] [TEXT...]` | Send text to a pane. Without text, the command reads standard input |
+| `kaiju ctl send --raw TEXT` | Send the text without a change to `\n`, `\t` or `\x03` |
+| `kaiju ctl action NAME` | Run an action from [Keys](keys.md) |
+| `kaiju ctl broadcast [on\|off\|toggle]` | Send your keys to all panes of the tab |
+
+To stop a program, send `ctrl+c`:
+
+```sh
+kaiju ctl send --pane=2 '\x03'
+```
+
+## Look
+
+| Command | Effect |
+|---|---|
+| `kaiju ctl shader NAME` | Set the shader. Also `next`, `previous`, `none` and `toggle` |
+| `kaiju ctl background NAME` | Set the background: `none`, `omarchy`, a file, `next` or `previous` |
+| `kaiju ctl opacity NUMBER` | Set the opacity, or use `toggle` |
+| `kaiju ctl title [--pane=ID] TEXT` | Set the title |
+| `kaiju ctl toast TEXT` | Show a short message in the window |
+| `kaiju ctl badge [--pane=ID] [--color=#HEX] [TEXT]` | Show a short text on a pane. No text removes it |
+| `kaiju ctl status-item --id=ID [--color=#HEX] [--bg=#HEX] [TEXT]` | Show a short text at the top of the window. No text removes it |
+| `kaiju ctl shader-var INDEX NUMBER` | Send a number to the shader. See [Shaders](shaders.md#react-to-the-computer) |
+| `kaiju ctl reload` | Read the settings again |
+
+## Sessions
+
+| Command | Effect |
+|---|---|
+| `kaiju ctl session save [NAME]` | Save the tabs, folders and layouts |
+| `kaiju ctl session restore [NAME]` | Add the tabs of a session to the window |
+| `kaiju ctl session list` | List the sessions |
+| `kaiju ctl session delete NAME` | Delete a session |
+
+These commands work also when the [`workspace` plugin](plugins.md#workspace) is off.
+
+## Menus
+
+`kaiju ctl picker` shows a list in the window. You type to search, and the command prints your choice.
+
+```sh
+branch=$(git branch --format='%(refname:short)' | kaiju ctl picker --title="Branch") && git switch "$branch"
+```
+
+Give the items as arguments, or one item on each line of standard input. An item can have 3 parts, `label|note|value`. The command prints the value. If you press `Escape`, the exit code is 2.
+
+## Events
+
+`kaiju ctl subscribe` stays open and prints one line of JSON for each event:
+
+```json
+{"event":"shader-changed","pane":1,"tab":1,"value":"water","code":0,"duration_ms":0}
+```
+
+| Event | When | `value` |
+|---|---|---|
+| `command-start` | A command starts | The folder |
+| `command-end` | A command ends. `code` and `duration_ms` have the result and the time | The folder |
+| `title-changed` | The title of a pane changes | The title |
+| `cwd-changed` | The folder of a pane changes | The folder |
+| `bell` | The bell rings | The title |
+| `focus-changed` | The window gets or loses the focus | `focused` or `unfocused` |
+| `pane-close` | A pane closes | none |
+| `shader-changed` | The shader changes | The name |
+| `broadcast-changed` | The broadcast mode changes | `on` or `off` |
+
+The first line is `{"ok":true,"subscribed":true}`. `command-start` and `command-end` need a shell that sends `OSC 133`.
+
+This script sends a notification when a command takes more than 10 seconds:
+
+```sh
+kaiju ctl subscribe | jq --unbuffered -r 'select(.event == "command-end" and .duration_ms > 10000) | .value' |
+while read -r folder; do notify-send "Done in $folder"; done
+```
+
+## The socket
+
+A program can also use the socket without `kaiju ctl`. Send one JSON object and a line feed. The answer is one JSON object with `"ok": true` or `"ok": false`.
+
+```sh
+printf '{"op":"status"}\n' | socat - UNIX-CONNECT:"$KAIJU_SOCKET"
+```
+
+`op` has the name of the command. The other fields are `pane`, `tab`, `lines`, `all`, `fill`, `enter`, `raw`, `direction`, `cwd`, `layout`, `title`, `value`, `text`, `id`, `color`, `bg`, `index`, `float_val`, `cmd` and `items`.
+
+## A script in Blood
+
+Save this file as `workspace.blood`, and run it with `blood run workspace.blood`:
+
+```blood
+namespace workspace
+
+fn ctl(args: [str]) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("kaiju")
+    std.sys.arg(mut cmd, "ctl")
+    std.sys.arg(mut cmd, "--json")
+    for a in args { std.sys.arg(mut cmd, a) }
+    let out = std.sys.Process.run_status(cmd)?
+    std.text.from_utf8_lossy(out.stdout)
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    try {
+        let tab = ctl(["new-tab", "--layout=main", "--title=dev", "--", "nvim"])?
+        let pane = std.json.Cursor.new(tab).u64_or("pane", 0)?
+        let side = ctl(["split", "--pane=$pane", "--direction=right"])?
+        let side_id = std.json.Cursor.new(side).u64_or("pane", 0)?
+        let _ = ctl(["send", "--pane=$side_id", "--enter", "make test"])?
+        std.sys.Stdio.write_out("Opened pane $side_id\n")?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1,
+        std.json.Bad { .. } => 2,
+    }
+}
+```
+
+## Server mode
+
+Server mode runs all windows in one process. The windows share one connection to the desktop and one set of fonts.
+
+```sh
+kaiju --server &
+kaijuclient
+kaijuclient -D "$PWD" -T "Build" -- make test
+```
+
+| Command | Effect |
+|---|---|
+| `kaiju --server` | Listen on `$XDG_RUNTIME_DIR/kaiju-$WAYLAND_DISPLAY.sock` |
+| `kaiju --server=PATH` | Listen on this socket |
+| `kaiju --server=3` | Use an open file descriptor, for a systemd socket |
+| `kaiju --server --print-pid=FILE` | Write the process ID when the server is ready |
+| `kaijuclient --no-wait` | Return at once |
+| `kaijuclient -E` | Give the environment of the client to the program |
+
+`kaijuclient` returns the exit code of the program. It returns 220 when it cannot reach the server, and 230 for an error in the server.
+
+## Agent skill
+
+The [agent skill](../skills/kaiju/SKILL.md) teaches these commands to a coding agent:
+
+```sh
+npx skills add bjarneo/kaiju
+```

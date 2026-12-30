@@ -84,7 +84,7 @@ jobs:
       - name: Make the archive
         run: |
           make install BLOOD=.toolchain/blood PREFIX= DESTDIR="$NAME"
-          install -Dm644 -t "$NAME/share/doc/kaiju" MANUAL.md LICENSE
+          install -Dm644 -t "$NAME/share/doc/kaiju" docs/*.md LICENSE
           install -Dm644 -t "$NAME/share/doc/kaiju/blood" .toolchain/LICENSE .toolchain/THIRD-PARTY-NOTICES.md .toolchain/UNICODE-LICENSE.txt
           # Add files and symlinks (e.g. bin/kaijuclient -> kaiju) without directory entries so tar does not alter ~/.local/share permissions.
           find "$NAME" \( -type f -o -type l \) | sort | tar -czf "$NAME.tar.gz" --owner=0 --group=0 --files-from=-
