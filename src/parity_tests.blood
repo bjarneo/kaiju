@@ -1,0 +1,446 @@
+/// Comprehensive tests covering all 10 foot-parity feature categories + new-sequence fuzzer.
+namespace kaiju
+
+priv fn verify_invariants(t: Term) {
+    assert t.cols >= 1 && t.rows >= 1
+    assert t.cur.x < t.cols && t.cur.y < t.rows
+    assert t.top <= t.bottom && t.bottom < t.rows
+    assert t.left <= t.right && t.right < t.cols
+    assert t.grid.count >= t.rows && t.grid.count <= t.grid.max
+    assert t.grid.cap >= t.grid.count && t.grid.cap <= t.grid.max
+    assert t.grid.head < t.grid.cap
+    assert t.view <= t.grid.history()
+    assert t.tabs.len() == t.cols
+    for r in 0..t.grid.count {
+        let slot = t.grid.slot(r)
+        let row = t.grid.row(slot)
+        for x in 0..t.cols {
+            let c = row[x]
+            if c == 0 { continue }
+            assert cell_style(c) < t.styles.list.len()
+            assert cell_link(c) < t.links.list.len()
+            if c & CLUSTER != 0 { assert (c & CP_MASK) < t.clusters.list.len() }
+            if c & WIDE != 0 { assert x + 1 < t.cols && (row[x + 1] & TAIL != 0) }
+            if c & TAIL != 0 { assert x > 0 && (row[x - 1] & WIDE != 0) }
+        }
+    }
+}
+
+// ---- Category 1: Server / Client Daemon Mode ----
+
+test "cat1: ClientReq JSON roundtrip and build_start_from_client" {
+    let req = ClientReq {
+        args: ["nvim", "file.txt"]
+        title: "Editor"
+        app_id: "org.test.editor"
+        tag: "floating"
+        term: "kaiju"
+        config: "/tmp/custom.conf"
+        cwd: "/tmp"
+        hold: true
+        no_wait: false
+        login_shell: true
+        maximized: true
+        fullscreen: false
+        win_w: 1280
+        win_h: 720
+        cols: 120
+        rows: 40
+        overrides: ["bell.visual=yes", "opacity=0.9"]
+        client_env: ["FOO=bar", "BAZ=123"]
+    }
+    let json = encode_client_req(req)
+    let dec = decode_client_req(json)
+    assert dec is .Ok(_)
+    if dec is .Ok(r) {
+        assert r.args.len() == 2 && r.args[0] == "nvim" && r.args[1] == "file.txt"
+        assert r.title == "Editor" && r.app_id == "org.test.editor" && r.tag == "floating"
+        assert r.term == "kaiju" && r.hold && r.login_shell && r.maximized && !r.fullscreen
+        assert r.win_w == 1280 && r.win_h == 720 && r.cols == 120 && r.rows == 40
+        assert r.overrides.len() == 2 && r.client_env.len() == 2
+        let no_settings: Vec<(str, str)> = []
+        let base = Start { args: std.bytes.Bytes.new(), settings: move no_settings }
+        let st = build_start_from_client(base, r, false)
+        assert st.title == "Editor" && st.app_id == "org.test.editor" && st.hold
+        let cfg = Config.new()
+        for (k, v) in st.settings { let _ = cfg.set(k, v) }
+        assert cfg.term == "kaiju" && cfg.login_shell && cfg.toplevel_tag == "floating"
+        assert cfg.initial_color_theme == "light" && cfg.bell_visual && cfg.initial_window_mode == 1
+    }
+}
+
+// ---- Category 2: URL Mode & Custom Regex Hints ----
+
+test "cat2: generate_labels is prefix-free and unique across sizes" {
+    for count in [1u64, 2, 13, 14, 15, 50, 200] {
+        let labels = generate_labels(count, "sadfjklewcmpgh")
+        assert labels.len() == count
+        for i in 0..labels.len() {
+            assert !labels[i].is_empty()
+            for j in i + 1..labels.len() {
+                assert labels[i] != labels[j]
+                assert !labels[j].starts_with(labels[i])
+                assert !labels[i].starts_with(labels[j])
+            }
+        }
+    }
+}
+
+test "cat2: native POSIX ERE regex_find and visible_hints (OSC 8 + URL + custom regex)" {
+    let t = Term.new(40, 6, 20)
+    t.feed_str("commit 0123456789abcdef in https://kaiju.dev/docs\r\n")
+    t.feed_str("\x1b]8;;https://blood-lang.org\x07Blood\x1b]8;;\x07 and www.example.com/a_(b)\r\n")
+    provide { Host } {
+        let out: Vec<u32> = Vec.filled(64, 0u32)
+        let n1 = Sys.regex_find("[0-9a-f]{7,40}", "rev deadbeef01 and cafe1234 ok", mut out)
+        assert n1 == 2 && out[0] == 4 && out[1] == 14 && out[2] == 19 && out[3] == 27
+        let n2 = Sys.regex_find("id=([0-9]+)", "a id=42 b id=999", mut out)
+        assert n2 == 2 && out[0] == 5 && out[1] == 7 && out[2] == 13 && out[3] == 16
+        let url_hints = t.visible_hints(DEFAULT_URL_REGEX, true, "sadfjklewcmpgh")
+        assert url_hints.len() == 3
+        let hash_hints = t.visible_hints("[0-9a-f]{7,40}", false, "abcd")
+        assert hash_hints.len() == 1 && hash_hints[0].text == "0123456789abcdef"
+    }
+}
+
+// ---- Category 3: Pipes & OSC 133 Command Output ----
+
+test "cat3: OSC 133 command output tracking, visible_text, and real Sys.pipe_cmd" {
+    let t = Term.new(40, 8, 50)
+    t.feed_str("\x1b]133;A\x07$ cmd1\r\n\x1b]133;C\x07first cmd\r\n\x1b]133;D;0\x07")
+    t.feed_str("\x1b]133;A\x07$ cmd2\r\n\x1b]133;C\x07line one\r\nline two\r\n\x1b]133;D;0\x07")
+    t.feed_str("\x1b]133;A\x07$ ")
+    let out = t.last_command_output()
+    assert out is .Some(_)
+    if out is .Some(text) { assert text == "line one\nline two" }
+    // Also verify when 133;C and 133;D happen on a row that previously held 133;D!
+    let t2 = Term.new(40, 6, 20)
+    t2.feed_str("\x1b]133;A\x07$ \x1b]133;C\x07one\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;C\x07two\r\nthree\r\n\x1b]133;D;0\x07")
+    let out2 = t2.last_command_output()
+    assert out2 is .Some(_)
+    if out2 is .Some(text) { assert text.contains("two") && text.contains("three") }
+    assert t.visible_text().contains("line one")
+    // Verify flags survive reflow.
+    t.resize(25, 8)
+    verify_invariants(t)
+    assert t.last_command_output() is .Some(_)
+    // Verify real native pipe_cmd spawns and writes payload cleanly to child stdin.
+    provide { Host } {
+        let argv = pack_argv(["sh", "-c", "cat > /dev/null"])
+        assert Sys.pipe_cmd(argv.view_of(), "/tmp", "piped-ok-123\n")
+    }
+}
+
+// ---- Category 4: Multi-line & Cluster Search, Quote Selection, Word-Whitespace, Step ----
+
+test "cat4: Term.find spans wrapped lines, grapheme clusters, and cluster-adjacent ASCII" {
+    let t = Term.new(10, 4, 20)
+    t.feed_str("hello_wrapped_token\r\n")
+    t.feed_str("👩\u{200d}🚀 alpha e\u{301} beta\r\n")
+    t.feed_str("upper CaseWord\r\n")
+    // Multi-line wrapped search (rows 0-1)
+    let w = t.find("wrapped_token", Point { row: 3, col: 9 }, true)
+    assert w is .Some(_)
+    if w is .Some(r) {
+        assert r.from.row == 0 && r.to.row == 1
+        assert t.text_of(r) == "wrapped_token"
+    }
+    // ASCII match on a row that ALSO has emoji & combining clusters (tests direct->slow cluster safety!)
+    let a = t.find("alpha", Point { row: 3, col: 9 }, true)
+    assert a is .Some(_)
+    if a is .Some(r) { assert t.text_of(r) == "alpha" }
+    let b = t.find("beta", Point { row: 0, col: 0 }, false)
+    assert b is .Some(_)
+    if b is .Some(r) { assert t.text_of(r) == "beta" }
+    // Grapheme cluster search itself
+    let e = t.find("e\u{301}", Point { row: 0, col: 0 }, false)
+    assert e is .Some(_)
+    // Case sensitivity (uppercase in query forces exact match)
+    assert t.find("CaseWord", Point { row: 0, col: 0 }, false) is .Some(_)
+    assert t.find("caseWord", Point { row: 0, col: 0 }, false).is_none()
+    assert t.find("caseword", Point { row: 0, col: 0 }, false) is .Some(_)
+    // Space-prefixed search
+    assert t.find(" Case", Point { row: 0, col: 0 }, false) is .Some(_)
+}
+
+test "cat4: quote selection, whitespace word selection, and keyboard selection steppers" {
+    let t = Term.new(40, 4, 10)
+    t.feed_str("say \"hello world\" and /usr/local/bin/foo\r\n")
+    let q = t.range_of_ex(Selection { on: true, kind: .Quote, from: Point { row: 0, col: 7 }, to: Point { row: 0, col: 7 } }, " \t\"'")
+    assert q is .Some(_)
+    if q is .Some(r) { assert t.text_of(r) == "hello world" }
+    // Outside quotes falls back to row selection.
+    let q_out = t.range_of_ex(Selection { on: true, kind: .Quote, from: Point { row: 0, col: 1 }, to: Point { row: 0, col: 1 } }, " \t\"'")
+    assert q_out is .Some(_)
+    if q_out is .Some(r) { assert r.from.col == 0 && r.to.col == 39 }
+    // WordWhitespace includes slashes/punctuation up to spaces.
+    let ws = t.range_of_ex(Selection { on: true, kind: .WordWhitespace, from: Point { row: 0, col: 28 }, to: Point { row: 0, col: 28 } }, " \t/")
+    assert ws is .Some(_)
+    if ws is .Some(r) { assert t.text_of(r) == "/usr/local/bin/foo" }
+    // Keyboard steppers
+    let p0 = Point { row: 0, col: 0 }
+    let p1 = t.step_cell(p0, true)
+    assert p1 == Point { row: 0, col: 1 }
+    let pw = t.step_word(p0, true, false, " \t\"")
+    assert pw.col == 2
+}
+
+// ---- Category 5: XKB Keysym Resolution & 1034/1035/1036 Key Encoding ----
+
+test "cat5: native Sys.keysym, resolve_xkb_keys, and 1034/1035/1036 key encoding" {
+    provide { Host } {
+        assert Sys.keysym("XF86Copy") == 0x1008ff57
+        assert Sys.keysym("XF86Paste") == 0x1008ff6d
+        assert Sys.keysym("KP_Add") == 0xffab
+        assert Sys.keysym("Print") == 0xff61
+        let mute = Sys.keysym("XF86AudioMute")
+        assert mute != 0
+        let cfg = Config.new()
+        assert cfg.set("key", "XF86AudioMute=clear")
+        assert !cfg.raw_keys.is_empty()
+        resolve_xkb_keys(mut cfg)
+        assert cfg.raw_keys.is_empty()
+        let found = false
+        for b in cfg.keys { if b.sym == mute && b.name == "clear" { found = true } }
+        assert found
+    }
+    // 1036 (metaSendsEscape=false) + 1034 (eightBitInput=true): Alt+a sends UTF-8 U+00E1 ('á' = 0xc3 0xa1)
+    let m = Modes { meta_escape: false, eight_bit_meta: true }
+    let k = Key { sym: 'a', mods: ALT, action: 1, text: "a" }
+    let out = std.bytes.Bytes.new()
+    encode_key(k, m, 0, mut out)
+    let ob = out.view_of()
+    assert ob.len() == 2 && ob[0] == 0xc3 && ob[1] == 0xa1
+    // Default (meta_escape=true): Alt+a sends ESC a
+    let m2 = Modes {}
+    let out2 = std.bytes.Bytes.new()
+    encode_key(k, m2, 0, mut out2)
+    let ob2 = out2.view_of()
+    assert ob2.len() == 2 && ob2[0] == 27 && ob2[1] == 'a'
+    // 1035 NumLock override in keypad application mode (NumLock on overrides app_keypad)
+    let m3 = Modes { app_keypad: true, numlock_override: true }
+    let kp = Key { sym: 0xffb5, mods: NUM, action: 1, text: "5" }
+    let out3 = std.bytes.Bytes.new()
+    encode_key(kp, m3, 0, mut out3)
+    assert std.text.from_utf8_lossy(out3) == "5"
+    // Without NumLock, app_keypad sends ESC O u
+    let kp_app = Key { sym: 0xffb5, mods: 0, action: 1, text: "5" }
+    let out4 = std.bytes.Bytes.new()
+    encode_key(kp_app, m3, 0, mut out4)
+    assert std.text.from_utf8_lossy(out4) == "\x1bOu"
+}
+
+// ---- Category 6: CSD Hit Testing & Layout ----
+
+test "cat6: csd_hit buttons, titlebar, and all 8 resize edges" {
+    assert csd_hit(10.0, 10.0, 800, 600, 26, 4, 26) == CSD_TITLE
+    assert csd_hit(790.0, 10.0, 800, 600, 26, 4, 26) == CSD_CLOSE
+    assert csd_hit(760.0, 10.0, 800, 600, 26, 4, 26) == CSD_MAX
+    assert csd_hit(735.0, 10.0, 800, 600, 26, 4, 26) == CSD_MIN
+    assert csd_hit(1.0, 1.0, 800, 600, 26, 4, 26) == CSD_EDGE_BASE + 5
+    assert csd_hit(799.0, 599.0, 800, 600, 26, 4, 26) == CSD_EDGE_BASE + 10
+    assert csd_hit(400.0, 300.0, 800, 600, 26, 4, 26) == CSD_NONE
+    assert csd_edge_cursor(5) == "nw-resize"
+    assert csd_edge_cursor(10) == "se-resize"
+    let c = Config.new()
+    let l = place_with_csd(c, Cell { w: 10, h: 20 }, 800, 600, 1.0, false, 26, 4)
+    assert l.y >= 30 && l.x >= 4 && l.cols >= 2 && l.rows >= 1
+}
+
+// ---- Category 7: OSC 99 Desktop Notifications & Bell / Flash ----
+
+test "cat7: OSC 99 multi-chunk, base64, query, close, alive, and OSC 555 flash" {
+    let t = Term.new(80, 24, 10)
+    // Query
+    t.feed_str("\x1b]99;i=q1:p=?;\x1b\\")
+    let r = std.text.from_utf8_lossy(t.reply)
+    assert r.starts_with("\x1b]99;i=q1:p=?;") && r.contains("buttons")
+    // Multi-chunk with base64 title, body, urgency=2, buttons, close report
+    t.events.clear()
+    t.feed_str("\x1b]99;i=n42:d=0:p=title:e=1:u=2:c=1:w=3000;SGVsbG8=\x1b\\")
+    assert t.events.is_empty()
+    t.feed_str("\x1b]99;i=n42:d=0:p=body;World\x1b\\")
+    assert t.events.is_empty()
+    t.feed_str("\x1b]99;i=n42:d=1:p=buttons;OK\x1b\\")
+    assert t.events.len() == 1
+    if t.events[0] is .Notify99(req) {
+        assert req.id == "n42" && req.title == "Hello" && req.body == "World"
+        assert req.urgency == 2 && req.report_close && req.expire_ms == 3000
+        assert req.buttons.len() == 1 && req.buttons[0] == "OK"
+    } else { assert false }
+    // Close, alive, and OSC 555 flash
+    t.events.clear()
+    t.feed_str("\x1b]99;i=n42:p=close;\x1b\\\x1b]99;i=a1:p=alive;\x1b\\\x1b]555\x1b\\")
+    assert t.events.len() == 3
+    assert t.events[2] is .Flash
+}
+
+// ---- Category 8: All 230 Unicode 16.0 Octants, 156 Legacy Computing, Dithered Shades, Dark/Light Config ----
+
+test "cat8: all 230 octants, 156 legacy computing sprites, and dithered shades" {
+    for cp in 0x1cd00..0x1cde6u32 {
+        assert is_sprite(cp)
+        let c = draw_sprite_ex(cp, 12, 24, 2.0, true)
+        let sum: u64 = 0
+        for px in c.a { sum += px.to_u64() }
+        assert sum > 0
+    }
+    for cp in 0x1fb00..0x1fb9cu32 {
+        assert is_sprite(cp)
+        let c = draw_sprite_ex(cp, 12, 24, 2.0, false)
+        assert c.a.len() == 12 * 24
+    }
+    // Dithered shade has both 0 and 255 pixels, whereas solid shade uses uniform alpha (~128).
+    let dither = draw_sprite_ex(0x2592, 12, 24, 2.0, false)
+    let solid = draw_sprite_ex(0x2592, 12, 24, 2.0, true)
+    let has_zero = false
+    let has_full = false
+    for px in dither.a {
+        if px == 0 { has_zero = true }
+        if px == 255 { has_full = true }
+    }
+    assert has_zero && has_full
+    assert solid.a[0] > 100 && solid.a[0] < 160
+}
+
+// ---- Category 9: VT Emulation Parity (OSC 1/11a/66/176, DECCARA/DECRARA, XTPUSHCOLORS, XTSMGRAPHICS, SS2/SS3, Modes) ----
+
+test "cat9: OSC 1, OSC 11 alpha, OSC 66 text sizing, OSC 176, DECCARA/DECRARA, XTPUSH/POPCOLORS" {
+    let t = Term.new(30, 6, 20)
+    t.feed_str("\x1b]1;myicon\x07\x1b]176;my.app.id\x07\x1b]11;[75]#112233\x07")
+    assert t.icon_title == "myicon"
+    assert t.colors.bg == 0x112233
+    let saw_opacity = false
+    let saw_appid = false
+    for ev in t.events {
+        if ev is .Opacity(a) { assert a > 0.74 && a < 0.76; saw_opacity = true }
+        if ev is .AppId(id) { assert id == "my.app.id"; saw_appid = true }
+    }
+    assert saw_opacity && saw_appid
+
+    // OSC 66 text sizing
+    t.feed_str("\x1b[2J\x1b[H\x1b]66;w=2;A\x1b\\B")
+    assert t.cur.x == 3
+    verify_invariants(t)
+
+    // DECCARA & DECRARA
+    t.feed_str("\x1b[2J\x1b[Habcdef\x1b[1;2;1;4;1$$r")
+    assert (t.styles.list[cell_style(t.grid.cells[t.grid.line(0) * t.cols + 2])].attr & BOLD) != 0
+    assert (t.styles.list[cell_style(t.grid.cells[t.grid.line(0) * t.cols + 0])].attr & BOLD) == 0
+    t.feed_str("\x1b[1;2;1;4;1$$t")
+    assert (t.styles.list[cell_style(t.grid.cells[t.grid.line(0) * t.cols + 2])].attr & BOLD) == 0
+
+    // XTPUSHCOLORS / XTPOPCOLORS / XTREPORTCOLORS
+    let orig1 = t.colors.list[1]
+    t.reply.clear()
+    t.feed_str("\x1b[#P\x1b]4;1;#abcdef\x1b\\\x1b[#R")
+    assert t.colors.list[1] == 0xabcdef
+    assert std.text.from_utf8_lossy(t.reply) == "\x1b[1#Q"
+    t.feed_str("\x1b[#Q")
+    assert t.colors.list[1] == orig1
+}
+
+test "cat9: XTSMGRAPHICS, SS2/SS3, DCS =1s/=2s, Window Ops, 2027/2033/1070/8452/737769, XTGETTCAP" {
+    let t = Term.new(80, 24, 10)
+    t.win_w = 800; t.win_h = 480; t.screen_w = 1920; t.screen_h = 1080
+    // XTSMGRAPHICS
+    t.feed_str("\x1b[?1;1S\x1b[?1;3;512S\x1b[?2;1S")
+    let r = std.text.from_utf8_lossy(t.reply)
+    assert r.contains("\x1b[?1;0;1024S") && r.contains("\x1b[?1;0;512S") && r.contains("\x1b[?2;0;640;384S")
+    // SS2 single-shift to DEC Special Graphics (only 1 char becomes ─, next is literal q)
+    t.feed_str("\x1b[2J\x1b[H\x1b*0\x1bNqq")
+    assert t.screen_text().starts_with("─q")
+    // Legacy DCS =1s / =2s sync
+    t.feed_str("\x1bP=1s\x1b\\")
+    assert t.modes.sync
+    t.feed_str("\x1bP=2s\x1b\\")
+    assert !t.modes.sync
+    // Window ops & visibility report
+    t.reply.clear()
+    t.feed_str("\x1b[11t\x1b[14;2t\x1b[15t\x1b[?998n")
+    let wr = std.text.from_utf8_lossy(t.reply)
+    assert wr.contains("\x1b[1t") && wr.contains("\x1b[4;480;800t") && wr.contains("\x1b[5;1080;1920t") && wr.contains("\x1b[?999;1n")
+    // 2033 visibility report: enabling 2033 sends initial visible report, then report_visibility sends hidden report
+    t.reply.clear()
+    t.feed_str("\x1b[?2033h")
+    t.visible = false
+    t.report_visibility()
+    assert std.text.from_utf8_lossy(t.reply) == "\x1b[?999;1n\x1b[?999;2n"
+    // 2027 grapheme cluster toggle + WcsWidth vs DoubleWidth
+    let tw = Term.new(20, 2, 0)
+    tw.grapheme_width = .WcsWidth
+    tw.feed_str("❤\u{fe0f}a")
+    assert tw.cur.x == 2
+    let td = Term.new(20, 2, 0)
+    td.grapheme_width = .DoubleWidth
+    td.feed_str("❤\u{fe0f}a")
+    assert td.cur.x == 3
+    // 737769 IME toggle
+    t.events.clear()
+    t.feed_str("\x1b[?737769l\x1b[?737769h")
+    assert t.events.len() == 2
+    // XTGETTCAP extended capabilities
+    t.reply.clear()
+    t.feed_str("\x1bP+q544e;536d756c78;53796e63;636f6c6f7273\x1b\\")
+    let cap = std.text.from_utf8_lossy(t.reply)
+    assert cap.contains("1+r544e=") && cap.contains("1+r536d756c78=") && cap.contains("1+r53796e63=") && cap.contains("1+r636f6c6f7273=")
+}
+
+test "cat9: extended fuzzer with all new VT sequences preserves invariants" {
+    let parts: Vec<str> = [
+        "\x1b]99;i=a:d=0:p=title;hi\x1b\\", "\x1b]99;i=a:d=1:p=body;yo\x1b\\", "\x1b]99;p=?;\x1b\\"
+        "\x1b]66;w=2;日\x1b\\", "\x1b]66;w=1;A\x1b\\", "\x1b]66;w=2;X\x1b\\", "\x1b]11;[50]#123456\x1b\\"
+        "\x1b]1;ic\x07", "\x1b]176;id\x07", "\x1b]555\x07", "\x1b]133;A\x07", "\x1b]133;C\x07", "\x1b]133;D;0\x07"
+        "\x1b[1;1;5;10;1;4$$r", "\x1b[1;1;5;10;7$$t", "\x1b[#P", "\x1b[#Q", "\x1b[#R", "\x1b[?1;1S", "\x1b[?2;1S"
+        "\x1b*0\x1bNq", "\x1b+0\x1bOq", "\x1bP=1s\x1b\\", "\x1bP=2s\x1b\\", "\x1b[?2027l", "\x1b[?2027h"
+        "\x1b[?1070l", "\x1b[?1070h", "\x1b[?8452h", "\x1b[?8452l", "\x1b[?2033h", "\x1b[?737769h"
+        "\x1b[22;1t", "\x1b[23;1t", "\x1b[22;2t", "\x1b[23;2t", "\x1b[11t", "\x1b[14;2t", "\x1b[19t"
+        "hello", "日本語", "👩\u{200d}🚀", "\r\n"
+    ]
+    let seed: u64 = 0x123456789abcdef0
+    let t = Term.new(24, 8, 30)
+    for step in 0..40000u64 {
+        seed ^= seed << 13
+        seed ^= seed >> 7
+        seed ^= seed << 17
+        t.feed_str(parts[(seed >> 8) % parts.len()])
+        if step % 113 == 0 { t.resize(1 + (seed >> 20) % 30, 1 + (seed >> 30) % 12) }
+        if step % 199 == 0 { t.reply.clear(); t.events.clear(); verify_invariants(t) }
+    }
+    verify_invariants(t)
+}
+
+// ---- Category 10: Config Include, Cycle Guard, Environment, Section Overrides ----
+
+test "cat10: config include (normal, optional missing, required missing, cycle guard) & environment" {
+    provide { std.sys.MemFs } {
+        let base = "/mem/main.conf"
+        let child = "/mem/child.conf"
+        let b1: [u8] = "scrollback = 42000\n[environment]\nMY_VAR = hello\nDROP_ME =\n"
+        let b2: [u8] = "include = $child\ninclude = -/mem/missing-optional.conf\nfont-size = 13\n"
+        std.sys.Fs.make_dir_all("/mem")?
+        std.sys.Fs.write(child, b1.to_vec())?
+        std.sys.Fs.write(base, b2.to_vec())?
+        let paths = Paths { config: base.clone(), config_dir: "/mem", omarchy: "/mem/no-omarchy", home: "/mem", system_configs: [] }
+        let start = Start { args: std.bytes.Bytes.new(), settings: [("bell.visual", "yes"), ("csd.size", "32")] }
+        let cfg = load_config(paths, start)
+        assert cfg.problems.is_empty()
+        assert cfg.scrollback == 42000
+        assert cfg.size == 13.0
+        assert cfg.bell_visual && cfg.csd_size == 32
+        assert cfg.env_set.len() == 1 && cfg.env_set[0].0 == "MY_VAR" && cfg.env_set[0].1 == "hello"
+        assert cfg.env_unset.len() == 1 && cfg.env_unset[0] == "DROP_ME"
+        // Cyclic include must terminate cleanly and report depth error.
+        let b_cyc: [u8] = "include = $base\n"
+        std.sys.Fs.write(child, b_cyc.to_vec())?
+        let empty_set2: Vec<(str, str)> = []
+        let cfg_cyc = load_config(paths, Start { args: std.bytes.Bytes.new(), settings: move empty_set2 })
+        assert !cfg_cyc.problems.is_empty()
+        // Required missing include must record a problem (used by `-C` / `--check-config`).
+        let b_miss: [u8] = "include = /mem/missing-required.conf\n"
+        std.sys.Fs.write(base, b_miss.to_vec())?
+        let empty_set3: Vec<(str, str)> = []
+        let cfg_bad = load_config(paths, Start { args: std.bytes.Bytes.new(), settings: move empty_set3 })
+        assert !cfg_bad.problems.is_empty()
+    }
+}

@@ -214,7 +214,7 @@ pub fn Term.osc(mut t: Term, d: [u8]) {
             let slot = t.grid.line(t.cur.y)
             match rest[0] {
                 'A' => { t.grid.info[slot].flags |= PROMPT }
-                'C' => { t.grid.info[slot].flags |= OUTPUT }
+                'C' => { t.grid.info[slot].flags = (t.grid.info[slot].flags & (OUTPUT_END ^ 0xff)) | OUTPUT }
                 'D' => { t.grid.info[slot].flags |= OUTPUT_END }
                 _ => {}
             }
