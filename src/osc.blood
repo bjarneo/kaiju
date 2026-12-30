@@ -1,7 +1,7 @@
 /// The strings that programs send: OSC, DCS and APC.
 namespace kaiju
 
-pub const VERSION: str = "0.6.0"
+pub const VERSION: str = "0.6.1"
 
 /// Split `d` at the first `;`.
 priv fn cut(d: [u8]) -> ([u8], [u8]) {
