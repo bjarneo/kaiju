@@ -135,12 +135,13 @@
     <dl>
       <div><dt>Panes</dt><dd>Split the window to the right or down, or use one of 9 layouts. Drag a gap to change the sizes.</dd></div>
       <div><dt>Tabs</dt><dd>Each tab has a kanji number and its own panes.</dd></div>
+      <div><dt>Server mode</dt><dd>Run <code>kaiju --server</code> and open instant windows with <code>kaijuclient</code>, sharing Wayland, EGL and fonts.</dd></div>
+      <div><dt>Hints &amp; search</dt><dd>Open or copy URLs and custom regex matches with jump labels (<code>ctrl+shift+y</code>), search wrapped scrollback, and pipe output to any command.</dd></div>
       <div><dt>Shaders</dt><dd>11 looks run on the graphics card. Kaiju starts without one. Press <code>ctrl+shift+s</code> to choose, or add your own.</dd></div>
-      <div><dt>Glass</dt><dd>Make the window transparent, or put a picture behind the text.</dd></div>
-      <div><dt>Colors</dt><dd>Kaiju uses the 16 colors of your Omarchy theme. Open windows follow when you change the theme.</dd></div>
-      <div><dt>Images</dt><dd>Programs show images with the kitty protocol or Sixel.</dd></div>
-      <div><dt>Text</dt><dd>Ligatures, emoji, wide characters, input methods and all underline styles work.</dd></div>
-      <div><dt>Programs</dt><dd>The kitty keyboard protocol, all mouse modes, hyperlinks and synchronized output work. Programs also work over SSH without a terminfo file.</dd></div>
+      <div><dt>Glass &amp; CSD</dt><dd>Transparent glass, compositor blur, background pictures, linear-gamma blending, dark/light theme pairs, and optional client-side titlebars.</dd></div>
+      <div><dt>Colors</dt><dd>Kaiju uses the 16 colors of your Omarchy theme and switches cleanly between dark and light palettes.</dd></div>
+      <div><dt>Images &amp; glyphs</dt><dd>Kitty graphics, Sixel, font fallbacks, OpenType features, ligatures, emoji, and procedural Unicode 16 octants and legacy computing glyphs.</dd></div>
+      <div><dt>Programs</dt><dd>Kitty keyboard, full <code>OSC 99</code> desktop notifications, <code>OSC 66</code> text sizing, <code>OSC 133</code> shell integration, <code>kaiju</code> terminfo, and full Wayland touch &amp; IME.</dd></div>
     </dl>
   </div>
   <div>
@@ -200,7 +201,9 @@ make install
       <div><dt>ctrl+shift+enter</dt><dd>Open a pane in the next place of the layout</dd></div>
       <div><dt>ctrl+alt+arrows</dt><dd>Go to the pane in that direction</dd></div>
       <div><dt>ctrl+shift+z</dt><dd>Show only this pane, or show all panes again</dd></div>
-      <div><dt>ctrl+shift+f</dt><dd>Search</dd></div>
+      <div><dt>ctrl+shift+f</dt><dd>Modal scrollback search</dd></div>
+      <div><dt>ctrl+shift+y</dt><dd>Open URLs with jump labels</dd></div>
+      <div><dt>ctrl+shift+u</dt><dd>Unicode hex input</dd></div>
       <div><dt>ctrl+shift+f1</dt><dd>Show all keys</dd></div>
     </dl>
   </div>
@@ -234,7 +237,7 @@ make install
     <a href="https://github.com/bjarneo/omarchy-kaiju-theme">Theme for Omarchy</a>
     <a href="https://x.com/iamdothash" rel="me">@iamdothash on X</a>
   </nav>
-  <small>Version <span id="version">0.4.0</span>, under the <a href="https://github.com/bjarneo/kaiju/blob/main/LICENSE">MIT license</a>. The terminal on this page runs the shader code of Kaiju in WebGL 2. The panes show small animations of this page, and the next tab replays a recording of <a href="https://github.com/bjarneo/cliamp">cliamp</a>. The type is JetBrains Mono, Noto Sans CJK and Noto Serif CJK, under the <a href="fonts/OFL-JetBrainsMono.txt">SIL Open Font License</a>.</small>
+  <small>Version <span id="version">0.5.0</span>, under the <a href="https://github.com/bjarneo/kaiju/blob/main/LICENSE">MIT license</a>. The terminal on this page runs the shader code of Kaiju in WebGL 2. The panes show small animations of this page, and the next tab replays a recording of <a href="https://github.com/bjarneo/cliamp">cliamp</a>. The type is JetBrains Mono, Noto Sans CJK and Noto Serif CJK, under the <a href="fonts/OFL-JetBrainsMono.txt">SIL Open Font License</a>.</small>
 </footer>
 </body>
 </html>

@@ -6,7 +6,7 @@ Kaiju is for Linux only, and it needs a Wayland desktop.
 
 ## Install options
 
-`make install` puts Kaiju in `~/.local`. To install it for all users, build it first, and then set `PREFIX`:
+`make install` puts `kaiju`, the `kaijuclient` symlink, the desktop entry, icon, and compiled `kaiju`/`kaiju-direct` terminfo entries into `~/.local`. To install for all users, build first and set `PREFIX`:
 
 ```sh
 make
@@ -115,47 +115,140 @@ kaiju --layout=main -e nvim
 | `ctrl+shift+period`, `ctrl+shift+comma` | Next and previous shader |
 | `ctrl+shift+b`, `ctrl+shift+g` | Choose a background, or go to the next one |
 | `ctrl+shift+o` | Turn the transparent mode on or off |
-| `ctrl+shift+f` | Search |
-| `ctrl+plus`, `ctrl+minus`, `ctrl+0` | Change the size of the font |
-| `ctrl+shift+up`, `ctrl+shift+down` | Go to the previous or next prompt |
+| `ctrl+shift+f` | Modal scrollback search |
+| `ctrl+shift+y` | Keyboard URL hint mode (`show-urls-launch`) |
+| `ctrl+shift+u` | Built-in Unicode hex input (`u+XXXX`) |
+| `ctrl+plus`, `ctrl+minus`, `ctrl+0` | Change the size of the font (also `ctrl+wheel` and `KP_Add`/`KP_Subtract`/`KP_0`) |
+| `ctrl+shift+up`, `ctrl+shift+down` | Go to the previous or next prompt (`OSC 133;A`) |
 | `f11` | Fullscreen |
 | `ctrl+shift+f1` | Show all keys |
 
 The keys for splits and layouts are in [Panes](#panes).
 
-Hold `ctrl` and click to open a link. Hold `shift` to select text while a program uses the mouse. Hold `ctrl` or `alt` and drag to select a block.
+Hold `ctrl` and click to open a link. Hold `shift` (configurable via `selection-override-modifiers`) to select text while a program uses the mouse. Hold `ctrl` or `alt` and drag to select a block. Double-click selects a word, `ctrl` + double-click selects a whitespace-delimited word, triple-click selects quoted text (falling back to the row), quad-click selects a full row, and right-click extends the selection.
 
-To change a key, add a line to the settings file. The action `none` removes a key.
+To change a key, add a `key = COMBO=ACTION` line or use INI `[key-bindings]`, `[search-bindings]`, `[mouse-bindings]`, `[url-bindings]`, or `[text-bindings]` sections. Arbitrary XKB keysym names (`XF86*`, `KP_*`, `Print`, etc.) are resolved via `libxkbcommon`. The action `none` removes a key.
 
-```
+```ini
 key = alt+shift+enter=split-right
 key = alt+enter=split-down
 key = ctrl+shift+k=none
 key = alt+g=text:git status\n
+key = ctrl+shift+p=pipe-visible:[sh -c 'cat > /tmp/screen.txt']
+
+[key-bindings]
+show-urls-copy = Control+Shift+Y
+pipe-command-output = [wl-copy] Control+Shift+E
+color-theme-toggle = Control+Shift+M
 ```
 
-These actions have no key: `close-tab`, `next-layout`, `previous-layout`, `swap-left`, `swap-right`, `swap-up` and `swap-down`. The `swap` actions put the pane in the place of the pane next to it.
+Additional bindable actions include `close-tab`, `next-layout`, `previous-layout`, `swap-left`/`right`/`up`/`down`, `minimize`, `maximize`, `quit`, `scroll-half-page-up`/`down`, `show-urls-launch`, `show-urls-persistent`, `show-urls-copy`, `regex-launch:<name>`, `regex-copy:<name>`, `pipe-visible:<cmd>`, `pipe-scrollback:<cmd>`, `pipe-selected:<cmd>`, `pipe-command-output:<cmd>`, `unicode-input`, `color-theme-switch-dark`, `color-theme-switch-light`, and `color-theme-toggle`.
+
+## Server and client mode
+
+Run a single daemon process that shares one Wayland connection, EGL context, and font cache across all windows:
+
+```sh
+kaiju --server                         # listens on $XDG_RUNTIME_DIR/kaiju-$WAYLAND_DISPLAY.sock
+kaiju --server=/tmp/my-kaiju.sock      # custom socket path
+kaiju --server=3                       # inherit pre-bound fd (systemd socket activation)
+kaiju --server --print-pid=/tmp/k.pid  # write server PID (or `stdout`) once ready
+```
+
+Open windows from the daemon with `kaiju client` or the `kaijuclient` symlink:
+
+```sh
+kaijuclient -D "$PWD" -T "Build" -o opacity=0.9 -- make test
+kaijuclient --no-wait -E               # return immediately; forward client environment
+```
+
+Client exit codes mirror `footclient`: the child exit status on normal exit, `220` for client/socket errors, and `230` for server-side errors.
+
+## URL and custom regex hints
+
+Press `ctrl+shift+y` (or bind `show-urls-persistent` / `show-urls-copy`) to label every visible URL and `OSC 8` hyperlink with prefix-free jump letters. Type a label to launch (`url-launch`, default `xdg-open ${url}`) or copy it; press `t` to preview the full URI inline, or `Escape` to cancel. Typing the final label character in uppercase inserts the match into the terminal when `uppercase-regex-insert = true`.
+
+Define custom hint modes with `[regex:<name>]` and bind `regex-launch:<name>` or `regex-copy:<name>`:
+
+```ini
+[url]
+launch = xdg-open ${url}
+osc8-underline = always
+style = curly
+label-letters = sadfjklewcmpgh
+
+[regex:hashes]
+regex = [0-9a-f]{7,40}
+launch = sh -c 'printf %s "$1" | wl-copy' _ ${match}
+
+[key-bindings]
+regex-copy:hashes = Control+Shift+H
+```
+
+## Piping terminal output
+
+Bind `pipe-visible:[CMD]`, `pipe-scrollback:[CMD]`, `pipe-selected:[CMD]`, or `pipe-command-output:[CMD]` to feed terminal text directly to a command's stdin without leaving the keyboard. `pipe-command-output` uses `OSC 133;C` / `OSC 133;D` shell integration markers to capture the output of the most recent command.
+
+## Modal search and scrollback indicator
+
+Press `ctrl+shift+f` to search across wrapped lines and grapheme clusters (case-insensitive unless the query contains an uppercase letter). While searching:
+
+- Move and edit inside the search box (`left`/`right`, `ctrl+left`/`right`, `home`/`end`, `ctrl+u`/`ctrl+k`, `ctrl+backspace`, `alt+d`, `ctrl+v` paste, `ctrl+shift+u` Unicode input).
+- Extend the active match selection from the keyboard (`shift+left`/`right`, `ctrl+w`, `ctrl+shift+w`, `shift+up`/`down`).
+- Press `Enter` to commit the match to the primary selection, or `Escape` to cancel and restore the previous viewport position. Press `ctrl+r` with an empty query to recall the last search.
+
+All search keys can be customized under `[search-bindings]`. When scrolled back, Kaiju shows a scrollback position indicator controlled by `scrollback-indicator-position` (`none`, `fixed`, `relative`) and `scrollback-indicator-format` (`percentage`, `line`, or a custom string).
+
+## Client-side decorations and windowing
+
+Kaiju negotiates server-side decorations by default and falls back to client-side decorations (`titlebar`, minimize/maximize/close buttons, and resize borders) when the compositor requests CSD or when `csd-preferred = client` (or `[csd] preferred = client`).
+
+Windowing options include compositor background blur (`window-blur = true` via `ext-background-effect-v1`), `toplevel-tag` (`xdg-toplevel-tag-v1`), `initial-window-size-pixels`, `initial-window-size-chars`, `initial-window-mode` (`windowed`, `maximized`, `fullscreen`), `resize-by-cells`, `resize-keep-grid`, `resize-delay-ms`, and `locked-title`.
+
+## Desktop notifications and bells
+
+Kaiju implements the Kitty `OSC 99` desktop notification protocol (multi-chunk payloads, base64 encoding, `p=?` capability queries, urgency, category, icon, `expire-time`, interactive buttons, `replace-id`, `close`, `alive`, `inhibit-when-focused`, and window activation via `xdgtoken=`) alongside `OSC 9` and `OSC 777`. Configure commands under `[desktop-notifications]`.
+
+Bell behavior is configurable under `[bell]`: `system` (`xdg-system-bell-v1`), `urgent` (`xdg-activation-v1`, with a red window-margin fallback on compositors without activation), `visual` (screen flash, also triggered by `OSC 555`), `notify`, `command`, and `command-focused`.
 
 ## Settings
 
-The first start writes `~/.config/kaiju/config` with all settings and their default values. Open windows follow when you save the file.
+The first start writes `~/.config/kaiju/config` with all settings and their default values. Both flat `key = value` settings and INI `[sections]` (`[main]`, `[colors-dark]`, `[colors-light]`, `[url]`, `[bell]`, `[desktop-notifications]`, `[scrollback]`, `[cursor]`, `[mouse]`, `[touch]`, `[csd]`, `[security]`, `[environment]`, `[key-bindings]`, `[search-bindings]`, `[mouse-bindings]`, `[regex:<name>]`) are supported. Open windows reload live when you save the file.
 
-```
+Use `include = path/to/extra.conf` (prefix with `-` for optional files that don't error when missing) to split configuration across files; Kaiju also falls back to `$XDG_CONFIG_DIRS/kaiju/config`. Validate a config file without opening a window using `kaiju -C` (`--check-config`, exits `0` or `230`).
+
+```ini
+font = JetBrains Mono, Noto Color Emoji
 font-size = 10
+font-features = +calt,+liga
+dpi-aware = true
 padding = 20
 margin = 8
 shader = phosphor
 opacity = 0.9
+gamma-correct-blending = true
 background-image = omarchy
 background-dim = 0.6
 tab-numbers = kanji
 ```
 
-Each setting also works for one window, for example `kaiju --shader=neon --opacity=0.8`.
+Each setting also works for one window via `--KEY=VALUE` or `-o [SECTION.]KEY=VALUE`, for example `kaiju -o bell.visual=yes --shader=neon --opacity=0.8`.
 
-### Colors
+### Fonts, sprites, and rendering
 
-Kaiju reads the 16 ANSI colors, the background, the cursor and the selection from the current Omarchy theme. It changes them when you change the theme. To replace one color, use `palette = 1=#ff5555`, `background = #101010` or `foreground = #eeeeee`.
+- Comma-separated fallback lists (`font = Primary, Fallback`), separate `font-bold`, `font-italic`, and `font-bold-italic`, OpenType `font-features`, `font-size-adjustment` (`pt`/`px`/`%`), `letter-spacing`, `horizontal-letter-offset`, `vertical-letter-offset`, `underline-offset`, `underline-thickness`, `strikeout-thickness`, `dpi-aware`, bitmap `scaling-filter` (`box`, `nearest`, `bicubic`, `lanczos2`, `lanczos3`), and `font-monospace-warn`.
+- Procedural box drawing, blocks, braille, Powerline, sextants, all 230 Unicode 16.0 octants (`U+1CD00..U+1CDE5`), and 156 Legacy Computing glyphs (`U+1FB00..U+1FB9B`), controlled by `box-drawings-uses-font-glyphs`, `box-drawing-base-thickness`, and `box-drawing-solid-shades` (`false` draws crisp checkerboard dithering).
+- `gamma-correct-blending = true` blends text in linear RGB (`GL_RGBA16F`), with configurable `surface-bit-depth` (`auto`, `8`, `10`, `16`), `alpha-mode` (`default`, `matching`, `all`), `bold-text-in-bright` (`no`, `yes`, `palette-based`), and cursor `block`/`beam`/`underline`/`hollow` plus `cursor-unfocused`, `cursor-blink-rate`, `cursor-beam-thickness`, and `cursor-underline-thickness`.
+
+### Colors and dark/light themes
+
+Kaiju reads the 16 ANSI colors, background, cursor, and selection from the current Omarchy theme and follows live theme switches. You can also define a dark/light pair via `[colors-dark]` and `[colors-light]` (or `theme-dark` / `theme-light` with `initial-color-theme = dark|light`) and switch on the fly with `color-theme-switch-dark`, `color-theme-switch-light`, `color-theme-toggle`, or `SIGUSR1` (dark) / `SIGUSR2` (light). Custom `dim0..dim7` (plus `dim-blend-towards` / `dim-amount`) and `sixel0..sixel15` palette entries are also supported.
+
+### Environment, login shells, and CLI options
+
+- Set or remove child environment variables with `[environment]`, `env = KEY=VAL`, and `unset-env = KEY`.
+- Start a login shell with `-L` / `--login-shell` (or `login-shell = true`), attach to an existing PTY with `--pty=PATH`, and configure utmp recording via `utmp-helper`.
+- Control diagnostic logging with `-d`/`--log-level` (`none`, `error`, `warning`, `info`), `-l`/`--log-colorize`, and `-S`/`--log-no-syslog`.
 
 ### Backgrounds
 
@@ -271,22 +364,25 @@ npx skills add bjarneo/kaiju
 
 ## Compatibility
 
-Kaiju sets `TERM=xterm-256color`, so programs also work over SSH without a terminfo file. It supports:
+Kaiju defaults to `TERM=xterm-256color` for seamless SSH compatibility and also ships its own `kaiju` and `kaiju-direct` terminfo entries in [assets/kaiju.terminfo](assets/kaiju.terminfo) (selectable via `-t`/`--term` or `term = kaiju`). It supports:
 
-- True color, all underline styles, hyperlinks, and ligatures
-- The kitty keyboard protocol, `modifyOtherKeys`, and bracketed paste
-- All mouse modes, focus events, and synchronized output
-- Kitty graphics and Sixel images
+- True color, all underline styles, `OSC 8` hyperlinks, `OSC 11` alpha (`[75]#rrggbb` / `rgba:...`), `OSC 66` text sizing, `OSC 133;A/C/D` shell integration, `OSC 176` app-id, `OSC 555` flash, and ligatures
+- Full `OSC 99` Kitty desktop notifications, `OSC 9`, and `OSC 777`
+- The kitty keyboard protocol, `modifyOtherKeys`, `SS2`/`SS3`, DEC modes `1001`, `1034`/`1035`/`1036`, `1042`, `1070`, `2027` (`grapheme-width-method`), `2033` + `CSI ? 998 n`, `8452`, `737769`, and bracketed paste
+- `DECCARA`/`DECRARA`, `XTPUSHCOLORS`/`XTPOPCOLORS`/`XTREPORTCOLORS`, `XTSMGRAPHICS`, extended `XTGETTCAP`, legacy `DCS =1s`/`=2s` sync, and window ops (`CSI 11/13/14;2/15/19/20/22/23 t`)
+- All mouse modes, Wayland touch (`wl_touch`), focus events, and synchronized output
+- Kitty graphics and Sixel images (configurable with `sixel = true|false`)
 - Emoji sequences, wide characters, and input methods
-- OSC 52 copy. A program can read the clipboard only with `clipboard-read = true`
+- `OSC 52` clipboard control via `osc52 = disabled|copy-enabled|paste-enabled|enabled` (default `copy-enabled`)
 
 Kaiju does not run on X11.
 
 ## Development
 
 ```sh
-make        # build
-make test   # run the tests
+make                          # build release binary (-O3)
+make test                     # run all unit, parity, and fuzzer tests
+.toolchain/blood bench        # run the 10-benchmark performance suite
 ```
 
 To draw a window into a file without a screen, use `--shot`:
@@ -297,15 +393,18 @@ build/kaiju --config=/dev/null --shader=neon --shot=neon.png --shot-size=720x450
 
 | Path | Content |
 |---|---|
-| `src/parse.blood`, `src/osc.blood` | The escape sequences |
-| `src/term.blood`, `src/grid.blood`, `src/cell.blood` | The screen and the scrollback |
-| `src/render.blood`, `src/shaders.blood`, `src/glyphs.blood`, `src/sprite.blood` | The picture |
-| `src/app.blood`, `src/split.blood` | The window, and the panes with their layouts |
-| `src/ctl.blood` | The local control socket protocol and `kaiju ctl` client |
-| `src/config.blood`, `src/keys.blood`, `src/main.blood` | The settings, the keys and the command line |
-| `native/` | The C code for Wayland, EGL, the PTY, the control socket, the fonts and the image files |
+| `src/parse.blood`, `src/osc.blood` | The escape sequences, `OSC 99`, `OSC 66`, `XTGETTCAP`, and VT modes |
+| `src/term.blood`, `src/grid.blood`, `src/cell.blood` | The screen, reflow, and scrollback |
+| `src/select.blood` | Selection modes, multi-line/cluster search, URL & regex hints, and pipe extractors |
+| `src/render.blood`, `src/shaders.blood`, `src/glyphs.blood`, `src/sprite.blood` | OpenGL 3.3 renderer, shaders, font fallback/shaping, and procedural sprites |
+| `src/app.blood`, `src/app_extras.blood`, `src/split.blood` | The window, CSD, notifications, hints, search UI, and pane layouts |
+| `src/server.blood`, `src/ctl.blood` | Server/client daemon mode and `kaiju ctl` control socket |
+| `src/config.blood`, `src/keys.blood`, `src/main.blood` | INI/flat settings, keybindings, key encoding, and CLI |
+| `src/bench.blood`, `src/parity_tests.blood`, `src/qa_sim_tests.blood`, `src/term_tests.blood` | Benchmarks, parity test suite, and invariant fuzzers |
+| `native/` | C bindings for Wayland, EGL, PTY, server/ctl sockets, Fontconfig/FreeType/HarfBuzz, and images |
+| `assets/kaiju.terminfo` | Terminfo definitions for `kaiju` and `kaiju-direct` |
 | `skills/kaiju/` | The agent skill for controlling and scripting Kaiju |
-| `tools/` | Generators for the width table, the Wayland protocols and the shaders of the page |
+| `tools/` | Generators for the width table, Wayland protocols, and website shaders |
 | `docs/` | The page at https://bjarneo.github.io/kaiju/ |
 
 The page runs the shaders of the terminal in WebGL 2. After you change a shader, write `docs/shaders.js` again:

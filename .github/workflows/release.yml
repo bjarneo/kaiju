@@ -57,7 +57,7 @@ jobs:
       - name: Install the packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends make clang libwayland-dev libxkbcommon-dev libegl-dev libgl-dev \
+          sudo apt-get install -y --no-install-recommends make clang ncurses-bin libwayland-dev libxkbcommon-dev libegl-dev libgl-dev \
             libfreetype-dev libharfbuzz-dev libfontconfig-dev libpng-dev libturbojpeg0-dev libwebp-dev \
             libegl-mesa0 libgl1-mesa-dri fonts-jetbrains-mono
 
@@ -86,8 +86,8 @@ jobs:
           make install BLOOD=.toolchain/blood PREFIX= DESTDIR="$NAME"
           install -Dm644 -t "$NAME/share/doc/kaiju" MANUAL.md LICENSE
           install -Dm644 -t "$NAME/share/doc/kaiju/blood" .toolchain/LICENSE .toolchain/THIRD-PARTY-NOTICES.md .toolchain/UNICODE-LICENSE.txt
-          # Add only the files. If the archive has the folders, tar changes the permissions of folders such as ~/.local/share.
-          find "$NAME" -type f | sort | tar -czf "$NAME.tar.gz" --owner=0 --group=0 --files-from=-
+          # Add files and symlinks (e.g. bin/kaijuclient -> kaiju) without directory entries so tar does not alter ~/.local/share permissions.
+          find "$NAME" \( -type f -o -type l \) | sort | tar -czf "$NAME.tar.gz" --owner=0 --group=0 --files-from=-
           tar -tzf "$NAME.tar.gz"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

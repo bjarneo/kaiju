@@ -7,7 +7,7 @@
   </a>
 </h1>
 
-Kaiju is a terminal with 11 shaders, transparent glass, split panes, and tabs with kanji numbers. On Omarchy, it follows the colors of your theme.
+Kaiju is a fast Linux Wayland terminal written in Blood, with 11 shaders, transparent glass, split panes, tabs with kanji numbers, a shared server/client daemon, keyboard-driven URL and regex hints, modal scrollback search, client-side decorations, full `OSC 99` desktop notifications, and Omarchy theme integration.
 
 **Linux only.** Kaiju needs a Wayland desktop. It does not run on macOS, Windows or X11.
 
@@ -69,6 +69,13 @@ kaiju ctl shader phosphor
 
 Every Kaiju window listens on a private Unix socket and exports `KAIJU_SOCKET` and `KAIJU_PANE` to its shells. Pass `--json` to any `kaiju ctl` command for structured output.
 
+To share one Wayland connection, EGL context, and font cache across many windows, run Kaiju in server/client mode:
+
+```sh
+kaiju --server &
+kaijuclient            # or: kaiju client --working-directory="$PWD"
+```
+
 | Key | Action |
 |---|---|
 | `ctrl+shift+s` | Choose a shader |
@@ -77,9 +84,12 @@ Every Kaiju window listens on a private Unix socket and exports `KAIJU_SOCKET` a
 | `ctrl+shift+t` | Open a tab |
 | `ctrl+shift+r`, `ctrl+shift+d` | Split to the right, or down |
 | `ctrl+shift+l` | Choose a layout for the panes |
+| `ctrl+shift+f` | Modal scrollback search |
+| `ctrl+shift+y` | Keyboard URL hint mode |
+| `ctrl+shift+u` | Unicode hex input |
 | `ctrl+shift+f1` | Show all keys |
 
-[MANUAL.md](MANUAL.md) has all keys, settings, `kaiju ctl` commands, and Blood scripting examples. It also shows how to add your own shader.
+[MANUAL.md](MANUAL.md) covers server/client mode, URL & custom regex hints, `pipe-*` bindings, modal search, CSD, `OSC 99` notifications, fonts & color themes, terminfo, `kaiju ctl`, Blood scripting, and benchmarks.
 
 ## Agent skill
 

@@ -151,9 +151,12 @@ JSON object per connection:
   `text`, `cmd` (`[string]`).
 - Response always includes `"ok": true|false` (and `"error"` on failure).
 
-## Configuration & Custom Shaders
+## Configuration, Server Mode & Custom Shaders
 
-- Config file: `~/.config/kaiju/config` (`key = value`, live-reloaded on save).
+- Config file: `~/.config/kaiju/config` (flat `key = value` or INI `[sections]` like `[colors-dark]`, `[colors-light]`, `[csd]`, `[url]`, `[bell]`, `[desktop-notifications]`, `[regex:<name>]`, `[key-bindings]`, `[search-bindings]`, `[mouse-bindings]`, `[environment]`; supports `include = PATH` / `-OPTIONAL_PATH` and live-reloads on save).
+- Validate config without launching a window: `kaiju -C` (or `kaiju --check-config`, exits `0` on valid config or `230` on errors).
+- One-off setting overrides: `kaiju -o bell.visual=yes -o opacity=0.9` (supports `section.key=value`).
+- Server / client daemon mode: start one shared process with `kaiju --server[=PATH|FD]` and spawn instant windows with `kaiju client` (or `kaijuclient`, supporting `-N`/`--no-wait`, `-E`/`--client-environment`, `-D`, `-T`, `-a`, `-o`).
 - Custom shaders: drop Ghostty/Shadertoy `.glsl` or `.frag` files with
   `mainImage(out vec4, in vec2)` into `~/.config/kaiju/shaders/`.
 - Headless rendering/verification (no Wayland compositor needed):
@@ -169,5 +172,5 @@ JSON object per connection:
   user asked or you created the pane yourself for a temporary task.
 - **Do not send destructive commands** to panes running an unknown foreground
   process; inspect `kaiju ctl --json ls` (`foreground`, `cwd`, `title`) first.
-- **Respect clipboard privacy**: Kaiju disables OSC 52 clipboard reads unless
-  `clipboard-read = true` is explicitly configured by the user.
+- **Respect clipboard privacy**: Kaiju defaults to `osc52 = copy-enabled`; OSC 52
+  reads require `osc52 = enabled` (or `paste-enabled` / `clipboard-read = true`).
