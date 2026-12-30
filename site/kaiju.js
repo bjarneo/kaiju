@@ -1,6 +1,7 @@
-// The module `virtual:kaiju`: the shaders, the version and the help text, read from the source of the terminal.
+// The module `virtual:kaiju`: the shaders, the version and the help text, read from the source of the terminal,
+// and the names of the recordings in public/reel.
 // So the page runs the same shader code as the terminal, and a release needs no extra step for the page.
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
 const NAME = 'virtual:kaiju'
@@ -37,6 +38,7 @@ export function read() {
     VERSION: find(osc, /const VERSION: str = "([^"]+)"/, 'VERSION'),
     HELP: find(main, /^priv const HELP: str = "(.*?)^"/ms, 'HELP').replaceAll('$$', '$'),
     VERTEX, PRELUDE, GLOW, BLUR, FADE, BACK, LOOKS,
+    REELS: readdirSync(new URL('./public/reel', import.meta.url)).flatMap((file) => /^wide-(.+)\.json$/.exec(file)?.[1] ?? []),
   }
 }
 

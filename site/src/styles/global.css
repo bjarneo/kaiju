@@ -34,7 +34,7 @@
 @utility w-column { width: min(100% - 2 * var(--spacing-side), 81rem) }
 
 /* The terminal and its commands fit into one screen. */
-@utility w-window { width: min(100%, max(40rem, (100svh - 13rem) * 104 / 66)) }
+@utility w-window { width: min(100%, max(40rem, (100svh - 15rem) * 104 / 66)) }
 
 @utility slider {
   appearance: none;
