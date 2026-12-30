@@ -1,0 +1,228 @@
+/// Statistical performance benchmarks (`blood bench`) covering Kaiju's hottest paths.
+namespace kaiju
+
+priv fn make_ascii_payload(lines: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for i in 0..lines {
+        out.push_str("2026-12-30T11:30:00Z INFO  kaiju::worker[04] processed batch #")
+        out.push_u64(i)
+        out.push_str(" ok=true\r\n")
+    }
+    out
+}
+
+priv fn make_sgr_payload(lines: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for i in 0..lines {
+        out.push_str("\x1b[1;38;2;255;128;64msrc/app.blood:\x1b[0m\x1b[32m")
+        out.push_u64(i + 1)
+        out.push_str("\x1b[0m: \x1b[4:3;58:2::80;180;255mlet\x1b[0m value = \x1b[38;5;214mcompute_fast\x1b[0m(x, y);\r\n")
+    }
+    out
+}
+
+priv fn make_utf8_payload(lines: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for i in 0..lines {
+        out.push_str("日本語テスト 👩\u{200d}🚀👍🏽 café résumé 𜴕🬕 line ")
+        out.push_u64(i)
+        out.push_str("\r\n")
+    }
+    out
+}
+
+/// 1. Raw ASCII throughput (~60 KB per iter on 120x40 screen with 10k scrollback).
+pub fn bench_vt_ascii(mut b: std.perf.Bencher) -> u64 {
+    let data = make_ascii_payload(800)
+    let raw: [u8] = data
+    let t = Term.new(120, 40, 10000)
+    let acc: u64 = 0
+    while b.step() {
+        t.feed(raw)
+        acc = acc.wrapping_add(t.grid.clock)
+    }
+    acc
+}
+
+/// 2. Heavy 24-bit SGR + undercurl throughput (~50 KB per iter).
+pub fn bench_vt_sgr_dense(mut b: std.perf.Bencher) -> u64 {
+    let data = make_sgr_payload(500)
+    let raw: [u8] = data
+    let t = Term.new(120, 40, 10000)
+    let acc: u64 = 0
+    while b.step() {
+        t.feed(raw)
+        acc = acc.wrapping_add(t.grid.clock)
+    }
+    acc
+}
+
+/// 3. Mixed UTF-8, CJK wide chars, emoji ZWJ clusters, and combining marks.
+pub fn bench_vt_utf8_clusters(mut b: std.perf.Bencher) -> u64 {
+    let data = make_utf8_payload(400)
+    let raw: [u8] = data
+    let t = Term.new(120, 40, 10000)
+    let acc: u64 = 0
+    while b.step() {
+        t.feed(raw)
+        acc = acc.wrapping_add(t.grid.clock)
+    }
+    acc
+}
+
+/// 4. 5,000-line scrollback reflow across width changes (80 -> 120 -> 50 -> 80).
+pub fn bench_scrollback_reflow(mut b: std.perf.Bencher) -> u64 {
+    let t = Term.new(80, 40, 5000)
+    let data = make_ascii_payload(5000)
+    t.feed(data)
+    let acc: u64 = 0
+    while b.step() {
+        t.resize(120, 40)
+        t.resize(50, 40)
+        t.resize(80, 40)
+        acc = acc.wrapping_add(t.grid.count)
+    }
+    acc
+}
+
+/// 5. Modal search backwards across 10,000 lines of scrollback (nearby match).
+pub fn bench_search_nearby(mut b: std.perf.Bencher) -> u64 {
+    let t = Term.new(100, 40, 10000)
+    let data = make_ascii_payload(9990)
+    t.feed(data)
+    t.feed_str("needle_near_bottom right here\r\nline after 1\r\nline after 2\r\n")
+    let from = Point { row: t.grid.dropped + t.grid.count - 1, col: 99 }
+    let acc: u64 = 0
+    while b.step() {
+        if t.find("needle_near_bottom", from, true) is .Some(r) {
+            acc = acc.wrapping_add(r.from.row ^ r.from.col)
+        }
+    }
+    acc
+}
+
+/// 6. Modal search full-scrollback miss across 10,000 lines (worst-case scan).
+pub fn bench_search_full_miss(mut b: std.perf.Bencher) -> u64 {
+    let t = Term.new(100, 40, 10000)
+    let data = make_ascii_payload(10000)
+    t.feed(data)
+    let from = Point { row: t.grid.dropped + t.grid.count - 1, col: 99 }
+    let acc: u64 = 0
+    while b.step() {
+        if t.find("zzz_not_present_anywhere", from, true) is .Some(r) {
+            acc = acc.wrapping_add(r.from.row)
+        } else {
+            acc = acc.wrapping_add(1)
+        }
+    }
+    acc
+}
+
+/// 7. Procedural sprite rasterization: octants + legacy computing + box drawing + dithered shades.
+pub fn bench_sprite_rasterize(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        // Sample 112 glyphs spanning box drawing, shades, octants, and legacy computing.
+        for cp in 0x2500..0x2520u32 {
+            let p = draw_sprite_ex(cp, 14, 28, 2.0, false)
+            acc = acc.wrapping_add(p.a[0].to_u64() + p.a[p.a.len() - 1].to_u64())
+        }
+        for cp in 0x1cd00..0x1cd20u32 {
+            let p = draw_sprite_ex(cp, 14, 28, 2.0, false)
+            acc = acc.wrapping_add(p.a[0].to_u64() + p.a[p.a.len() - 1].to_u64())
+        }
+        for cp in 0x1fb00..0x1fb20u32 {
+            let p = draw_sprite_ex(cp, 14, 28, 2.0, false)
+            acc = acc.wrapping_add(p.a[0].to_u64() + p.a[p.a.len() - 1].to_u64())
+        }
+        for cp in 0x1fb8c..0x1fb9cu32 {
+            let p = draw_sprite_ex(cp, 14, 28, 2.0, false)
+            acc = acc.wrapping_add(p.a[0].to_u64() + p.a[p.a.len() - 1].to_u64())
+        }
+    }
+    acc
+}
+
+/// 8. Realistic multi-section foot.ini + kaiju config parsing.
+pub fn bench_config_parse(mut b: std.perf.Bencher) -> u64 {
+    let sample = "[main]
+font = JetBrains Mono, Noto Color Emoji
+font-size = 11
+line-height = 1.15
+scrollback = 50000
+dpi-aware = yes
+gamma-correct-blending = yes
+alpha-mode = matching
+bold-text-in-bright = palette-based
+box-drawing-solid-shades = no
+osc52 = enabled
+[colors-dark]
+foreground = dddddd
+background = 111111
+regular0 = 111111
+regular1 = ff5555
+dim0 = 0a0a0a
+sixel0 = 000000
+[colors-light]
+foreground = 111111
+background = fafafa
+[url]
+osc8-underline = always
+style = curly
+[bell]
+system = yes
+urgent = yes
+visual = yes
+[csd]
+preferred = client
+size = 28
+border-width = 2
+[regex:hashes]
+regex = [0-9a-f]{7,40}
+launch = echo $${match}
+[key-bindings]
+show-urls-launch = Control+Shift+O
+pipe-visible = [cat > /tmp/out] Control+Shift+P
+[search-bindings]
+find-next = Control+r
+[mouse-bindings]
+select-quote = BTN_LEFT-3
+"
+    let acc: u64 = 0
+    while b.step() {
+        let c = Config.new()
+        c.read(sample)
+        acc = acc.wrapping_add(c.keys.len() + c.fixed_dark.len() + c.regexes.len() + c.problems.len())
+    }
+    acc
+}
+
+/// 9. Prefix-free jump label generation + URL detection + OSC 133 command output extraction.
+pub fn bench_hints_and_pipes(mut b: std.perf.Bencher) -> u64 {
+    let t = Term.new(100, 40, 200)
+    for i in 0..30u64 {
+        t.feed_str("\x1b]133;A\x07$ \x1b]133;C\x07visit https://example.com/path/$i/item and \x1b]8;;https://kaiju.dev/$i\x07link$i\x1b]8;;\x07\r\n\x1b]133;D;0\x07")
+    }
+    let acc: u64 = 0
+    while b.step() {
+        let labels = generate_labels(128, "sadfjklewcmpgh")
+        let cmd = t.last_command_output() ?? ""
+        let hit = t.link_at(Point { row: t.shown_top() + 5, col: 15 })
+        acc = acc.wrapping_add(labels.len() + cmd.len() + (if hit is .Some(_) { 1 } else { 0 }))
+    }
+    acc
+}
+
+/// 10. New VT sequences: OSC 99 multi-chunk, OSC 66 text sizing, DECCARA/DECRARA, XTPUSH/POPCOLORS.
+pub fn bench_new_vt_sequences(mut b: std.perf.Bencher) -> u64 {
+    let t = Term.new(80, 24, 100)
+    let seq = "\x1b]99;i=n1:d=0:p=title:u=2;Build \x1b\\\x1b]99;i=n1:d=1:p=body;Complete\x1b\\\x1b]66;w=2;BIG\x1b\\\x1b[1;1;4;10;1;4$$r\x1b[1;1;4;10;1$$t\x1b[#P\x1b]4;1;#ff00aa\x1b\\\x1b[#Q\x1b[?1;1S"
+    let acc: u64 = 0
+    while b.step() {
+        t.events.clear()
+        t.reply.clear()
+        t.feed_str(seq)
+        acc = acc.wrapping_add(t.events.len() + t.reply.len())
+    }
+    acc
+}

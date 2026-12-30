@@ -353,7 +353,7 @@ pub fn place_with_csd(cfg: Config, cell: Cell, w: u64, h: u64, scale: f32, bar: 
 }
 
 priv fn App.csd_dims(a: App) -> (u64, u64, u64) {
-    let active = ((a.state_bits & WIN_CSD) != 0 || (a.win_id == 0 && a.cfg.csd_preferred == 1)) && !a.fullscreen && a.cfg.csd_preferred != 2
+    let active = (a.state_bits & WIN_CSD) != 0 && !a.fullscreen && a.cfg.csd_preferred != 2
     if !active { return (0, 0, 0) }
     let hide_bar = a.maximized && a.cfg.csd_hide_maximized
     let title_h = if hide_bar { 0 } else { std.f32.round(a.cfg.csd_size.to_f32() * a.scale).to_u64() }
@@ -2878,7 +2878,8 @@ pub fn start_app(move start: Start, shot: Option<Shot>) -> Result<u8, str> needs
     let a = App {
         win_id: 1, start, cfg, theme, color_dark: dark, paths, r: renderer
         panes: [], tabs: [], views: [], holes: [], edges: [], swallow: [], items: [], hints: [], notifies: [], client_env: []
-        w: w.to_u64(), h: h.to_u64(), scale, dpi, screen_w: sw.to_u64(), screen_h: sh.to_u64(), state_bits: st
+        w: w.to_u64(), h: h.to_u64(), scale, dpi, screen_w: sw.to_u64(), screen_h: sh.to_u64()
+        state_bits: if is_shot && cfg.csd_preferred == 1 { WIN_CSD } else { st }
         focus: is_shot, gl_ready: is_shot, socket, began: Sys.now()
     }
     if early_pty >= 0 {

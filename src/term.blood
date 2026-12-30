@@ -122,6 +122,7 @@ pub struct Colors {
     pub accent: u32 = 0xe5484d
     pub dim: [u32; 8] = [0; 8]
     pub has_dim: [bool; 8] = [false; 8]
+    pub dim_mask: u8 = 0
     pub sixel: [u32; 16] = DEFAULT_SIXEL
 }
 
@@ -217,7 +218,7 @@ pub fn Colors.copy_of(c: Colors) -> Colors {
     Colors {
         list: c.list.clone(), fg: c.fg, bg: c.bg, cursor: c.cursor, cursor_text: c.cursor_text
         select_fg: c.select_fg, select_bg: c.select_bg, accent: c.accent
-        dim: c.dim, has_dim: c.has_dim, sixel: c.sixel
+        dim: c.dim, has_dim: c.has_dim, dim_mask: c.dim_mask, sixel: c.sixel
     }
 }
 
@@ -262,12 +263,14 @@ pub fn Term.set_theme(mut t: Term, theme: Colors) {
     t.grid.touch_all()
 }
 
+@inline
 pub fn Term.set_style(mut t: Term, s: Style) {
     if s == t.cur.style { return }
     t.cur.style = s
     t.renew_pen()
 }
 
+@inline
 priv fn Term.renew_pen(mut t: Term) {
     let s = t.cur.style
     let sid: u64 = if s.fg == 0 && s.bg == 0 && s.ul == 0 && s.attr == 0 { 0 } else { t.styles.id(s) }

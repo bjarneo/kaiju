@@ -532,21 +532,159 @@ pub const EXAMPLE: str = "# Settings of Kaiju. Remove the # in front of a line t
 # key = ctrl+shift+s=shaders
 "
 
+priv fn default_keys() -> Vec<Binding> {
+    let cs = CTRL | SHIFT
+    let ca = CTRL | ALT
+    let cas = CTRL | ALT | SHIFT
+    [
+        Binding { mods: cs, sym: 'c', action: .Copy, name: "copy" }
+        Binding { mods: CTRL, sym: 0xff63, action: .Copy, name: "copy" }
+        Binding { mods: 0, sym: 0x1008ff57, action: .Copy, name: "copy" }
+        Binding { mods: cs, sym: 'v', action: .Paste, name: "paste" }
+        Binding { mods: 0, sym: 0x1008ff6d, action: .Paste, name: "paste" }
+        Binding { mods: SHIFT, sym: 0xff63, action: .PastePrimary, name: "paste-selection" }
+        Binding { mods: cs, sym: 't', action: .NewTab, name: "new-tab" }
+        Binding { mods: CTRL, sym: 0xff09, action: .NextTab, name: "next-tab" }
+        Binding { mods: cs, sym: 0xff09, action: .PreviousTab, name: "previous-tab" }
+        Binding { mods: CTRL, sym: 0xff56, action: .NextTab, name: "next-tab" }
+        Binding { mods: CTRL, sym: 0xff55, action: .PreviousTab, name: "previous-tab" }
+        Binding { mods: cs, sym: 0xff56, action: .MoveTab(1), name: "move-tab-right" }
+        Binding { mods: cs, sym: 0xff55, action: .MoveTab(-1), name: "move-tab-left" }
+        Binding { mods: CTRL, sym: '1', action: .Tab(0), name: "tab-1" }
+        Binding { mods: CTRL, sym: '2', action: .Tab(1), name: "tab-2" }
+        Binding { mods: CTRL, sym: '3', action: .Tab(2), name: "tab-3" }
+        Binding { mods: CTRL, sym: '4', action: .Tab(3), name: "tab-4" }
+        Binding { mods: CTRL, sym: '5', action: .Tab(4), name: "tab-5" }
+        Binding { mods: CTRL, sym: '6', action: .Tab(5), name: "tab-6" }
+        Binding { mods: CTRL, sym: '7', action: .Tab(6), name: "tab-7" }
+        Binding { mods: CTRL, sym: '8', action: .Tab(7), name: "tab-8" }
+        Binding { mods: CTRL, sym: '9', action: .Tab(8), name: "tab-9" }
+        Binding { mods: cs, sym: 0xff0d, action: .NewPane, name: "new-pane" }
+        Binding { mods: cs, sym: 'r', action: .SplitRight, name: "split-right" }
+        Binding { mods: cs, sym: 'd', action: .SplitDown, name: "split-down" }
+        Binding { mods: cs, sym: 'w', action: .ClosePane, name: "close-pane" }
+        Binding { mods: cs, sym: 'z', action: .ZoomPane, name: "zoom-pane" }
+        Binding { mods: cs, sym: 'e', action: .EvenPanes, name: "even-panes" }
+        Binding { mods: cs, sym: 'l', action: .Layouts, name: "layouts" }
+        Binding { mods: ca, sym: 0xff51, action: .FocusPane(.Left), name: "focus-left" }
+        Binding { mods: ca, sym: 0xff53, action: .FocusPane(.Right), name: "focus-right" }
+        Binding { mods: ca, sym: 0xff52, action: .FocusPane(.Up), name: "focus-up" }
+        Binding { mods: ca, sym: 0xff54, action: .FocusPane(.Down), name: "focus-down" }
+        Binding { mods: cas, sym: 0xff51, action: .GrowPane(.Left), name: "resize-left" }
+        Binding { mods: cas, sym: 0xff53, action: .GrowPane(.Right), name: "resize-right" }
+        Binding { mods: cas, sym: 0xff52, action: .GrowPane(.Up), name: "resize-up" }
+        Binding { mods: cas, sym: 0xff54, action: .GrowPane(.Down), name: "resize-down" }
+        Binding { mods: cs, sym: 'n', action: .NewWindow, name: "new-window" }
+        Binding { mods: cs, sym: 'f', action: .Search, name: "search" }
+        Binding { mods: cs, sym: 'y', action: .ShowUrlsLaunch, name: "show-urls-launch" }
+        Binding { mods: cs, sym: 'u', action: .UnicodeInput, name: "unicode-input" }
+        Binding { mods: cs, sym: 's', action: .Shaders, name: "shaders" }
+        Binding { mods: cs, sym: 46, action: .NextShader(1), name: "next-shader" }
+        Binding { mods: cs, sym: 44, action: .NextShader(-1), name: "previous-shader" }
+        Binding { mods: cs, sym: 'b', action: .Backgrounds, name: "backgrounds" }
+        Binding { mods: cs, sym: 'g', action: .NextBackground(1), name: "next-background" }
+        Binding { mods: cs, sym: 'o', action: .Transparent, name: "transparent" }
+        Binding { mods: cs, sym: 61, action: .Zoom(1.0), name: "font-larger" }
+        Binding { mods: CTRL, sym: 61, action: .Zoom(1.0), name: "font-larger" }
+        Binding { mods: CTRL, sym: 43, action: .Zoom(1.0), name: "font-larger" }
+        Binding { mods: CTRL, sym: 0xffab, action: .Zoom(1.0), name: "font-larger" }
+        Binding { mods: CTRL, sym: 45, action: .Zoom(-1.0), name: "font-smaller" }
+        Binding { mods: CTRL, sym: 0xffad, action: .Zoom(-1.0), name: "font-smaller" }
+        Binding { mods: CTRL, sym: '0', action: .ZoomReset, name: "font-reset" }
+        Binding { mods: CTRL, sym: 0xffb0, action: .ZoomReset, name: "font-reset" }
+        Binding { mods: 0, sym: 0xffc8, action: .Fullscreen, name: "fullscreen" }
+        Binding { mods: SHIFT, sym: 0xff55, action: .ScrollPage(1), name: "scroll-page-up" }
+        Binding { mods: SHIFT, sym: 0xff9a, action: .ScrollPage(1), name: "scroll-page-up" }
+        Binding { mods: SHIFT, sym: 0xff56, action: .ScrollPage(-1), name: "scroll-page-down" }
+        Binding { mods: SHIFT, sym: 0xff9b, action: .ScrollPage(-1), name: "scroll-page-down" }
+        Binding { mods: SHIFT, sym: 0xff50, action: .ScrollTop, name: "scroll-top" }
+        Binding { mods: SHIFT, sym: 0xff57, action: .ScrollBottom, name: "scroll-bottom" }
+        Binding { mods: cs, sym: 0xff52, action: .Prompt(true), name: "previous-prompt" }
+        Binding { mods: cs, sym: 0xff54, action: .Prompt(false), name: "next-prompt" }
+        Binding { mods: cs, sym: 'k', action: .Clear, name: "clear" }
+        Binding { mods: cs, sym: 0xffbe, action: .Help, name: "help" }
+    ]
+}
+
+priv fn default_search_keys() -> Vec<SearchBinding> {
+    let cs = CTRL | SHIFT
+    [
+        SearchBinding { mods: 0, sym: 0xff1b, action: .Cancel }
+        SearchBinding { mods: CTRL, sym: 'g', action: .Cancel }
+        SearchBinding { mods: CTRL, sym: 'c', action: .Cancel }
+        SearchBinding { mods: 0, sym: 0xff0d, action: .Commit }
+        SearchBinding { mods: 0, sym: 0xff8d, action: .Commit }
+        SearchBinding { mods: CTRL, sym: 'r', action: .FindPrev }
+        SearchBinding { mods: 0, sym: 0xff52, action: .FindPrev }
+        SearchBinding { mods: SHIFT, sym: 0xff0d, action: .FindPrev }
+        SearchBinding { mods: CTRL, sym: 's', action: .FindNext }
+        SearchBinding { mods: 0, sym: 0xff54, action: .FindNext }
+        SearchBinding { mods: 0, sym: 0xff51, action: .CursorLeft }
+        SearchBinding { mods: CTRL, sym: 'b', action: .CursorLeft }
+        SearchBinding { mods: 0, sym: 0xff53, action: .CursorRight }
+        SearchBinding { mods: CTRL, sym: 'f', action: .CursorRight }
+        SearchBinding { mods: CTRL, sym: 0xff51, action: .CursorLeftWord }
+        SearchBinding { mods: ALT, sym: 'b', action: .CursorLeftWord }
+        SearchBinding { mods: CTRL, sym: 0xff53, action: .CursorRightWord }
+        SearchBinding { mods: ALT, sym: 'f', action: .CursorRightWord }
+        SearchBinding { mods: 0, sym: 0xff50, action: .CursorHome }
+        SearchBinding { mods: CTRL, sym: 'a', action: .CursorHome }
+        SearchBinding { mods: 0, sym: 0xff57, action: .CursorEnd }
+        SearchBinding { mods: CTRL, sym: 'e', action: .CursorEnd }
+        SearchBinding { mods: 0, sym: 0xff08, action: .DeletePrev }
+        SearchBinding { mods: CTRL, sym: 0xff08, action: .DeletePrevWord }
+        SearchBinding { mods: ALT, sym: 0xff08, action: .DeletePrevWord }
+        SearchBinding { mods: 0, sym: 0xffff, action: .DeleteNext }
+        SearchBinding { mods: CTRL, sym: 0xffff, action: .DeleteNextWord }
+        SearchBinding { mods: ALT, sym: 'd', action: .DeleteNextWord }
+        SearchBinding { mods: CTRL, sym: 'u', action: .DeleteToStart }
+        SearchBinding { mods: CTRL, sym: 'k', action: .DeleteToEnd }
+        SearchBinding { mods: SHIFT, sym: 0xff53, action: .ExtendChar }
+        SearchBinding { mods: SHIFT, sym: 0xff51, action: .ExtendBackChar }
+        SearchBinding { mods: CTRL, sym: 'w', action: .ExtendWord }
+        SearchBinding { mods: cs, sym: 0xff53, action: .ExtendWord }
+        SearchBinding { mods: cs, sym: 0xff51, action: .ExtendBackWord }
+        SearchBinding { mods: cs, sym: 'w', action: .ExtendWhitespace }
+        SearchBinding { mods: SHIFT, sym: 0xff54, action: .ExtendLineDown }
+        SearchBinding { mods: SHIFT, sym: 0xff52, action: .ExtendLineUp }
+        SearchBinding { mods: CTRL, sym: 'v', action: .Paste }
+        SearchBinding { mods: cs, sym: 'v', action: .Paste }
+        SearchBinding { mods: CTRL, sym: 'y', action: .Paste }
+        SearchBinding { mods: 0, sym: 0x1008ff6d, action: .Paste }
+        SearchBinding { mods: SHIFT, sym: 0xff63, action: .PastePrimary }
+        SearchBinding { mods: cs, sym: 'u', action: .UnicodeInput }
+        SearchBinding { mods: SHIFT, sym: 0xff55, action: .ScrollPage(1) }
+        SearchBinding { mods: SHIFT, sym: 0xff56, action: .ScrollPage(-1) }
+        SearchBinding { mods: SHIFT, sym: 0xff50, action: .ScrollTop }
+        SearchBinding { mods: SHIFT, sym: 0xff57, action: .ScrollBottom }
+    ]
+}
+
+priv fn default_mouse_keys() -> Vec<MouseBinding> {
+    [
+        MouseBinding { mods: 0, button: 0, clicks: 1, action: .SelectBegin }
+        MouseBinding { mods: CTRL, button: 0, clicks: 1, action: .SelectBeginBlock }
+        MouseBinding { mods: ALT, button: 0, clicks: 1, action: .SelectBeginBlock }
+        MouseBinding { mods: 0, button: 0, clicks: 2, action: .SelectWord }
+        MouseBinding { mods: CTRL, button: 0, clicks: 2, action: .SelectWordWhitespace }
+        MouseBinding { mods: 0, button: 0, clicks: 3, action: .SelectQuote }
+        MouseBinding { mods: 0, button: 0, clicks: 4, action: .SelectRow }
+        MouseBinding { mods: 0, button: 2, clicks: 1, action: .SelectExtend }
+        MouseBinding { mods: CTRL, button: 2, clicks: 1, action: .SelectExtendChar }
+        MouseBinding { mods: 0, button: 1, clicks: 1, action: .PrimaryPaste }
+        MouseBinding { mods: 0, button: 64, clicks: 1, action: .ScrollUp }
+        MouseBinding { mods: 0, button: 65, clicks: 1, action: .ScrollDown }
+        MouseBinding { mods: CTRL, button: 64, clicks: 1, action: .FontLarger }
+        MouseBinding { mods: CTRL, button: 65, clicks: 1, action: .FontSmaller }
+    ]
+}
+
 pub fn Config.new() -> Config {
-    let c = Config {
-        fixed: [], fixed_dark: [], fixed_light: [], keys: [], raw_keys: [], search_keys: [], mouse_keys: []
+    Config {
+        fixed: [], fixed_dark: [], fixed_light: []
+        keys: default_keys(), raw_keys: [], search_keys: default_search_keys(), mouse_keys: default_mouse_keys()
         regexes: [], env_set: [], env_unset: [], includes: [], problems: []
     }
-    for line in KEYS.split("\n") {
-        if parse_binding(line) is .Some(b) { c.keys.push(move b) }
-    }
-    for line in SEARCH_KEYS.split("\n") {
-        if parse_search_binding(line) is .Some(b) { c.search_keys.push(move b) }
-    }
-    for line in MOUSE_KEYS.split("\n") {
-        if parse_mouse_binding(line) is .Some(b) { c.mouse_keys.push(move b) }
-    }
-    c
 }
 
 /// Extract payload after `prefix:` or `prefix:[...]`.
@@ -1419,7 +1557,7 @@ pub fn Colors.set(mut c: Colors, key: str, rgb: u32) {
                 if i < 256 { c.list[i] = rgb }
             } else if key.starts_with("dim") {
                 let i = std.num.parse_u64(key[3..]) ?? 8
-                if i < 8 { c.dim[i] = rgb; c.has_dim[i] = true }
+                if i < 8 { c.dim[i] = rgb; c.has_dim[i] = true; c.dim_mask |= 1u8 << i.to_u8() }
             } else if key.starts_with("sixel") {
                 let i = std.num.parse_u64(key[5..]) ?? 16
                 if i < 16 { c.sixel[i] = rgb }

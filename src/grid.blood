@@ -54,11 +54,12 @@ pub fn Grid.new(cols: u64, rows: u64, history: u64) -> Grid {
 priv fn Grid.new_cap(cols: u64, rows: u64, history: u64, want_cap: u64) -> Grid {
     let max = rows + history
     let cap = std.num.min(max, std.num.max(rows, want_cap))
+    if cap + SPARE_ROWS >= max { cap = max }
     let cells = if cap == max {
         Vec.filled(cap * cols, 0u64)
     } else {
         let c = Vec.with_capacity<u64>(max * cols)
-        c.append_copy(Vec.filled(cap * cols, 0u64))
+        for _ in 0..cap * cols { c.push(0) }
         move c
     }
     Grid {
@@ -197,6 +198,7 @@ priv fn Grid.grow(mut g: Grid) {
     g.head = 0
     let add = cap - g.cap
     for _ in 0..add * g.cols { g.cells.push(0) }
+    g.info.reserve(add)
     for _ in 0..add { g.info.push(RowInfo {}) }
     g.cap = cap
 }
@@ -213,8 +215,10 @@ priv fn Grid.alloc_row(mut g: Grid) -> u64 {
         g.dropped += 1
     }
     let slot = g.slot(g.count - 1)
+    g.clock += 1
+    g.info[slot].gen = g.clock
     g.info[slot].flags = 0
-    g.touch(slot)
+    g.info[slot].used = g.cols.to_u32()
     slot
 }
 
@@ -349,7 +353,8 @@ pub fn Grid.reflow(g: Grid, cols: u64, rows: u64, history: u64, mut marks: Vec<M
         // Fast path: an unwrapped row whose used text already fits in the new width copies directly.
         if (first_flags & WRAPPED) == 0 && cols >= 2 {
             let cells = g.row(first_slot)
-            let n = used_len(cells)
+            let bound = std.num.min(g.cols, g.info[first_slot].used.to_u64())
+            let n = used_len(cells[0..bound])
             for i in 0..marks.len() {
                 if marks[i].row == row && !done[i] && i == 0 && marks[i].col > n { n = std.num.min(marks[i].col, g.cols) }
             }
@@ -357,6 +362,7 @@ pub fn Grid.reflow(g: Grid, cols: u64, rows: u64, history: u64, mut marks: Vec<M
                 if first <= old_top { new_top = to.dropped + to.count }
                 let dst = to.alloc_row()
                 to.info[dst].flags = flags
+                to.info[dst].used = n.to_u32()
                 let base = dst * cols
                 if n > 0 { let _ = std.slice.copy_from(mut to.cells.slice_mut(base, base + n), cells[0..n]) }
                 if to.dropped > 0 && n < cols { std.slice.fill(mut to.cells.slice_mut(base + n, base + cols), 0u64) }
@@ -376,7 +382,8 @@ pub fn Grid.reflow(g: Grid, cols: u64, rows: u64, history: u64, mut marks: Vec<M
             let slot = g.slot(row)
             let cells = g.row(slot)
             let wraps = g.info[slot].flags & WRAPPED != 0 && row + 1 < last
-            let n = if wraps { g.cols } else { used_len(cells) }
+            let bound = std.num.min(g.cols, g.info[slot].used.to_u64())
+            let n = if wraps { g.cols } else { used_len(cells[0..bound]) }
             if wraps && cells[n - 1] & FILLER != 0 { n -= 1 }
             for i in 0..marks.len() {
                 if marks[i].row == row && !done[i] {
@@ -384,10 +391,13 @@ pub fn Grid.reflow(g: Grid, cols: u64, rows: u64, history: u64, mut marks: Vec<M
                     if i == 0 && !wraps && marks[i].col > n { n = std.num.min(marks[i].col, g.cols) }
                 }
             }
-            for i in 0..n {
-                let c = cells[i]
-                if c & WIDE != 0 { has_wide = true }
-                line.push(c)
+            if n > 0 {
+                line.reserve(n)
+                for i in 0..n {
+                    let c = cells[i]
+                    if c & WIDE != 0 { has_wide = true }
+                    line.push(c)
+                }
             }
             row += 1
             if !wraps { break }
@@ -427,6 +437,7 @@ pub fn Grid.reflow(g: Grid, cols: u64, rows: u64, history: u64, mut marks: Vec<M
                 }
             }
             if to.dropped > 0 && x < cols { std.slice.fill(mut to.cells.slice_mut(base + x, base + cols), 0u64) }
+            to.info[slot].used = x.to_u32()
             let ends = i >= line_len
             for m in 0..marks.len() {
                 let at = offsets[m]

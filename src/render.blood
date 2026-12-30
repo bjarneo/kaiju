@@ -339,13 +339,11 @@ priv fn paint_of(t: Term, s: Style, base_fg: u32, base_bg: u32, cfg: Config, opa
     if s.attr & INVERSE != 0 { let old = fg; fg = bg; bg = old }
     if s.attr & DIM != 0 {
         let matched = false
-        for i in 0..8u64 {
-            if t.colors.has_dim[i] && fg == t.colors.list[i] { fg = t.colors.dim[i]; matched = true; break }
-        }
-        if !matched {
-            let any_dim = false
-            for i in 0..8u64 { if t.colors.has_dim[i] { any_dim = true } }
-            if any_dim {
+        if t.colors.dim_mask != 0 {
+            for i in 0..8u64 {
+                if t.colors.has_dim[i] && fg == t.colors.list[i] { fg = t.colors.dim[i]; matched = true; break }
+            }
+            if !matched {
                 for i in 8..16u64 { if fg == t.colors.list[i] { fg = t.colors.list[i - 8]; matched = true; break } }
             }
         }
@@ -417,7 +415,8 @@ priv fn Renderer.build(mut r: Renderer, k: u64, t: Term, v: View, cfg: Config, o
         let last_style: u64 = 0
         let paint = plain
         let skip: u64 = 0
-        for x in 0..cols {
+        let row_cols = if some_selected || some_hover { cols } else { std.num.min(cols, t.grid.info[slot].used.to_u64()) }
+        for x in 0..row_cols {
             let cell = cells[x]
             if cell == 0 && !some_selected { continue }
             let id = cell_style(cell)

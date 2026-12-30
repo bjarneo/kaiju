@@ -347,7 +347,7 @@ pub struct Hint {
     pub is_osc8: bool
 }
 
-/// Generate `count` prefix-free jump labels from `alphabet`.
+/// Generate `count` prefix-free jump labels from `alphabet` in O(count) time (shortest labels first).
 pub fn generate_labels(count: u64, alphabet: str) -> Vec<str> {
     let chars: Vec<str> = []
     for c in alphabet.chars() {
@@ -362,26 +362,29 @@ pub fn generate_labels(count: u64, alphabet: str) -> Vec<str> {
         for i in 0..count { out.push(chars[0].repeat(i + 1)) }
         return out
     }
-    // Start with single letters; while fewer than `count` leaves exist, split the last leaf into `base` children.
-    let queue: Vec<str> = chars.clone()
-    while queue.len() < count {
-        let prefix = queue.try_pop() ?? break
-        for ch in chars {
-            let next = "$prefix$ch"
-            queue.insert(0, next) ?? ()
-        }
+    // BFS leaf expansion with a head cursor: pop from front (shortest), push `base` children to back.
+    // Every remaining item in `queue[head..]` is a prefix-free leaf, ordered shortest-first!
+    let queue: Vec<str> = Vec.with_capacity<str>(count + base)
+    for ch in chars { queue.push(ch.clone()) }
+    let head: u64 = 0
+    while queue.len() - head < count {
+        let prefix = queue[head].clone()
+        head += 1
+        for ch in chars { queue.push("$prefix$ch") }
     }
-    // Sort shortest labels first so the most visible items get 1-char labels.
-    // Keep prefix-free invariant: every label in `queue` is a leaf.
-    let taken = std.num.min(count, queue.len())
-    for i in 0..taken { out.push(queue[queue.len() - 1 - i].clone()) }
+    let taken = std.num.min(count, queue.len() - head)
+    out.reserve(taken)
+    for i in 0..taken { out.push(queue[head + i].clone()) }
     out
 }
 
+@inline
 priv fn is_url_char(c: u32) -> bool {
     if c <= 32 || c == 127 { return false }
-    for b in "\"<>\\^`{|}│┃║".chars() { if b == c { return false } }
-    true
+    match c {
+        '"' | '<' | '>' | '\\' | '^' | '`' | '{' | '|' | '}' | 0x2502 | 0x2503 | 0x2551 => false
+        _ => true
+    }
 }
 
 /// The link at a cell: an OSC 8 link, or text that looks like a URL (pure, no regex FFI).
@@ -617,52 +620,124 @@ priv fn Term.logical_line(t: Term, r0: u64, r1: u64, mut cps: Vec<u32>, mut pts:
     }
 }
 
-/// Find `query` before or after `from`, spanning wrapped lines and grapheme clusters.
-/// Case-insensitive when `query` has no uppercase letter.
-pub fn Term.find(t: Term, query: str, from: Point, back: bool) -> Option<Range> {
-    let want: Vec<u32> = []
-    let exact = false
-    for c in query.chars() { let u: u32 = c + 0; if u >= 'A' && u <= 'Z' { exact = true }; want.push(u) }
-    if want.is_empty() || t.grid.count == 0 { return .None }
-    let first = t.grid.dropped
-    let count = t.grid.count
-    let last = first + count - 1
+/// Verify remaining codepoints `want[1..]` starting after `x` in `cells[0..limit]`.
+/// Returns `.Some(.Some(end_col))` on match, `.Some(.None)` on mismatch, `.None` on cluster.
+@inline
+priv fn match_rest_direct(cells: [u64], limit: u64, cols: u64, x: u64, want: [u32], exact: bool) -> Option<Option<u64>> {
     let n = want.len()
-
-    // Collect logical line ranges (r0, r1).
-    let lines: Vec<(u64, u64)> = []
-    let cur = first
-    while cur <= last {
-        let r0 = cur
-        let r1 = cur
-        while r1 < last && t.wraps(r1) { r1 += 1 }
-        lines.push((r0, r1))
-        cur = r1 + 1
+    let cx = x + 1
+    let last_cx = x
+    let j: u64 = 1
+    while j < n {
+        while cx < limit && (cells[cx] & (TAIL | FILLER)) != 0 { cx += 1 }
+        if cx >= limit { return .Some(.None) }
+        let cc = cells[cx]
+        if cc & CLUSTER != 0 { return .None }
+        let rcp = (cc & CP_MASK).to_u32()
+        let got = if rcp == 0 { 32u32 } else { rcp }
+        let cmp = if exact { got } else { fold(got) }
+        if cmp != want[j] { return .Some(.None) }
+        last_cx = cx
+        cx += 1
+        j += 1
     }
-    let total = lines.len()
-    if total == 0 { return .None }
+    let end_col = if (cells[last_cx] & WIDE) != 0 && last_cx + 1 < cols { last_cx + 1 } else { last_cx }
+    .Some(.Some(end_col))
+}
 
-    let from_row = std.num.clamp(from.row, first, last)
-    let start_line: u64 = 0
-    for i in 0..total {
-        if from_row >= lines[i].0 && from_row <= lines[i].1 { start_line = i; break }
-    }
-
-    let cps: Vec<u32> = []
-    let pts: Vec<Point> = []
-    for k in 0..total + 1 {
-        let idx = if back { (start_line + total - k % total) % total } else { (start_line + k) % total }
-        let (r0, r1) = lines[idx]
-        t.logical_line(r0, r1, mut cps, mut pts)
-        if cps.len() < n { continue }
-        let best: Option<(Point, Point)> = .None
-        let limit = cps.len() + 1 - n
-        for i in 0..limit {
-            let p0 = pts[i]
-            if k == 0 {
-                if back && !p0.before(from) { continue }
-                if !back && !from.before(p0) { continue }
+/// Direct zero-allocation search on a single unwrapped row (fast path for 99%+ of rows).
+/// Collapses CLUSTER/TAIL/FILLER/empty/case checks into 2 integer ops per cell using `(c & HIT_MASK) | fold_bit == w0_64`.
+priv fn Term.find_row_direct(t: Term, r: u64, want: [u32], exact: bool, w0: u32, fold_bit: u64, from: Point, first_pass: bool, back: bool) -> Option<Option<Range>> {
+    let .Some(slot) = t.slot_of(r) else { return .Some(.None) }
+    let cells = t.grid.row(slot)
+    let limit = std.num.min(t.cols, t.grid.info[slot].used.to_u64())
+    while limit > 0 && cells[limit - 1] == 0 { limit -= 1 }
+    let n = want.len()
+    if limit < n { return .Some(.None) }
+    let hit_mask: u64 = CP_MASK | CLUSTER | TAIL | FILLER
+    let w0_64 = w0.to_u64()
+    let non_space = w0 != 32
+    let cluster_seen: u64 = 0
+    if back {
+        let x = if first_pass && r == from.row { std.num.min(limit, from.col) } else { limit }
+        if non_space {
+            while x > 0 {
+                x -= 1
+                let c = cells[x]
+                cluster_seen |= c
+                if ((c & hit_mask) | fold_bit) != w0_64 { continue }
+                if (cluster_seen & CLUSTER) != 0 { return .None }
+                match match_rest_direct(cells, limit, t.cols, x, want, exact) {
+                    .Some(.Some(end_col)) => return .Some(.Some(Range { from: Point { row: r, col: x }, to: Point { row: r, col: end_col } }))
+                    .Some(.None) => {}
+                    .None => return .None
+                }
             }
+            return if (cluster_seen & CLUSTER) != 0 { .None } else { .Some(.None) }
+        }
+        while x > 0 {
+            x -= 1
+            let c = cells[x]
+            cluster_seen |= c
+            let low = c & hit_mask
+            if low != 32 && low != 0 { continue }
+            if (cluster_seen & CLUSTER) != 0 { return .None }
+            match match_rest_direct(cells, limit, t.cols, x, want, exact) {
+                .Some(.Some(end_col)) => return .Some(.Some(Range { from: Point { row: r, col: x }, to: Point { row: r, col: end_col } }))
+                .Some(.None) => {}
+                .None => return .None
+            }
+        }
+        return if (cluster_seen & CLUSTER) != 0 { .None } else { .Some(.None) }
+    }
+    let start_x = if first_pass && r == from.row { from.col + 1 } else { 0 }
+    if start_x >= limit { return .Some(.None) }
+    let x = start_x
+    if non_space {
+        while x < limit {
+            let c = cells[x]
+            cluster_seen |= c
+            if ((c & hit_mask) | fold_bit) == w0_64 {
+                if (cluster_seen & CLUSTER) != 0 { return .None }
+                match match_rest_direct(cells, limit, t.cols, x, want, exact) {
+                    .Some(.Some(end_col)) => return .Some(.Some(Range { from: Point { row: r, col: x }, to: Point { row: r, col: end_col } }))
+                    .Some(.None) => {}
+                    .None => return .None
+                }
+            }
+            x += 1
+        }
+        return if (cluster_seen & CLUSTER) != 0 { .None } else { .Some(.None) }
+    }
+    while x < limit {
+        let c = cells[x]
+        cluster_seen |= c
+        let low = c & hit_mask
+        if low == 32 || low == 0 {
+            if (cluster_seen & CLUSTER) != 0 { return .None }
+            match match_rest_direct(cells, limit, t.cols, x, want, exact) {
+                .Some(.Some(end_col)) => return .Some(.Some(Range { from: Point { row: r, col: x }, to: Point { row: r, col: end_col } }))
+                .Some(.None) => {}
+                .None => return .None
+            }
+        }
+        x += 1
+    }
+    if (cluster_seen & CLUSTER) != 0 { .None } else { .Some(.None) }
+}
+
+/// Search one logical line `[r0..=r1]` using `logical_line` extraction (wrapped or cluster lines).
+priv fn Term.find_line_slow(t: Term, r0: u64, r1: u64, want: [u32], exact: bool, from: Point, first_pass: bool, back: bool, mut cps: Vec<u32>, mut pts: Vec<Point>) -> Option<Range> {
+    t.logical_line(r0, r1, mut cps, mut pts)
+    let n = want.len()
+    if cps.len() < n { return .None }
+    let limit = cps.len() + 1 - n
+    if back {
+        let i = limit
+        while i > 0 {
+            i -= 1
+            let p0 = pts[i]
+            if first_pass && !p0.before(from) { continue }
             let same = true
             for j in 0..n {
                 let got = if exact { cps[i + j] } else { fold(cps[i + j]) }
@@ -671,11 +746,78 @@ pub fn Term.find(t: Term, query: str, from: Point, back: bool) -> Option<Range> 
             if same {
                 let p1 = pts[i + n - 1]
                 if t.cell_at(p1) & WIDE != 0 && p1.col + 1 < t.cols { p1.col += 1 }
-                best = .Some((p0, p1))
-                if !back { break }
+                return .Some(Range { from: p0, to: p1 })
             }
         }
-        if best is .Some((p0, p1)) { return .Some(Range { from: p0, to: p1 }) }
+        return .None
+    }
+    for i in 0..limit {
+        let p0 = pts[i]
+        if first_pass && !from.before(p0) { continue }
+        let same = true
+        for j in 0..n {
+            let got = if exact { cps[i + j] } else { fold(cps[i + j]) }
+            if got != want[j] { same = false; break }
+        }
+        if same {
+            let p1 = pts[i + n - 1]
+            if t.cell_at(p1) & WIDE != 0 && p1.col + 1 < t.cols { p1.col += 1 }
+            return .Some(Range { from: p0, to: p1 })
+        }
+    }
+    .None
+}
+
+/// Find `query` before or after `from`, spanning wrapped lines and grapheme clusters.
+/// Case-insensitive when `query` has no uppercase letter.
+pub fn Term.find(t: Term, query: str, from: Point, back: bool) -> Option<Range> {
+    let want: Vec<u32> = []
+    let exact = false
+    for c in query.chars() { let u: u32 = c + 0; if u >= 'A' && u <= 'Z' { exact = true }; want.push(u) }
+    if want.is_empty() || t.grid.count == 0 { return .None }
+    if !exact {
+        for i in 0..want.len() { want[i] = fold(want[i]) }
+    }
+    let w0 = want[0]
+    let fold_bit: u64 = if !exact && w0 >= 'a' && w0 <= 'z' { 32u64 } else { 0u64 }
+    let first = t.grid.dropped
+    let last = first + t.grid.count - 1
+    let from_row = std.num.clamp(from.row, first, last)
+
+    // Find logical line bounds `(start_r0, start_r1)` containing `from_row`.
+    let start_r0 = from_row
+    while start_r0 > first && t.wraps(start_r0 - 1) { start_r0 -= 1 }
+    let start_r1 = from_row
+    while start_r1 < last && t.wraps(start_r1) { start_r1 += 1 }
+
+    let cps: Vec<u32> = []
+    let pts: Vec<Point> = []
+    let r0 = start_r0
+    let r1 = start_r1
+    let first_pass = true
+    while true {
+        if r0 == r1 {
+            match t.find_row_direct(r0, want, exact, w0, fold_bit, from, first_pass, back) {
+                .Some(.Some(hit)) => return .Some(hit)
+                .Some(.None) => {}
+                .None => {
+                    if t.find_line_slow(r0, r1, want, exact, from, first_pass, back, mut cps, mut pts) is .Some(hit) { return .Some(hit) }
+                }
+            }
+        } else {
+            if t.find_line_slow(r0, r1, want, exact, from, first_pass, back, mut cps, mut pts) is .Some(hit) { return .Some(hit) }
+        }
+        if !first_pass && r0 == start_r0 { break }
+        first_pass = false
+        if back {
+            r1 = if r0 == first { last } else { r0 - 1 }
+            r0 = r1
+            while r0 > first && t.wraps(r0 - 1) { r0 -= 1 }
+        } else {
+            r0 = if r1 == last { first } else { r1 + 1 }
+            r1 = r0
+            while r1 < last && t.wraps(r1) { r1 += 1 }
+        }
     }
     .None
 }

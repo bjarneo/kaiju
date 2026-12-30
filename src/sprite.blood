@@ -10,16 +10,37 @@ pub fn Canvas.new(w: u64, h: u64) -> Canvas { Canvas { w, h, a: Vec.filled(w * h
 priv fn Canvas.rect(mut c: Canvas, x0: f32, y0: f32, x1: f32, y1: f32, alpha: f32) {
     let w = c.w.to_f32()
     let h = c.h.to_f32()
-    let x0 = std.f32.clamp(x0, 0.0, w)
-    let x1 = std.f32.clamp(x1, 0.0, w)
-    let y0 = std.f32.clamp(y0, 0.0, h)
-    let y1 = std.f32.clamp(y1, 0.0, h)
-    for y in y0.to_u64()..std.f32.ceil(y1).to_u64() {
+    let ax0 = std.f32.clamp(x0, 0.0, w)
+    let ax1 = std.f32.clamp(x1, 0.0, w)
+    let ay0 = std.f32.clamp(y0, 0.0, h)
+    let ay1 = std.f32.clamp(y1, 0.0, h)
+    if ax1 <= ax0 || ay1 <= ay0 { return }
+    // Fast path for exact integer pixel boxes (octants, sextants, blocks, borders, rounded lines).
+    if ax0 == std.f32.floor(ax0) && ax1 == std.f32.floor(ax1) && ay0 == std.f32.floor(ay0) && ay1 == std.f32.floor(ay1) {
+        let ix0 = ax0.to_u64()
+        let ix1 = ax1.to_u64()
+        let iy0 = ay0.to_u64()
+        let iy1 = ay1.to_u64()
+        let v = (std.f32.clamp(alpha, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+        if v == 255 {
+            for y in iy0..iy1 {
+                let base = y * c.w
+                std.slice.fill(mut c.a.slice_mut(base + ix0, base + ix1), 255u8)
+            }
+        } else {
+            for y in iy0..iy1 {
+                let base = y * c.w
+                for x in ix0..ix1 { if v > c.a[base + x] { c.a[base + x] = v } }
+            }
+        }
+        return
+    }
+    for y in ay0.to_u64()..std.f32.ceil(ay1).to_u64() {
         let fy = y.to_f32()
-        let cy = std.f32.min(fy + 1.0, y1) - std.f32.max(fy, y0)
-        for x in x0.to_u64()..std.f32.ceil(x1).to_u64() {
+        let cy = std.f32.min(fy + 1.0, ay1) - std.f32.max(fy, ay0)
+        for x in ax0.to_u64()..std.f32.ceil(ax1).to_u64() {
             let fx = x.to_f32()
-            let cx = std.f32.min(fx + 1.0, x1) - std.f32.max(fx, x0)
+            let cx = std.f32.min(fx + 1.0, ax1) - std.f32.max(fx, ax0)
             c.add(x, y, cx * cy * alpha)
         }
     }
@@ -96,38 +117,38 @@ pub fn draw_sprite_ex(cp: u32, w: u64, h: u64, t: f32, solid_shades: bool) -> Ca
     c
 }
 
-/// Draw a Unicode Octant (U+1CD00..U+1CDE5): a 2x4 grid of sub-blocks.
-/// Unicode omits the 26 patterns already encoded in Block Elements (0x00, 0x03, 0x05, 0x0a, 0x0f, 0x11, 0x33, 0x3f, 0x50, 0x55, 0x5f, 0xa0, 0xaa, 0xaf, 0xcc, 0xcf, 0xf0, 0xf3, 0xf5, 0xfa, 0xfc, 0xff and the 4 single-row halves).
-priv fn octant_skipped(bits: u32) -> bool {
-    // Patterns already covered by U+2580..U+259F (empty, full, halves, quarters, 1/4, 3/4 horizontal).
-    match bits {
-        0x00 | 0x03 | 0x05 | 0x0a | 0x0c | 0x0f | 0x30 | 0x33 | 0x3c | 0x3f
-        | 0x50 | 0x55 | 0x5a | 0x5f | 0xa0 | 0xa5 | 0xaa | 0xaf
-        | 0xc0 | 0xc3 | 0xcc | 0xcf | 0xf0 | 0xf3 | 0xf5 | 0xfa | 0xfc | 0xff => true,
-        _ => false,
-    }
-}
+/// Official Unicode 16.0.0 2x4 bitmasks for U+1CD00..U+1CDE5 (230 octant glyphs).
+priv const OCTANT_BITS: [u8; 230] = [
+    0x04, 0x06, 0x07, 0x08, 0x09, 0x0b, 0x0c, 0x0d, 0x0e, 0x10, 0x11, 0x12, 0x13, 0x15, 0x16, 0x17
+    0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27
+    0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38
+    0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a
+    0x4b, 0x4c, 0x4d, 0x4e, 0x4f, 0x51, 0x52, 0x53, 0x54, 0x56, 0x57, 0x58, 0x59, 0x5b, 0x5c, 0x5d
+    0x5e, 0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d, 0x6e
+    0x6f, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x7b, 0x7c, 0x7d, 0x7e
+    0x7f, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x8d, 0x8e, 0x8f
+    0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0x9b, 0x9c, 0x9d, 0x9e, 0x9f
+    0xa1, 0xa2, 0xa3, 0xa4, 0xa6, 0xa7, 0xa8, 0xa9, 0xab, 0xac, 0xad, 0xae, 0xb0, 0xb1, 0xb2, 0xb3
+    0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xbb, 0xbc, 0xbd, 0xbe, 0xbf, 0xc1, 0xc2, 0xc3, 0xc4
+    0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xcb, 0xcc, 0xcd, 0xce, 0xcf, 0xd0, 0xd1, 0xd2, 0xd3, 0xd4
+    0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xdb, 0xdc, 0xdd, 0xde, 0xdf, 0xe0, 0xe1, 0xe2, 0xe3, 0xe4
+    0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xeb, 0xec, 0xed, 0xee, 0xef, 0xf1, 0xf2, 0xf3, 0xf4, 0xf6
+    0xf7, 0xf8, 0xf9, 0xfb, 0xfd, 0xfe
+]
 
 priv fn Canvas.octant(mut c: Canvas, idx: u32) {
+    if idx >= 230 { return }
     let fw = c.w.to_f32()
     let fh = c.h.to_f32()
-    // Map codepoint offset 0..229 to the corresponding 8-bit octant mask.
-    let bits: u32 = 0
-    let count: u32 = 0
-    for m in 1..255u32 {
-        if octant_skipped(m) { continue }
-        if count == idx { bits = m; break }
-        count += 1
-    }
-    if bits == 0 { bits = (idx + 1) & 255 }
+    let bits = OCTANT_BITS[idx.to_u64()].to_u32()
     let mx = std.f32.round(fw / 2.0)
+    let ys: [f32; 5] = [0.0, std.f32.round(fh * 0.25), std.f32.round(fh * 0.5), std.f32.round(fh * 0.75), fh]
     for i in 0..8u32 {
         if bits & (1u32 << i) == 0 { continue }
+        let row = (i / 2).to_u64()
         let x0 = if i % 2 == 0 { 0.0 } else { mx }
         let x1 = if i % 2 == 0 { mx } else { fw }
-        let y0 = std.f32.round((i / 2).to_f32() * fh / 4.0)
-        let y1 = std.f32.round((i / 2 + 1).to_f32() * fh / 4.0)
-        c.rect(x0, y0, x1, y1, 1.0)
+        c.rect(x0, ys[row], x1, ys[row + 1], 1.0)
     }
 }
 
@@ -234,21 +255,30 @@ priv fn Canvas.legacy(mut c: Canvas, i: u32, solid_shades: bool) {
         0x94 => { c.shade(0, 0, c.w / 2, c.h, 2, solid_shades); c.rect(std.f32.round(fw / 2.0), 0.0, fw, fh, 1.0) }
         0x95 | 0x96 => {
             let inv = i == 0x96
+            let ch_max = std.num.max(c.h, 1)
+            let cw_max = std.num.max(c.w, 1)
             for y in 0..c.h {
-                let row = y * 4 / std.num.max(c.h, 1)
+                let row = y * 4 / ch_max
+                let base = y * c.w
                 for x in 0..c.w {
-                    let col = x * 4 / std.num.max(c.w, 1)
-                    if ((row + col) & 1 == 0) != inv { c.add(x, y, 1.0) }
+                    let col = x * 4 / cw_max
+                    if ((row + col) & 1 == 0) != inv { c.a[base + x] = 255 }
                 }
             }
         }
         0x97 => {
-            for y in 0..c.h { if (y * 4 / std.num.max(c.h, 1)) & 1 == 1 { for x in 0..c.w { c.add(x, y, 1.0) } } }
+            let ch_max = std.num.max(c.h, 1)
+            for y in 0..c.h {
+                if (y * 4 / ch_max) & 1 == 1 {
+                    let base = y * c.w
+                    std.slice.fill(mut c.a.slice_mut(base, base + c.w), 255u8)
+                }
+            }
         }
-        0x98 => c.paint { x, y => (((x / fw + y / fh) * 4.0).to_i64() & 1) == 0 },
-        0x99 => c.paint { x, y => (((1.0 - x / fw + y / fh) * 4.0).to_i64() & 1) == 0 },
-        0x9a => c.paint { x, y => (y / fh < x / fw && y / fh < 1.0 - x / fw) || (y / fh > x / fw && y / fh > 1.0 - x / fw) },
-        0x9b => c.paint { x, y => (y / fh > x / fw && y / fh < 1.0 - x / fw) || (y / fh < x / fw && y / fh > 1.0 - x / fw) },
+        0x98 => { let iw = 1.0 / fw; let ih = 1.0 / fh; c.paint { x, y => (((x * iw + y * ih) * 4.0).to_i64() & 1) == 0 } }
+        0x99 => { let iw = 1.0 / fw; let ih = 1.0 / fh; c.paint { x, y => (((1.0 - x * iw + y * ih) * 4.0).to_i64() & 1) == 0 } }
+        0x9a => { let iw = 1.0 / fw; let ih = 1.0 / fh; c.paint { x, y => { let ux = x * iw; let uy = y * ih; (uy < ux && uy < 1.0 - ux) || (uy > ux && uy > 1.0 - ux) } } }
+        0x9b => { let iw = 1.0 / fw; let ih = 1.0 / fh; c.paint { x, y => { let ux = x * iw; let uy = y * ih; (uy > ux && uy < 1.0 - ux) || (uy < ux && uy > 1.0 - ux) } } }
         _ => {}
     }
 }
@@ -258,14 +288,28 @@ priv fn Canvas.shade(mut c: Canvas, x0: u64, y0: u64, x1: u64, y1: u64, level: u
         c.rect(x0.to_f32(), y0.to_f32(), x1.to_f32(), y1.to_f32(), level.to_f32() * 0.25)
         return
     }
-    for y in y0..y1 {
-        for x in x0..x1 {
-            let on = match level {
-                1 => (x & 1 == 0) && (y & 1 == 0),
-                2 => ((x + y) & 1) == 0,
-                _ => !((x & 1 == 1) && (y & 1 == 1)),
+    if level == 1 {
+        let y = y0 + (y0 & 1)
+        while y < y1 {
+            let base = y * c.w
+            let x = x0 + (x0 & 1)
+            while x < x1 { c.a[base + x] = 255; x += 2 }
+            y += 2
+        }
+    } else if level == 2 {
+        for y in y0..y1 {
+            let base = y * c.w
+            let x = x0 + ((x0 + y) & 1)
+            while x < x1 { c.a[base + x] = 255; x += 2 }
+        }
+    } else {
+        for y in y0..y1 {
+            let base = y * c.w
+            if y & 1 == 0 {
+                std.slice.fill(mut c.a.slice_mut(base + x0, base + x1), 255u8)
+            } else {
+                for x in x0..x1 { if x & 1 == 0 { c.a[base + x] = 255 } }
             }
-            if on { c.add(x, y, 1.0) }
         }
     }
 }
