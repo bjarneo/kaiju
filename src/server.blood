@@ -250,7 +250,7 @@ pub fn start_server(base_start: Start, sock_path: str, inherited_fd: i32, print_
         while wi < hosted.len() {
             let _ = Sys.win_use(hosted[wi].app.win_id)
             if bits & 1 != 0 { hosted[wi].app.reap(mut buffer) }
-            hosted[wi].app.tick(now2)
+            if !hosted[wi].app.quit { hosted[wi].app.tick(now2) }
             if hosted[wi].app.quit {
                 let gone = hosted.remove(wi) ?? break
                 let wid = gone.app.win_id

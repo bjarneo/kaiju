@@ -2620,7 +2620,7 @@ pub fn App.next_wake(a: App, now: f64) -> f64 needs { Host } {
     if a.reload_at > 0.0 { wake = std.f64.min(wake, a.reload_at) }
     if a.resize_due > 0.0 { wake = std.f64.min(wake, a.resize_due) }
     if a.drag_scroll != 0 { wake = std.f64.min(wake, a.drag_at) }
-    if a.panes[a.at].term.blink && a.focus {
+    if !a.panes.is_empty() && a.panes[a.at].term.blink && a.focus {
         let half = std.f64.max(a.cfg.cursor_blink_rate.to_f64() / 2000.0, 0.05)
         wake = std.f64.min(wake, now + half)
     }
@@ -2628,7 +2628,7 @@ pub fn App.next_wake(a: App, now: f64) -> f64 needs { Host } {
 }
 
 pub fn App.tick(mut a: App, now: f64) needs { Host, std.sys.Fs } {
-    if !a.gl_ready { return }
+    if !a.gl_ready || a.quit || a.panes.is_empty() { return }
     if a.toast_until > 0.0 && now >= a.toast_until { a.toast_until = 0.0; a.dirty = true }
     if a.flash_until > 0.0 && now >= a.flash_until { a.flash_until = 0.0; a.dirty = true }
     if a.reload_at > 0.0 && now >= a.reload_at { a.reload_at = 0.0; a.reload() }
