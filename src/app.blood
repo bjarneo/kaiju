@@ -649,9 +649,12 @@ priv fn App.attach(mut a: App, hole: Hole, pty: i32, child: i32, first: bool) ne
     a.panes.push(Pane { id: hole.id, term, pty, child, out: std.bytes.Bytes.new(), started: Sys.now() })
 }
 
-priv fn App.fill_with(mut a: App, folder: str, first: bool, target_id: u64, custom_args: [u8], custom_title: str) -> bool needs { Host } {
+/// Start a shell in each empty place of the tab. `folders` has the folder of each pane in the order of the tab.
+/// A pane without an entry there starts in `folder`.
+priv fn App.fill_with(mut a: App, folder: str, folders: [str], first: bool, target_id: u64, custom_args: [u8], custom_title: str) -> bool needs { Host } {
     let c = a.r.fonts.cell
     let holes = std.mem.take(mut a.holes)
+    let order = a.tabs[a.tab].order.clone()
     let done = true
     for hole in holes {
         let main = first && hole.id == a.tabs[a.tab].focus
@@ -662,8 +665,10 @@ priv fn App.fill_with(mut a: App, folder: str, first: bool, target_id: u64, cust
         if args.is_empty() && !a.cfg.command.is_empty() { args.push_str("/bin/sh\0-c\0${a.cfg.command}\0") }
         let child: i32 = 0
         let l = hole.l
+        let place = order.find_index { id => id == hole.id } ?? folders.len()
+        let own = if place < folders.len() && !folders[place].is_empty() { folders[place].clone() } else { folder.clone() }
         a.configure_spawn(main && !a.start.existing_pty.is_empty())
-        let pty = Sys.spawn(args, folder, VERSION, l.cols.to_u32(), l.rows.to_u32(), (l.cols * c.w).to_u32(), (l.rows * c.h).to_u32(), hole.id, mut child)
+        let pty = Sys.spawn(args, own, VERSION, l.cols.to_u32(), l.rows.to_u32(), (l.cols * c.w).to_u32(), (l.rows * c.h).to_u32(), hole.id, mut child)
         if pty < 0 { a.tabs[a.tab].close(hole.id); done = false } else {
             a.attach(hole, pty, child, main)
             if is_target && !custom_title.is_empty() {
@@ -676,7 +681,7 @@ priv fn App.fill_with(mut a: App, folder: str, first: bool, target_id: u64, cust
     done
 }
 
-pub fn App.fill(mut a: App, folder: str, first: bool) -> bool needs { Host } { a.fill_with(folder, first, 0, [], "") }
+pub fn App.fill(mut a: App, folder: str, first: bool) -> bool needs { Host } { a.fill_with(folder, [], first, 0, [], "") }
 
 priv fn pack_cmd(cmd: Vec<str>) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
@@ -685,6 +690,11 @@ priv fn pack_cmd(cmd: Vec<str>) -> std.bytes.Bytes {
 }
 
 pub fn App.open_tab_custom(mut a: App, folder: str, layout: str, title: str, cmd: Vec<str>) -> Result<(u64, u64), str> needs { Host } {
+    a.open_tab_in(folder, [], layout, title, cmd)
+}
+
+/// Open a tab, and start each pane of its layout in its own folder from `folders`.
+pub fn App.open_tab_in(mut a: App, folder: str, folders: [str], layout: str, title: str, cmd: Vec<str>) -> Result<(u64, u64), str> needs { Host } {
     let old = a.tab
     if !a.tabs.is_empty() { a.tell_focus(false) }
     let plan_name = if layout.is_empty() { a.cfg.layout.clone() } else { layout.clone() }
@@ -696,7 +706,7 @@ pub fn App.open_tab_custom(mut a: App, folder: str, layout: str, title: str, cmd
     a.tab = at
     a.arrange()
     let packed = pack_cmd(cmd)
-    let _ = a.fill_with(folder, false, focus_id, packed.view_of(), title)
+    let _ = a.fill_with(folder, folders, false, focus_id, packed.view_of(), title)
     let new = a.tab
     if a.tabs[new].order.is_empty() {
         let _ = a.tabs.remove(new) ?? return .Err("The system has no free PTY")
@@ -721,7 +731,7 @@ pub fn App.split_custom(mut a: App, dir: str, folder: str, cmd: Vec<str>) -> Res
     a.tabs[a.tab] = move next
     a.arrange()
     let packed = pack_cmd(cmd)
-    if !a.fill_with(folder, false, id, packed.view_of(), "") { return .Err("The system has no free PTY") }
+    if !a.fill_with(folder, [], false, id, packed.view_of(), "") { return .Err("The system has no free PTY") }
     if a.index(id) is .Some(i) { a.go_pane(i) }
     .Ok(id)
 }

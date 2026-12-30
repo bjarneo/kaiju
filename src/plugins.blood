@@ -603,13 +603,27 @@ priv fn default_agent_names(cfg: Config) -> Vec<str> {
     ["claude", "codex", "aider", "goose", "opencode", "gemini", "agy", "amp", "cline", "copilot"]
 }
 
+/// Whether `text` contains `word` as a full word, so that `cliamp` does not contain `amp`.
+priv fn has_word(text: str, word: str) -> bool {
+    let n = word.len()
+    if n == 0 { return false }
+    let at: u64 = 0
+    while at + n <= text.len() {
+        let hit = true
+        for i in 0..n { if text.byte(at + i) != word.byte(i) { hit = false; break } }
+        if hit && (at == 0 || !is_word_byte(text.byte(at - 1))) && (at + n == text.len() || !is_word_byte(text.byte(at + n))) { return true }
+        at += 1
+    }
+    false
+}
+
 pub fn detect_agent_name(names: [str], fg: str, title: str) -> str {
     let fg_lo = fg.lower()
     let ti_lo = title.lower()
     for n in names {
         let lo = n.lower()
         if fg_lo == lo || fg_lo.ends_with("/$lo") || fg_lo.starts_with("$lo ") { return lo }
-        if ti_lo.contains(lo) { return lo }
+        if has_word(ti_lo, lo) { return lo }
     }
     ""
 }
@@ -762,7 +776,9 @@ pub fn App.session_restore(mut a: App, raw_name: str) -> Result<str, str> needs 
         let first_cwd = if !st.panes.is_empty() && !st.panes[0].cwd.is_empty() { st.panes[0].cwd.clone() } else { a.folder() }
         let layout_name = if st.layout != "none" && a.cfg.preset(st.layout) is .Some(_) { st.layout.clone() } else { "none" }
         let empty_cmd: Vec<str> = []
-        if a.open_tab_custom(first_cwd, layout_name, st.title, empty_cmd) is .Ok((t_idx, _)) {
+        let folders: Vec<str> = []
+        for p in st.panes { folders.push(p.cwd.clone()) }
+        if a.open_tab_in(first_cwd, folders, layout_name, st.title, empty_cmd) is .Ok((t_idx, _)) {
             if st.active { active_tab_idx = t_idx - 1 }
             restored += 1
             // Add any extra panes beyond what the layout preset opened.

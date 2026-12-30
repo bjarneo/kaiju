@@ -52,7 +52,7 @@ A session holds the tabs of a window, with the title, the layout, the panes and 
 
 Kaiju writes each session to `~/.config/kaiju/sessions/NAME.json`. When you open a session, Kaiju adds its tabs to the window and starts a shell in each pane. It does not start the old programs again.
 
-Version 0.7.0 has one limit. If a tab uses a layout, all its panes open in the folder of the first pane. The panes of a tab without a layout open in their own folders.
+Each pane opens in the folder that it had. If the folder does not exist, the shell starts in the folder where Kaiju started.
 
 ```ini
 [plugin:workspace]
@@ -125,7 +125,7 @@ Kaiju finds the panes with a coding agent, and it shows the state of each one. T
 
 Press `ctrl+shift+alt+a` to go to the next agent that waits. Press `ctrl+shift+a` for the menu of all agents. If an agent waits in a pane without focus, Kaiju sends a notification.
 
-Kaiju knows `claude`, `codex`, `aider`, `goose`, `opencode`, `gemini`, `agy`, `amp`, `cline` and `copilot`. It finds them by the name of the program or by the title of the pane. A title such as `cliamp` contains `amp`, so it also matches. To prevent this, write only the agents that you use:
+Kaiju knows `claude`, `codex`, `aider`, `goose`, `opencode`, `gemini`, `agy`, `amp`, `cline` and `copilot`. It finds them by the name of the program or by the title of the pane. The title must contain the name as a full word. To look only for the agents that you use, write their names:
 
 ```ini
 [plugin:agent-monitor]

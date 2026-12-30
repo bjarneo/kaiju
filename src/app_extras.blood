@@ -126,7 +126,7 @@ pub fn zoom_step(cfg: Config, cur_pts: f32, dir: f32, scale: f32, dpi: f32) -> f
 
 // ---- Search Box Line-Editing Helpers ----
 
-priv fn is_word_byte(b: u8) -> bool {
+pub fn is_word_byte(b: u8) -> bool {
     (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b >= 128
 }
 

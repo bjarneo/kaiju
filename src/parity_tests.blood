@@ -662,6 +662,18 @@ test "plugin helpers: agent monitor, reactive proc parsers, session json, osc 13
     assert detect_agent_name(names, "/usr/bin/codex", "") == "codex"
     assert detect_agent_name(names, "node", "Claude Code - terminal") == "claude"
     assert detect_agent_name(names, "vim", "README.md") == ""
+
+    // The title must contain the name as a full word: the music player `cliamp` is not the agent `amp`
+    let short = ["amp", "goose", "claude"]
+    assert detect_agent_name(short, "cliamp", "cliamp") == ""
+    assert detect_agent_name(short, "node", "cliamp - now playing") == ""
+    assert detect_agent_name(short, "node", "amplifier") == ""
+    assert detect_agent_name(short, "node", "example mongoose") == ""
+    assert detect_agent_name(short, "amp", "") == "amp"
+    assert detect_agent_name(short, "node", "Amp") == "amp"
+    assert detect_agent_name(short, "node", "cliamp and amp") == "amp"
+    assert detect_agent_name(short, "node", "~/Code: amp --continue") == "amp"
+    assert detect_agent_name(short, "node", "claude-code") == "claude"
     assert screen_looks_waiting("Allow Edit on src/app.blood? (y/n)")
     assert screen_looks_waiting("❯ ")
     assert !screen_looks_waiting("Compiling crate kaiju v0.6.2...")
