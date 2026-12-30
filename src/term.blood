@@ -704,7 +704,8 @@ priv fn last_scalar(s: str) -> u32 {
 /// Write one character that is not ASCII.
 pub fn Term.print(mut t: Term, cp: u32) {
     t.single_shift = 0
-    let class = if cp < 0x300 { 1u8 } else { width_class(cp) }
+    if cp < 32 || (cp >= 0x7f && cp < 0xa0) { return }
+    let class = if cp >= 0xa0 && cp < 0x300 && cp != 0xa9 && cp != 0xae { 1u8 } else { width_class(cp) }
     let w = (class & 3).to_u64()
     if w == 0 {
         // Code points without a width and without meaning for a cluster have no effect at the start of a row.

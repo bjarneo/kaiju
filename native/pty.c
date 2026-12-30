@@ -533,7 +533,8 @@ size_t kj_foreground(int32_t fd, int32_t child, uint8_t *to, size_t room) {
     if (f < 0) return 0;
     ssize_t n = read(f, to, room);
     close(f);
-    return n > 0 ? n - 1 : 0;
+    while (n > 0 && (to[n - 1] == '\n' || to[n - 1] == '\0')) n--;
+    return n > 0 ? (size_t)n : 0;
 }
 
 size_t kj_folder(int32_t fd, int32_t child, uint8_t *to, size_t room) {
@@ -723,19 +724,53 @@ void kj_notify_kill(uint32_t id) {
     }
 }
 
-// ---- POSIX Extended Regular Expression matcher ----
+// ---- POSIX Extended Regular Expression matcher (with small compiled regex cache) ----
+
+#define REGEX_CACHE_MAX 8
+
+typedef struct {
+    char *pat;
+    size_t pat_len;
+    regex_t re;
+    bool used;
+} RegexCacheEntry;
+
+static RegexCacheEntry regex_cache[REGEX_CACHE_MAX];
+static size_t regex_cache_next;
+
+static regex_t *get_compiled_regex(const uint8_t *pattern, size_t pat_len) {
+    for (size_t i = 0; i < REGEX_CACHE_MAX; i++) {
+        if (regex_cache[i].used && regex_cache[i].pat_len == pat_len && !memcmp(regex_cache[i].pat, pattern, pat_len)) {
+            return &regex_cache[i].re;
+        }
+    }
+    char *pat = strndup((const char *)pattern, pat_len);
+    if (!pat) return NULL;
+    regex_t re;
+    if (regcomp(&re, pat, REG_EXTENDED) != 0) { free(pat); return NULL; }
+    size_t slot = regex_cache_next;
+    regex_cache_next = (regex_cache_next + 1) % REGEX_CACHE_MAX;
+    if (regex_cache[slot].used) {
+        regfree(&regex_cache[slot].re);
+        free(regex_cache[slot].pat);
+    }
+    regex_cache[slot].pat = pat;
+    regex_cache[slot].pat_len = pat_len;
+    regex_cache[slot].re = re;
+    regex_cache[slot].used = true;
+    return &regex_cache[slot].re;
+}
 
 // Find all non-overlapping matches of POSIX ERE `pattern` in `text`.
 // Writes (start_byte, end_byte) pairs to `out` (length >= max_pairs * 2).
 // Uses capture group 1 if present in pattern, else group 0. Returns match count, or -1 if invalid regex.
 int32_t kj_regex_find(const uint8_t *pattern, size_t pat_len, const uint8_t *text, size_t text_len, uint32_t *out, size_t max_u32) {
     if (pat_len == 0 || max_u32 < 2) return 0;
-    char *pat = strndup((const char *)pattern, pat_len);
-    regex_t re;
-    if (regcomp(&re, pat, REG_EXTENDED) != 0) { free(pat); return -1; }
-    free(pat);
-    char *txt = malloc(text_len + 1);
-    if (!txt) { regfree(&re); return -1; }
+    regex_t *re = get_compiled_regex(pattern, pat_len);
+    if (!re) return -1;
+    char stack_txt[1024];
+    char *txt = text_len < sizeof stack_txt ? stack_txt : malloc(text_len + 1);
+    if (!txt) return -1;
     memcpy(txt, text, text_len);
     txt[text_len] = 0;
     int32_t count = 0;
@@ -743,8 +778,8 @@ int32_t kj_regex_find(const uint8_t *pattern, size_t pat_len, const uint8_t *tex
     size_t off = 0;
     regmatch_t pm[2];
     while (off < text_len && (size_t)count < max_matches) {
-        if (regexec(&re, txt + off, 2, pm, off > 0 ? REG_NOTBOL : 0) != 0) break;
-        regmatch_t use = (re.re_nsub >= 1 && pm[1].rm_so >= 0) ? pm[1] : pm[0];
+        if (regexec(re, txt + off, 2, pm, off > 0 ? REG_NOTBOL : 0) != 0) break;
+        regmatch_t use = (re->re_nsub >= 1 && pm[1].rm_so >= 0) ? pm[1] : pm[0];
         if (pm[0].rm_eo <= pm[0].rm_so) { off++; continue; }
         if (use.rm_eo > use.rm_so) {
             out[count * 2] = (uint32_t)(off + (size_t)use.rm_so);
@@ -753,20 +788,29 @@ int32_t kj_regex_find(const uint8_t *pattern, size_t pat_len, const uint8_t *tex
         }
         off += (size_t)pm[0].rm_eo;
     }
-    free(txt);
-    regfree(&re);
+    if (txt != stack_txt) free(txt);
     return count;
 }
 
 // ---- Watched folders ----
 
 static int notify = -1;
+static int fontconfig_wd = -1;
 
 static void changed(int fd, void *data) {
     char buf[4096] __attribute__((aligned(8)));
     bool any = false;
-    while (read(fd, buf, sizeof buf) > 0) any = true;
-    if (any) kj_push((KjEvent){.kind = EV_CHANGED}, NULL, 0);
+    bool font_changed = false;
+    ssize_t n;
+    while ((n = read(fd, buf, sizeof buf)) > 0) {
+        any = true;
+        for (ssize_t off = 0; off < n;) {
+            const struct inotify_event *ev = (const struct inotify_event *)(buf + off);
+            if (fontconfig_wd >= 0 && ev->wd == fontconfig_wd) font_changed = true;
+            off += (ssize_t)(sizeof(*ev) + ev->len);
+        }
+    }
+    if (any) kj_push((KjEvent){.kind = EV_CHANGED, .a = font_changed ? 1 : 0}, NULL, 0);
 }
 
 void kj_watch(const uint8_t *path, size_t len) {
@@ -776,6 +820,7 @@ void kj_watch(const uint8_t *path, size_t len) {
         kj_watch_fd(notify, changed, NULL);
     }
     char *p = strndup((const char *)path, len);
-    inotify_add_watch(notify, p, IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_ONLYDIR);
+    int wd = inotify_add_watch(notify, p, IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_ONLYDIR);
+    if (wd >= 0 && strstr(p, "fontconfig")) fontconfig_wd = wd;
     free(p);
 }

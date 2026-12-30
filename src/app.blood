@@ -130,6 +130,7 @@ pub struct App {
     last_frame: f64 = 0.0
     last_change: f64 = 0.0
     pub reload_at: f64 = 0.0
+    pub reload_fonts: bool = false
     resize_due: f64 = 0.0
     flash_until: f64 = 0.0
     urgent_margin: bool = false
@@ -2667,7 +2668,10 @@ pub fn App.event(mut a: App, e: Event) needs { Host, std.sys.Fs } {
             }
         }
         EV_DROP => { let words = shell_words(std.text.from_utf8_lossy(text)); a.paste(words) }
-        EV_CHANGED | EV_RELOAD => { a.reload_at = Sys.now() + 0.08 }
+        EV_CHANGED | EV_RELOAD => {
+            a.reload_at = Sys.now() + 0.08
+            if e.kind == EV_CHANGED && e.a != 0 { a.reload_fonts = true }
+        }
         EV_SIGNAL => a.handle_signal(e.a)
         EV_NOTIFY_OUT => a.handle_notify_out(e.a, e.b != 0, std.text.from_utf8_lossy(text))
         EV_PICTURE => {
@@ -2687,6 +2691,21 @@ pub fn App.event(mut a: App, e: Event) needs { Host, std.sys.Fs } {
     }
 }
 
+priv fn font_config_changed(a: Config, b: Config) -> bool {
+    a.font != b.font || a.font_bold != b.font_bold || a.font_italic != b.font_italic || a.font_bold_italic != b.font_bold_italic
+        || a.font_features != b.font_features || a.size != b.size || a.line_height != b.line_height
+        || a.line_height_abs.set != b.line_height_abs.set || a.line_height_abs.value != b.line_height_abs.value || a.line_height_abs.is_px != b.line_height_abs.is_px
+        || a.letter_spacing.set != b.letter_spacing.set || a.letter_spacing.value != b.letter_spacing.value || a.letter_spacing.is_px != b.letter_spacing.is_px
+        || a.h_letter_offset.set != b.h_letter_offset.set || a.h_letter_offset.value != b.h_letter_offset.value || a.h_letter_offset.is_px != b.h_letter_offset.is_px
+        || a.v_letter_offset.set != b.v_letter_offset.set || a.v_letter_offset.value != b.v_letter_offset.value || a.v_letter_offset.is_px != b.v_letter_offset.is_px
+        || a.underline_offset.set != b.underline_offset.set || a.underline_offset.value != b.underline_offset.value || a.underline_offset.is_px != b.underline_offset.is_px
+        || a.underline_thickness.set != b.underline_thickness.set || a.underline_thickness.value != b.underline_thickness.value || a.underline_thickness.is_px != b.underline_thickness.is_px
+        || a.strikeout_thickness.set != b.strikeout_thickness.set || a.strikeout_thickness.value != b.strikeout_thickness.value || a.strikeout_thickness.is_px != b.strikeout_thickness.is_px
+        || a.ligatures != b.ligatures || a.dpi_aware != b.dpi_aware
+        || a.box_uses_font != b.box_uses_font || a.box_base_thickness != b.box_base_thickness || a.box_solid_shades != b.box_solid_shades
+        || a.scaling_filter != b.scaling_filter
+}
+
 /// Read the settings and the theme again, and change only what is different.
 pub fn App.reload(mut a: App) needs { Host, std.sys.Fs } {
     let old = std.mem.replace(mut a.cfg, load_config(a.paths, a.start))
@@ -2695,7 +2714,7 @@ pub fn App.reload(mut a: App) needs { Host, std.sys.Fs } {
     a.theme = load_theme_for(a.paths, a.cfg, a.color_dark)
     for i in 0..a.panes.len() {
         a.panes[i].term.set_theme(a.theme)
-        if a.panes[i].term.modes.scheme { a.panes[i].term.report_scheme() }
+        if a.panes[i].term.modes.scheme { a.panes[i].term.report_scheme(); a.answer(i) }
         a.panes[i].term.shape_default = a.cfg.cursor
         a.panes[i].term.blink_default = a.cfg.blink
         a.panes[i].term.sixel_enabled = a.cfg.sixel
@@ -2716,7 +2735,9 @@ pub fn App.reload(mut a: App) needs { Host, std.sys.Fs } {
     if a.cfg.opacity != old.opacity { a.see_through = false }
     let background = a.cfg.background.clone()
     a.use_background(background)
-    a.new_font(true)
+    let fresh_fonts = a.reload_fonts
+    a.reload_fonts = false
+    if fresh_fonts || font_config_changed(old, a.cfg) { a.new_font(fresh_fonts) } else { a.arrange() }
     a.show_opacity()
     if !a.cfg.problems.is_empty() { a.say(a.cfg.problems[0]) }
 }
@@ -3022,7 +3043,7 @@ pub fn App.next_wake(a: App, now: f64) -> f64 needs { Host } {
     let sync_until = a.held_until(now)
     if sync_until > 0.0 && a.dirty { wake = std.f64.min(wake, sync_until) }
     let next = a.next_frame(now)
-    if next > 0.0 && Sys.frame_ready() { wake = std.f64.min(wake, next) }
+    if next > 0.0 && Sys.win_frame_ready(a.win_id) { wake = std.f64.min(wake, next) }
     if a.toast_until > 0.0 { wake = std.f64.min(wake, a.toast_until) }
     if a.flash_until > 0.0 { wake = std.f64.min(wake, a.flash_until) }
     if a.reload_at > 0.0 { wake = std.f64.min(wake, a.reload_at) }
@@ -3146,7 +3167,14 @@ priv fn App.run(mut a: App) needs { Host, std.sys.Fs } {
             }
         }
         if bits & 4 != 0 && !a.gl_ready { a.finish_gl(); if a.quit { return } }
-        while Sys.next(mut event) { a.event(event); if a.quit { return } }
+        while Sys.next(mut event) {
+            if event.kind == EV_KEY || event.kind == EV_BUTTON || event.kind == EV_SCROLL || event.kind == EV_TOUCH {
+                coalesce_until = 0.0
+                burst_start = 0.0
+            }
+            a.event(event)
+            if a.quit { return }
+        }
         if bits & 1 != 0 { a.reap(mut buffer) }
         if a.quit { return }
         a.tick(Sys.now())

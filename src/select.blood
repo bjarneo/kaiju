@@ -249,24 +249,32 @@ pub fn Term.step_line(t: Term, p: Point, delta: i64) -> Point {
 }
 
 /// The text of a range. A row that wraps continues without a line break.
+@overflow(wrap)
 pub fn Term.text_of(t: Term, r: Range) -> str {
-    let out = ""
+    let n_rows = if r.to.row >= r.from.row { r.to.row - r.from.row + 1 } else { 0 }
+    let out = std.text.with_capacity(std.num.min(n_rows * t.cols, 1 << 20))
     for row in r.from.row..r.to.row + 1 {
         let .Some(slot) = t.slot_of(row) else { continue }
         let from = if row == r.from.row || r.is_box { r.from.col } else { 0 }
         let to = if row == r.to.row || r.is_box { r.to.col + 1 } else { t.cols }
         let cells = t.grid.row(slot)
         let wraps = t.grid.info[slot].flags & WRAPPED != 0 && !r.is_box && to == t.cols
-        let end = to
+        let end = if wraps { to } else { std.num.min(to, std.num.max(from, t.grid.info[slot].used.to_u64())) }
         if !wraps { while end > from && (cells[end - 1] & CP_MASK == 0 || cells[end - 1] & CP_MASK == 32) && cells[end - 1] & TAIL == 0 { end -= 1 } }
-        for x in from..std.num.max(end, from) {
+        let x = from
+        while x < end {
             let c = cells[x]
-            if c & (TAIL | FILLER) != 0 { continue }
-            if c & CLUSTER != 0 { out.push(t.clusters.list[c & CP_MASK]) }
-            else if c & CP_MASK == 0 { out.push(" ") }
-            else { out.push_scalar(cell_cp(c)) }
+            if (c & (CLUSTER | TAIL | FILLER)) == 0 {
+                let cp = (c & CP_MASK).to_u32()
+                if cp == 0 { out.push_byte(32) }
+                else if cp < 128 { out.push_byte(cp.to_u8()) }
+                else { out.push_scalar(cp) }
+            } else if c & (TAIL | FILLER) == 0 {
+                out.push(t.clusters.list[c & CP_MASK])
+            }
+            x += 1
         }
-        if row < r.to.row && !wraps { out.push("\n") }
+        if row < r.to.row && !wraps { out.push_byte(10) }
     }
     out
 }
@@ -349,6 +357,52 @@ pub struct Hint {
 
 /// Generate `count` prefix-free jump labels from `alphabet` in O(count) time (shortest labels first).
 pub fn generate_labels(count: u64, alphabet: str) -> Vec<str> {
+    if count == 0 || alphabet.is_empty() { return [] }
+    // Fast ASCII path: zero intermediate `chars` or `queue` allocations when `count <= base * base`.
+    let ab: [u8] = alphabet
+    let all_ascii = true
+    for b in ab { if b >= 128 { all_ascii = false; break } }
+    if all_ascii {
+        let base = ab.len()
+        if base == 1 {
+            let one = std.text.from_scalar(ab[0].to_u32())
+            let out = Vec.with_capacity<str>(count)
+            for i in 0..count { out.push(one.repeat(i + 1)) }
+            return out
+        }
+        if count <= base {
+            let out = Vec.with_capacity<str>(count)
+            for i in 0..count {
+                let s = std.text.with_capacity(1)
+                s.push_byte(ab[i])
+                out.push(move s)
+            }
+            return out
+        }
+        if count <= base * base {
+            let exp = (count - base + base - 2) / (base - 1)
+            let out = Vec.with_capacity<str>(count)
+            for i in exp..base {
+                let s = std.text.with_capacity(1)
+                s.push_byte(ab[i])
+                out.push(move s)
+            }
+            let p: u64 = 0
+            while p < exp && out.len() < count {
+                let b0 = ab[p]
+                let j: u64 = 0
+                while j < base && out.len() < count {
+                    let s = std.text.with_capacity(2)
+                    s.push_byte(b0)
+                    s.push_byte(ab[j])
+                    out.push(move s)
+                    j += 1
+                }
+                p += 1
+            }
+            return out
+        }
+    }
     let chars: Vec<str> = []
     for c in alphabet.chars() {
         let s = ""
@@ -356,14 +410,12 @@ pub fn generate_labels(count: u64, alphabet: str) -> Vec<str> {
         chars.push(move s)
     }
     let out: Vec<str> = []
-    if count == 0 || chars.is_empty() { return out }
+    if chars.is_empty() { return out }
     let base = chars.len()
     if base == 1 {
         for i in 0..count { out.push(chars[0].repeat(i + 1)) }
         return out
     }
-    // BFS leaf expansion with a head cursor: pop from front (shortest), push `base` children to back.
-    // Every remaining item in `queue[head..]` is a prefix-free leaf, ordered shortest-first!
     let queue: Vec<str> = Vec.with_capacity<str>(count + base)
     for ch in chars { queue.push(ch.clone()) }
     let head: u64 = 0
@@ -411,15 +463,31 @@ pub fn Term.link_at(t: Term, p: Point) -> Option<Hit> {
         to = q
     }
     let text = t.text_of(Range { from, to })
+    let tb: [u8] = text
+    let tlen = tb.len()
     let start = std.u64.MAX
-    for scheme in ["https://", "http://", "file://", "ftp://", "gemini://", "mailto:", "ssh://", "git://", "magnet:", "tel:"] {
-        let at: u64 = 0
-        while true {
-            let hit = text.find_from(scheme, at) ?? std.u64.MAX
-            if hit == std.u64.MAX { break }
-            if start == std.u64.MAX || (hit > start && t.step(from, chars_in(text, hit)).before(Point { row: p.row, col: p.col + 1 })) { start = hit }
-            at = hit + 1
+    let scan: u64 = 0
+    while scan < tlen {
+        let colon = tb.find_byte(scan, tlen, ':')
+        if colon >= tlen { break }
+        let hit = std.u64.MAX
+        if colon + 2 < tlen && tb[colon + 1] == '/' && tb[colon + 2] == '/' {
+            if colon >= 5 && std.slice.eq(tb[colon - 5..colon], b"https") { hit = colon - 5 }
+            else if colon >= 4 && std.slice.eq(tb[colon - 4..colon], b"http") { hit = colon - 4 }
+            else if colon >= 4 && std.slice.eq(tb[colon - 4..colon], b"file") { hit = colon - 4 }
+            else if colon >= 3 && std.slice.eq(tb[colon - 3..colon], b"ftp") { hit = colon - 3 }
+            else if colon >= 6 && std.slice.eq(tb[colon - 6..colon], b"gemini") { hit = colon - 6 }
+            else if colon >= 3 && std.slice.eq(tb[colon - 3..colon], b"ssh") { hit = colon - 3 }
+            else if colon >= 3 && std.slice.eq(tb[colon - 3..colon], b"git") { hit = colon - 3 }
+        } else {
+            if colon >= 6 && std.slice.eq(tb[colon - 6..colon], b"mailto") { hit = colon - 6 }
+            else if colon >= 6 && std.slice.eq(tb[colon - 6..colon], b"magnet") { hit = colon - 6 }
+            else if colon >= 3 && std.slice.eq(tb[colon - 3..colon], b"tel") { hit = colon - 3 }
         }
+        if hit != std.u64.MAX {
+            if start == std.u64.MAX || (hit > start && t.step(from, cells_in(text, hit)).before(Point { row: p.row, col: p.col + 1 })) { start = hit }
+        }
+        scan = colon + 1
     }
     if start == std.u64.MAX { return .None }
     let end = text.len()
@@ -431,7 +499,7 @@ pub fn Term.link_at(t: Term, p: Point) -> Option<Hit> {
         if !loose && !open { break }
         end -= 1
     }
-    let r = Range { from: t.step(from, chars_in(text, start)), to: t.step(from, chars_in(text, end).saturating_sub(1)) }
+    let r = Range { from: t.step(from, cells_in(text, start)), to: t.step(from, cells_in(text, end).saturating_sub(1)) }
     if p.before(r.from) || r.to.before(p) { return .None }
     .Some(Hit { uri: text[start..end].clone(), range: r })
 }
@@ -577,9 +645,13 @@ pub fn Term.link_at_regex(t: Term, p: Point, pattern: str) -> Option<Hit> needs 
     .None
 }
 
-priv fn chars_in(s: str, end: u64) -> u64 {
+priv fn cells_in(s: str, end: u64) -> u64 {
+    let bytes: [u8] = s
+    let ascii = true
+    for i in 0..end { if bytes[i] >= 128 { ascii = false; break } }
+    if ascii { return end }
     let n: u64 = 0
-    for c in s[0..end].chars() { n += 1 }
+    for c in s[0..end].chars() { n += (width_class(c + 0) & 3).to_u64() }
     n
 }
 
@@ -898,6 +970,118 @@ priv fn find_row_bmh_fwd(cells: [u64], r: u64, want: [u32], exact: bool, bmh: [u
     .None
 }
 
+/// Tight leaf backward BMH scan across consecutive unwrapped simple rows `[stop_r..=start_r]` (inclusive).
+/// Returns `(status, row, col)` where status: 0 = scanned all rows with no match, 1 = match at `(row, col)`, 2 = complex/wrapped row at `row`.
+@inline(never)
+@overflow(wrap)
+priv fn bmh_scan_back_run(
+    all_cells: [u64], order: [u32], info: [RowInfo],
+    cols: u64, head: u64, cap: u64, first: u64,
+    start_r: u64, stop_r: u64,
+    want: [u32], exact: bool, bmh: [u8], w0_shift: u64, non_ascii_shift: u64
+) -> (u8, u64, u64) {
+    if bmh.len() < 128 { return (2u8, start_r, 0) }
+    let n = want.len()
+    let r = start_r
+    let idx = head + (r - first)
+    if idx >= cap { idx -= cap }
+    let cur_slot = order[idx].to_u64()
+    let cur_info = info[cur_slot]
+    while true {
+        if (cur_info.flags & (WRAPPED | HAS_COMPLEX)) != 0 { return (2u8, r, 0) }
+        // Check previous row's WRAPPED bit AND prefetch its slot+info for the next iteration!
+        let prev_idx = if idx == 0 { cap - 1 } else { idx - 1 }
+        let prev_slot: u64 = 0
+        let prev_info = RowInfo {}
+        if r > first {
+            prev_slot = order[prev_idx].to_u64()
+            prev_info = info[prev_slot]
+            if (prev_info.flags & WRAPPED) != 0 { return (2u8, r, 0) }
+        }
+        let used = cur_info.used.to_u64()
+        if used > cols { used = cols }
+        if used >= n {
+            let base = cur_slot * cols
+            let x = used - n
+            while true {
+                let cp = all_cells[base + x] & CP_MASK
+                let step: u64 = if cp < 128 { bmh[cp].to_u64() } else { non_ascii_shift }
+                if step == 0 {
+                    let ok = true
+                    let j: u64 = 1
+                    while j < n {
+                        let c = (all_cells[base + x + j] & CP_MASK).to_u32()
+                        let got = if c == 0 { 32u32 } else if exact { c } else { fold(c) }
+                        if got != want[j] { ok = false; break }
+                        j += 1
+                    }
+                    if ok { return (1u8, r, x) }
+                    step = w0_shift
+                }
+                if x < step { break }
+                x -= step
+            }
+        }
+        if r == stop_r { return (0u8, r, 0) }
+        r -= 1
+        idx = prev_idx
+        cur_slot = prev_slot
+        cur_info = prev_info
+    }
+    (0u8, r, 0)
+}
+
+/// Tight leaf forward BMH scan across consecutive unwrapped simple rows `[start_r..=stop_r]` (inclusive).
+@inline(never)
+@overflow(wrap)
+priv fn bmh_scan_fwd_run(
+    all_cells: [u64], order: [u32], info: [RowInfo],
+    cols: u64, head: u64, cap: u64, first: u64,
+    start_r: u64, stop_r: u64,
+    want: [u32], exact: bool, bmh: [u8], wlast_shift: u64, non_ascii_shift: u64
+) -> (u8, u64, u64) {
+    if bmh.len() < 128 { return (2u8, start_r, 0) }
+    let n = want.len()
+    let last_off = n - 1
+    let r = start_r
+    let idx = head + (r - first)
+    if idx >= cap { idx -= cap }
+    while true {
+        let slot = order[idx].to_u64()
+        let rinfo = info[slot]
+        if (rinfo.flags & (WRAPPED | HAS_COMPLEX)) != 0 { return (2u8, r, 0) }
+        let used = rinfo.used.to_u64()
+        if used > cols { used = cols }
+        if used >= n {
+            let base = slot * cols
+            let max_start = used - n
+            let x: u64 = 0
+            while x <= max_start {
+                let cp = all_cells[base + x + last_off] & CP_MASK
+                let step: u64 = if cp < 128 { bmh[cp].to_u64() } else { non_ascii_shift }
+                if step == 0 {
+                    let ok = true
+                    let j: u64 = 0
+                    while j < last_off {
+                        let c = (all_cells[base + x + j] & CP_MASK).to_u32()
+                        let got = if c == 0 { 32u32 } else if exact { c } else { fold(c) }
+                        if got != want[j] { ok = false; break }
+                        j += 1
+                    }
+                    if ok { return (1u8, r, x) }
+                    step = wlast_shift
+                }
+                x += step
+            }
+        }
+        if r == stop_r { return (0u8, r, 0) }
+        r += 1
+        idx += 1
+        if idx == cap { idx = 0 }
+    }
+    (0u8, r, 0)
+}
+
 /// Find `query` before or after `from`, spanning wrapped lines and grapheme clusters.
 /// Case-insensitive when `query` has no uppercase letter.
 @overflow(wrap)
@@ -967,6 +1151,7 @@ pub fn Term.find(t: Term, query: str, from: Point, back: bool) -> Option<Range> 
             if wl == 32 { bmh[0] = 0 }
         }
     }
+    let bmh_view: [u8] = bmh[0..128]
 
     let first = t.grid.dropped
     let count = t.grid.count
@@ -991,6 +1176,59 @@ pub fn Term.find(t: Term, query: str, from: Point, back: bool) -> Option<Range> 
     let r1 = start_r1
     let first_pass = true
     while true {
+        if !first_pass && use_bmh && !want_space && r0 == r1 {
+            if back {
+                let stop_r = if r0 >= start_r0 { start_r0 } else { first }
+                let (st, mr, mx) = bmh_scan_back_run(all_cells, order, info, cols, head, cap, first, r0, stop_r, want, exact, bmh_view, key_shift, non_ascii_shift)
+                if st == 1 { return .Some(Range { from: Point { row: mr, col: mx }, to: Point { row: mr, col: mx + n - 1 } }) }
+                if st == 0 {
+                    if stop_r == start_r0 { break }
+                    // Reached `first`, wrap around to `last`.
+                    r1 = last
+                    r0 = last
+                    while r0 > first {
+                        let pidx = head + (r0 - 1 - first)
+                        if pidx >= cap { pidx -= cap }
+                        if (info[order[pidx].to_u64()].flags & WRAPPED) == 0 { break }
+                        r0 -= 1
+                    }
+                    continue
+                }
+                // Hit a complex or wrapped row at `mr`; resume generic loop on `mr`.
+                r1 = mr
+                r0 = mr
+                while r0 > first {
+                    let pidx = head + (r0 - 1 - first)
+                    if pidx >= cap { pidx -= cap }
+                    if (info[order[pidx].to_u64()].flags & WRAPPED) == 0 { break }
+                    r0 -= 1
+                }
+            } else {
+                let stop_r = if r0 <= start_r0 { start_r0 } else { last }
+                let (st, mr, mx) = bmh_scan_fwd_run(all_cells, order, info, cols, head, cap, first, r0, stop_r, want, exact, bmh_view, key_shift, non_ascii_shift)
+                if st == 1 { return .Some(Range { from: Point { row: mr, col: mx }, to: Point { row: mr, col: mx + n - 1 } }) }
+                if st == 0 {
+                    if stop_r == start_r0 { break }
+                    r0 = first
+                    r1 = first
+                    while r1 < last {
+                        let pidx = head + (r1 - first)
+                        if pidx >= cap { pidx -= cap }
+                        if (info[order[pidx].to_u64()].flags & WRAPPED) == 0 { break }
+                        r1 += 1
+                    }
+                    continue
+                }
+                r0 = mr
+                r1 = mr
+                while r1 < last {
+                    let pidx = head + (r1 - first)
+                    if pidx >= cap { pidx -= cap }
+                    if (info[order[pidx].to_u64()].flags & WRAPPED) == 0 { break }
+                    r1 += 1
+                }
+            }
+        }
         if r0 == r1 {
             let idx = head + (r0 - first)
             if idx >= cap { idx -= cap }
@@ -1000,7 +1238,6 @@ pub fn Term.find(t: Term, query: str, from: Point, back: bool) -> Option<Range> 
             if used >= n {
                 let base = slot * cols
                 if use_bmh && (rinfo.flags & HAS_COMPLEX) == 0 {
-                    let bmh_view: [u8] = bmh[0..128]
                     let hit = if back {
                         find_row_bmh_back(all_cells[base..base + used], r0, want, exact, bmh_view, key_shift, non_ascii_shift, want_space, from, first_pass)
                     } else {

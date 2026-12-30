@@ -251,3 +251,126 @@ test "sim: extended fuzzer WITH selective erase and strict invariant checking" {
     }
     check_invariants(t)
 }
+
+test "qa: C1 controls in UTF-8 have width 0 and ©/® widen with FE0F" {
+    let t = Term.new(30, 4, 10)
+    // U+0085 (NEL) and U+009B (CSI) encoded in UTF-8 inside a UTF-8 run
+    t.feed_str("日本語\u{0085}\u{009b}ok")
+    assert t.cur.x == 8
+    assert t.screen_text().split("\n")[0] == "日本語ok"
+    // Direct Term.print path with wrap=false after ASCII
+    t.feed_str("\r\nA\u{0080}\u{009f}B")
+    assert t.cur.x == 2
+    assert t.screen_text().split("\n")[1] == "AB"
+    // © + U+FE0F widens to 2 cells in DoubleWidth mode
+    t.feed_str("\r\n©\u{fe0f}x")
+    assert t.cur.x == 3
+    check_invariants(t)
+}
+
+test "qa: link_at computes exact columns after wide CJK chars" {
+    let t = Term.new(40, 3, 10)
+    t.feed_str("日本語https://example.com/a)")
+    let hit = t.link_at(Point { row: 0, col: 10 })
+    assert hit is .Some(_)
+    if hit is .Some(h) {
+        assert h.uri == "https://example.com/a"
+        assert h.range.from.col == 6 && h.range.to.col == 26
+    }
+    check_invariants(t)
+}
+
+test "qa: generate_labels prefix-free across ASCII and Unicode sizes" {
+    for count in [1u64, 14, 15, 128, 196, 250] {
+        let labels = generate_labels(count, "sadfjklewcmpgh")
+        assert labels.len() == count
+        for i in 0..labels.len() {
+            assert !labels[i].is_empty()
+            for j in i + 1..labels.len() {
+                assert labels[i] != labels[j]
+                assert !labels[j].starts_with(labels[i])
+                assert !labels[i].starts_with(labels[j])
+            }
+        }
+    }
+    let ulabels = generate_labels(20, "αβγδε")
+    assert ulabels.len() == 20
+}
+
+test "qa: Term.find BMH backward/forward wrap-around and mixed complex rows" {
+    let t = Term.new(40, 6, 40)
+    t.feed_str("alpha line 0\r\n")
+    t.feed_str("beta line 1\r\n")
+    t.feed_str("日本語 needle_cjk here\r\n")
+    t.feed_str("very_long_wrapped_line_0123456789_abcdef_wrap_needle_end\r\n")
+    t.feed_str("gamma line 4\r\n")
+    t.feed_str("delta needle_bot\r\n")
+    let first = t.grid.dropped
+    let last = first + t.grid.count - 1
+    // Backward from last row -> finds needle_bot, wrap_needle, needle_cjk, and wraps around cleanly on miss
+    assert t.find("needle_bot", Point { row: last, col: 39 }, true) is .Some(_)
+    assert t.find("wrap_needle", Point { row: last, col: 39 }, true) is .Some(_)
+    assert t.find("needle_cjk", Point { row: last, col: 39 }, true) is .Some(_)
+    assert t.find("not_found_anywhere", Point { row: last, col: 39 }, true) is .None
+    assert t.find("not_found_anywhere", Point { row: first, col: 0 }, true) is .None
+    // Forward from first row and from last row (wrap-around)
+    assert t.find("needle_bot", Point { row: first, col: 0 }, false) is .Some(_)
+    assert t.find("alpha", Point { row: last, col: 39 }, false) is .Some(_)
+    assert t.find("not_found_anywhere", Point { row: first, col: 0 }, false) is .None
+    assert t.find("not_found_anywhere", Point { row: last, col: 39 }, false) is .None
+    check_invariants(t)
+}
+
+test "qa: DECCARA/DECRARA mixed styles and OSC 99 byte parser" {
+    let t = Term.new(20, 4, 10)
+    t.feed_str("\x1b[31mAA\x1b[32mBB\x1b[0mCC")
+    t.feed_str("\x1b[1;1;1;6;1$$r")
+    let row = t.grid.row(t.grid.line(0))
+    assert (t.styles.list[cell_style(row[0])].attr & BOLD) != 0 && t.styles.list[cell_style(row[0])].fg == (INDEXED | 1)
+    assert (t.styles.list[cell_style(row[2])].attr & BOLD) != 0 && t.styles.list[cell_style(row[2])].fg == (INDEXED | 2)
+    assert (t.styles.list[cell_style(row[4])].attr & BOLD) != 0 && t.styles.list[cell_style(row[4])].fg == 0
+    // OSC 99 full metadata check
+    t.events.clear()
+    t.feed_str("\x1b]99;i=id1:d=0:p=title:u=2:a=focus,report:c=1:o=unfocused:w=5000:t=build:n=icon1:s=silent;Part1 \x1b\\")
+    t.feed_str("\x1b]99;i=id1:d=1:p=body;Part2\x1b\\")
+    assert t.events.len() == 1
+    if t.events[0] is .Notify99(r) {
+        assert r.id == "id1" && r.title == "Part1 " && r.body == "Part2" && r.urgency == 2
+        assert r.focus && r.report_action && r.report_close && r.occasion == 1 && r.expire_ms == 5000
+        assert r.category == "build" && r.icon == "icon1" && r.muted
+    } else { assert false }
+    check_invariants(t)
+}
+
+test "qa: valid_session_name rejects traversal and sprite hourglass odd/even symmetry" {
+    assert valid_session_name("default") && valid_session_name("work-1")
+    assert !valid_session_name("") && !valid_session_name("../evil") && !valid_session_name("a/b") && !valid_session_name("a\\b")
+    for (w, h) in [(14u64, 28u64), (13u64, 27u64), (15u64, 29u64)] {
+        let a = draw_sprite_ex(0x1fb9a, w, h, 2.0, false)
+        let b = draw_sprite_ex(0x1fb9b, w, h, 2.0, false)
+        assert a.a.len() == w * h && b.a.len() == w * h
+        // Top-middle pixel is inside 0x1fb9a (top triangle) and outside 0x1fb9b (side triangles)
+        assert a.a[w / 2] == 255 && b.a[w / 2] == 0
+        // Left-middle pixel is inside 0x1fb9b and outside 0x1fb9a
+        assert b.a[(h / 2) * w] == 255 && a.a[(h / 2) * w] == 0
+    }
+}
+
+test "qa: multi-line styled and UTF-8 batch equivalence vs byte-by-byte" {
+    let payload = std.bytes.Bytes.new()
+    for i in 0..30u64 {
+        payload.push_str("\x1b[1;38;2;255;128;64msrc/app.blood:\x1b[0m\x1b[32m$i\x1b[0m \x1b[4:3;58:2::80;180;255mlet\x1b[0m x;\r\n")
+    }
+    for i in 0..30u64 {
+        payload.push_str("日本語テスト 👩\u{200d}🚀👍🏽 café résumé 𜴕🬕 line $i\r\n")
+    }
+    let raw: [u8] = payload
+    let fast = Term.new(120, 20, 200)
+    fast.feed(raw)
+    let slow = Term.new(120, 20, 200)
+    for k in 0..raw.len() { slow.feed(raw[k..k + 1]) }
+    assert fast.all_text() == slow.all_text()
+    assert fast.cur.x == slow.cur.x && fast.cur.y == slow.cur.y
+    check_invariants(fast)
+    check_invariants(slow)
+}

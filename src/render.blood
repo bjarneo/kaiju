@@ -480,7 +480,7 @@ priv fn Renderer.build(mut r: Renderer, k: u64, t: Term, v: View, cfg: Config, o
                 skip = end
                 continue
             }
-            let room = x + 1 < cols && (cells[x + 1] & CP_MASK == 0 || cells[x + 1] & CP_MASK == 32) && cells[x + 1] & (TAIL | CLUSTER) == 0
+            let room = if cp >= 0xe000 { x + 1 < cols && (cells[x + 1] & CP_MASK == 0 || cells[x + 1] & CP_MASK == 32) && cells[x + 1] & (TAIL | CLUSTER) == 0 } else { false }
             let g = r.fonts.list[r.fonts.get(style, cp, wide, room)]
             if g.w > 0 { r.now.over[row].push(glyph_quad(g, px, y, p.fg)) }
         }
@@ -733,14 +733,16 @@ pub fn Renderer.content(mut r: Renderer, mut panes: Vec<Pane>, views: Vec<View>,
     if !r.back_ready {
         if r.picture_w > 0 {
             r.ensure_back()
-            let _ = r.back.fit(l.sw, l.sh, 0x8058, true)
+            let _ = r.back.fit(l.sw, l.sh, target_fmt, true)
             r.back.use_it()
             Gl.use_program(r.back_program.id)
             bind(1, r.picture)
             Gl.set2(r.back_program.size, l.sw.to_f32(), l.sh.to_f32())
             set_rgb(r.back_program.bg, colors.bg)
             Gl.set(r.back_program.opacity, opacity)
+            Gl.set(r.back_program.open, if cfg.gamma_correct { 1.0 } else { 0.0 })
             Gl.set4(r.back_program.power, cfg.dim, cfg.blur, r.picture_w.to_f32(), r.picture_h.to_f32())
+            if r.back_program.linear >= 0 { Gl.set_int(r.back_program.linear, 0) }
             r.cover()
         } else {
             // Solid background: fill a 1x1 target with glClear — skips BACK shader compile and full-res FBO.

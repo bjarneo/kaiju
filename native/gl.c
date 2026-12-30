@@ -69,7 +69,7 @@ uint32_t kj_program(const uint8_t *vertex, size_t vn, const uint8_t *pixel, size
         }
         return p;
     }
-    glGetProgramInfoLog(p, room, NULL, log);
+    glGetProgramInfoLog(p, room, NULL, (char *)log);
     glDeleteProgram(p);
     return 0;
 }

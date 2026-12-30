@@ -898,7 +898,8 @@ void kj_start(void) {
     sigaddset(&set, SIGCHLD); sigaddset(&set, SIGUSR1); sigaddset(&set, SIGUSR2); sigaddset(&set, SIGHUP);
     sigprocmask(SIG_BLOCK, &set, NULL);
     signal(SIGPIPE, SIG_IGN);
-    kj_watch_fd(signalfd(-1, &set, SFD_NONBLOCK | SFD_CLOEXEC), on_signal, NULL);
+    int sfd = signalfd(-1, &set, SFD_NONBLOCK | SFD_CLOEXEC);
+    if (sfd >= 0) kj_watch_fd(sfd, on_signal, NULL);
     kj_picture_start();
 }
 
@@ -1054,6 +1055,10 @@ uint32_t kj_win_create(const uint8_t *title, size_t title_len, const uint8_t *ap
         for (int i = 0; i < MAX_WINDOWS; i++) if (wins[i] == win) { wins[i] = NULL; break; }
         if (win->egl_surface != EGL_NO_SURFACE) eglDestroySurface(egl, win->egl_surface);
         if (win->egl_window) wl_egl_window_destroy(win->egl_window);
+        if (win->bg_effect) ext_background_effect_surface_v1_destroy(win->bg_effect);
+        if (win->decoration) zxdg_toplevel_decoration_v1_destroy(win->decoration);
+        if (win->frac_scale) wp_fractional_scale_v1_destroy(win->frac_scale);
+        if (win->viewport) wp_viewport_destroy(win->viewport);
         if (win->toplevel) xdg_toplevel_destroy(win->toplevel);
         if (win->shell_surface) xdg_surface_destroy(win->shell_surface);
         if (win->surface) wl_surface_destroy(win->surface);
@@ -1241,7 +1246,15 @@ double kj_now(void) {
     return t.tv_sec + t.tv_nsec * 1e-9;
 }
 
+uint32_t kj_current_win_id(void) { return cur_win ? cur_win->id : 0; }
+
 bool kj_frame_ready(void) { return offscreen || (gl_ready && cur_win && cur_win->configured && !cur_win->frame); }
+
+bool kj_win_frame_ready(uint32_t id) {
+    if (offscreen) return true;
+    Win *w = win_by_id(id);
+    return gl_ready && w && w->configured && !w->frame;
+}
 
 void kj_swap(void) {
     if (offscreen || !cur_win) return;

@@ -57,13 +57,7 @@ priv fn Grid.new_cap(cols: u64, rows: u64, history: u64, want_cap: u64) -> Grid 
     let max = rows + history
     let cap = std.num.min(max, std.num.max(rows, want_cap))
     if cap + SPARE_ROWS >= max { cap = max }
-    let cells = if cap == max {
-        Vec.filled(cap * cols, 0u64)
-    } else {
-        let c = Vec.with_capacity<u64>(max * cols)
-        for _ in 0..cap * cols { c.push(0) }
-        move c
-    }
+    let cells = Vec.filled(cap * cols, 0u64)
     Grid {
         cells: move cells
         info: Vec.filled(cap, RowInfo {})
@@ -127,54 +121,107 @@ pub fn Grid.clear_row(mut g: Grid, slot: u64, cell: u64) {
     g.info[slot].flags = 0
 }
 
+/// Widen ASCII bytes `src` into `dst` with style/link bits `pen`.
+/// Using matched-length slices lets LLVM eliminate bounds checks and vectorize with AVX2.
+@inline
+@overflow(wrap)
+pub fn copy_ascii_pen(mut dst: [u64], src: [u8], pen: u64) {
+    let n = std.num.min(dst.len(), src.len())
+    let k: u64 = 0
+    while k + 8 <= n {
+        dst[k] = pen | src[k].to_u64()
+        dst[k + 1] = pen | src[k + 1].to_u64()
+        dst[k + 2] = pen | src[k + 2].to_u64()
+        dst[k + 3] = pen | src[k + 3].to_u64()
+        dst[k + 4] = pen | src[k + 4].to_u64()
+        dst[k + 5] = pen | src[k + 5].to_u64()
+        dst[k + 6] = pen | src[k + 6].to_u64()
+        dst[k + 7] = pen | src[k + 7].to_u64()
+        k += 8
+    }
+    while k < n { dst[k] = pen | src[k].to_u64(); k += 1 }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn write_ascii_batch(
+    mut cells: [u64], mut info: [RowInfo], order: [u32],
+    cols: u64, cap: u64, max: u64,
+    mut count: u64, mut head: u64, mut dropped: u64, mut clock: u64,
+    d: [u8], from: u64, pen: u64,
+    mut slot: u64, mut old_used: u64
+) -> (u64, u32, bool, bool) {
+    let i = from
+    let n = d.len()
+    let last_ch: u32 = 0
+    let wrote = false
+    while i < n && (d[i] - 32) < 95 {
+        let run = ascii_run(d, i)
+        if run >= cols || i + run + 1 >= n || d[i + run] != 13 || d[i + run + 1] != 10 { break }
+        let base = slot * cols
+        copy_ascii_pen(mut cells[base..base + run], d[i..i + run], pen)
+        if old_used > run { std.slice.fill(mut cells[base + run..base + old_used], 0u64) }
+        clock += 1
+        info[slot].gen = clock
+        info[slot].used = run.to_u32()
+        info[slot].flags = 0
+        last_ch = d[i + run - 1].to_u32()
+        i += run + 2
+        wrote = true
+        if count == cap && cap < max { return (i, last_ch, wrote, true) }
+        if count < cap {
+            count += 1
+            let at = head + count - 1
+            slot = order[if at >= cap { at - cap } else { at }].to_u64()
+        } else {
+            slot = order[head].to_u64()
+            head += 1
+            if head == cap { head = 0 }
+            dropped += 1
+        }
+        old_used = info[slot].used.to_u64()
+    }
+    (i, last_ch, wrote, false)
+}
+
 /// Fast path: write a batch of clean `\r\n`-terminated ASCII lines at the bottom of the grid,
 /// avoiding redundant zeroing of recycled rows that are immediately overwritten.
 @overflow(wrap)
 pub fn Grid.write_ascii_lines(mut g: Grid, d: [u8], from: u64, pen: u64) -> (u64, u32) {
     let i = from
-    let n = d.len()
     let cols = g.cols
     let last_ch: u32 = 0
     let wrote = false
     let slot = g.line(g.rows - 1)
     let old_used = g.info[slot].used.to_u64()
-    while i < n && d[i] >= 32 && d[i] < 127 {
-        let run = ascii_run(d, i)
-        if run >= cols || i + run + 1 >= n || d[i + run] != 13 || d[i + run + 1] != 10 { break }
-        let base = slot * cols
-        let row = g.cells.slice_mut(base, base + cols)
-        let src = d[i..i + run]
-        let k: u64 = 0
-        while k + 8 <= run {
-            row[k] = pen | src[k].to_u64()
-            row[k + 1] = pen | src[k + 1].to_u64()
-            row[k + 2] = pen | src[k + 2].to_u64()
-            row[k + 3] = pen | src[k + 3].to_u64()
-            row[k + 4] = pen | src[k + 4].to_u64()
-            row[k + 5] = pen | src[k + 5].to_u64()
-            row[k + 6] = pen | src[k + 6].to_u64()
-            row[k + 7] = pen | src[k + 7].to_u64()
-            k += 8
-        }
-        while k < run { row[k] = pen | src[k].to_u64(); k += 1 }
-        if old_used > run { std.slice.fill(mut row[run..old_used], 0u64) }
-        g.clock += 1
-        g.info[slot].gen = g.clock
-        g.info[slot].used = run.to_u32()
-        g.info[slot].flags = 0
-        last_ch = d[i + run - 1].to_u32()
-        i += run + 2
-        wrote = true
-        if g.count == g.cap && g.cap < g.max { g.grow() }
-        if g.count < g.cap {
+    while true {
+        let count = g.count
+        let head = g.head
+        let dropped = g.dropped
+        let clock = g.clock
+        let (ni, nch, nw, need_grow) = write_ascii_batch(
+            mut g.cells.slice_mut(0, g.cells.len()),
+            mut g.info.slice_mut(0, g.info.len()),
+            g.order.view_of(),
+            cols, g.cap, g.max,
+            mut count, mut head, mut dropped, mut clock,
+            d, i, pen, mut slot, mut old_used
+        )
+        g.count = count
+        g.head = head
+        g.dropped = dropped
+        g.clock = clock
+        i = ni
+        if nch != 0 { last_ch = nch }
+        if nw { wrote = true }
+        if need_grow {
+            g.grow()
             g.count += 1
-        } else {
-            g.head += 1
-            if g.head == g.cap { g.head = 0 }
-            g.dropped += 1
+            slot = g.slot(g.count - 1)
+            old_used = g.info[slot].used.to_u64()
+            continue
         }
-        slot = g.slot(g.count - 1)
-        old_used = g.info[slot].used.to_u64()
+        break
     }
     if wrote {
         if old_used > 0 {
@@ -204,6 +251,7 @@ priv fn Grid.grow(mut g: Grid) {
     g.order = move order
     g.head = 0
     let add = cap - g.cap
+    g.cells.reserve(add * g.cols)
     for _ in 0..add * g.cols { g.cells.push(0) }
     g.info.reserve(add)
     for _ in 0..add { g.info.push(RowInfo {}) }
@@ -340,44 +388,83 @@ pub fn used_len(cells: [u64]) -> u64 {
 /// The first mark is the cursor. The empty rows below it do not count as text.
 @overflow(wrap)
 pub fn Grid.reflow(g: Grid, cols: u64, rows: u64, history: u64, mut marks: Vec<Mark>) -> Grid {
-    let est = std.num.max(g.count, rows + SPARE_ROWS)
+    let max = rows + history
+    let g_info = g.info.view_of()
+    let g_order = g.order.view_of()
+    let g_head = g.head
+    let g_cap = g.cap
+    let g_cols = g.cols
+    let g_cells = g.cells.view_of()
+    let last = g.count
+    while last > marks[0].row + 1 {
+        let li = g_head + last - 1
+        let lslot = g_order[if li >= g_cap { li - g_cap } else { li }].to_u64()
+        if g_info[lslot].flags != 0 { break }
+        let lused = std.num.min(g_cols, g_info[lslot].used.to_u64())
+        if lused > 0 && !is_blank(g_cells[lslot * g_cols..lslot * g_cols + lused]) { break }
+        last -= 1
+    }
+    let est = if cols < g_cols && cols > 0 {
+        std.num.min(max, std.num.max(last * 2, rows + SPARE_ROWS))
+    } else if cols > g_cols && last > rows + SPARE_ROWS {
+        let wrapped: u64 = 0
+        for i in 0..g_info.len() { if (g_info[i].flags & WRAPPED) != 0 { wrapped += 1 } }
+        let logical = last.saturating_sub(wrapped)
+        let guess = logical + (wrapped * g_cols) / cols + SPARE_ROWS
+        std.num.min(max, std.num.max(guess, rows + SPARE_ROWS))
+    } else {
+        std.num.min(max, std.num.max(last, rows + SPARE_ROWS))
+    }
     let to = Grid.new_cap(cols, rows, history, est)
     to.count = 0
     to.clock = g.clock + 1
-    let last = g.count
-    while last > marks[0].row + 1 && is_blank(g.row(g.slot(last - 1))) && g.info[g.slot(last - 1)].flags == 0 { last -= 1 }
     let old_top = g.history()
     let new_top: u64 = 0
-    let line: Vec<u64> = Vec.with_capacity(g.cols * 2)
+    let line: Vec<u64> = Vec.with_capacity(g_cols * 2)
     // For each mark in the current line: its offset in the line.
     let offsets: Vec<u64> = Vec.filled(marks.len(), std.u64.MAX)
     let done: Vec<bool> = Vec.filled(marks.len(), false)
     let min_mark_row: u64 = std.u64.MAX
     for i in 0..marks.len() { if marks[i].row < min_mark_row { min_mark_row = marks[i].row } }
     let row: u64 = 0
+    let to_cap = to.cap
+    let clk = to.clock
     while row < last {
         let first = row
-        let first_slot = g.slot(row)
-        let first_flags = g.info[first_slot].flags
+        let fi = g_head + row
+        let first_slot = g_order[if fi >= g_cap { fi - g_cap } else { fi }].to_u64()
+        let first_flags = g_info[first_slot].flags
         let flags = first_flags & (PROMPT | OUTPUT | OUTPUT_END)
         let has_mark_here = row >= min_mark_row
         // Fast path 1: unwrapped row -> direct copy (n <= cols) or zero-intermediate-buffer shrink-wrap (n > cols).
         if (first_flags & WRAPPED) == 0 && cols >= 2 {
-            let cells = g.row(first_slot)
-            let bound = std.num.min(g.cols, g.info[first_slot].used.to_u64())
-            let n = if bound > 0 && cells[bound - 1] != 0 { bound } else { used_len(cells[0..bound]) }
+            let fbase = first_slot * g_cols
+            let bound = std.num.min(g_cols, g_info[first_slot].used.to_u64())
+            let n = if bound > 0 && g_cells[fbase + bound - 1] != 0 { bound } else { used_len(g_cells[fbase..fbase + bound]) }
             if has_mark_here {
                 for i in 0..marks.len() {
-                    if marks[i].row == row && !done[i] && i == 0 && marks[i].col > n { n = std.num.min(marks[i].col, g.cols) }
+                    if marks[i].row == row && !done[i] && i == 0 && marks[i].col > n { n = std.num.min(marks[i].col, g_cols) }
                 }
             }
             if n <= cols {
                 if first <= old_top { new_top = to.dropped + to.count }
-                let (dst, old_used) = to.alloc_row()
+                let (dst, old_used) = if to.count < to_cap && to.head == 0 {
+                    let d = to.count
+                    to.count = d + 1
+                    clk += 1
+                    to.info[d].gen = clk
+                    (d, 0u64)
+                } else {
+                    to.clock = clk
+                    let r = to.alloc_row()
+                    clk = to.clock
+                    to_cap = to.cap
+                    r
+                }
                 to.info[dst].flags = flags | (first_flags & HAS_COMPLEX)
                 to.info[dst].used = n.to_u32()
                 let base = dst * cols
-                if n > 0 { let _ = std.slice.copy_from(mut to.cells.slice_mut(base, base + n), cells[0..n]) }
+                if n > 0 { let _ = std.slice.copy_from(mut to.cells.slice_mut(base, base + n), g_cells[fbase..fbase + n]) }
                 if old_used > n { std.slice.fill(mut to.cells.slice_mut(base + n, base + old_used), 0u64) }
                 if has_mark_here {
                     for m in 0..marks.len() {
@@ -395,7 +482,7 @@ pub fn Grid.reflow(g: Grid, cols: u64, rows: u64, history: u64, mut marks: Vec<M
                 let no_wide = (first_flags & HAS_COMPLEX) == 0
                 if !no_wide {
                     let wide_bits: u64 = 0
-                    for c in cells[0..n] { wide_bits |= c }
+                    for c in g_cells[fbase..fbase + n] { wide_bits |= c }
                     no_wide = (wide_bits & WIDE) == 0
                 }
                 if no_wide {
@@ -404,12 +491,24 @@ pub fn Grid.reflow(g: Grid, cols: u64, rows: u64, history: u64, mut marks: Vec<M
                     let ci: u64 = 0
                     let start = true
                     while ci < n {
-                        let (dst, old_used) = to.alloc_row()
+                        let (dst, old_used) = if to.count < to_cap && to.head == 0 {
+                            let d = to.count
+                            to.count = d + 1
+                            clk += 1
+                            to.info[d].gen = clk
+                            (d, 0u64)
+                        } else {
+                            to.clock = clk
+                            let r = to.alloc_row()
+                            clk = to.clock
+                            to_cap = to.cap
+                            r
+                        }
                         if start { to.info[dst].flags = flags | cflag; start = false }
                         else { to.info[dst].flags = cflag }
                         let chunk = std.num.min(cols, n - ci)
                         let base = dst * cols
-                        let _ = std.slice.copy_from(mut to.cells.slice_mut(base, base + chunk), cells[ci..ci + chunk])
+                        let _ = std.slice.copy_from(mut to.cells.slice_mut(base, base + chunk), g_cells[fbase + ci..fbase + ci + chunk])
                         if old_used > chunk { std.slice.fill(mut to.cells.slice_mut(base + chunk, base + old_used), 0u64) }
                         to.info[dst].used = chunk.to_u32()
                         ci += chunk
@@ -424,9 +523,14 @@ pub fn Grid.reflow(g: Grid, cols: u64, rows: u64, history: u64, mut marks: Vec<M
         if (first_flags & WRAPPED) != 0 && (first_flags & HAS_COMPLEX) == 0 && !has_mark_here && cols >= 2 {
             let end_row = row
             let any_complex: u8 = 0
-            while end_row + 1 < last && (g.info[g.slot(end_row)].flags & WRAPPED) != 0 {
+            while end_row + 1 < last {
+                let ei = g_head + end_row
+                let es = g_order[if ei >= g_cap { ei - g_cap } else { ei }].to_u64()
+                if (g_info[es].flags & WRAPPED) == 0 { break }
                 end_row += 1
-                any_complex |= g.info[g.slot(end_row)].flags & HAS_COMPLEX
+                let ni = g_head + end_row
+                let ns = g_order[if ni >= g_cap { ni - g_cap } else { ni }].to_u64()
+                any_complex |= g_info[ns].flags & HAS_COMPLEX
             }
             if any_complex == 0 && end_row < min_mark_row {
                 if first <= old_top { new_top = to.dropped + to.count }
@@ -437,36 +541,65 @@ pub fn Grid.reflow(g: Grid, cols: u64, rows: u64, history: u64, mut marks: Vec<M
                 let start = true
                 let src_r = first
                 while src_r <= end_row {
-                    let s = g.slot(src_r)
-                    let scells = g.row(s)
+                    let si_idx = g_head + src_r
+                    let s = g_order[if si_idx >= g_cap { si_idx - g_cap } else { si_idx }].to_u64()
+                    let sbase = s * g_cols
                     let sn = if src_r < end_row {
-                        g.cols
+                        g_cols
                     } else {
-                        let b = std.num.min(g.cols, g.info[s].used.to_u64())
-                        if b > 0 && scells[b - 1] != 0 { b } else { used_len(scells[0..b]) }
+                        let b = std.num.min(g_cols, g_info[s].used.to_u64())
+                        if b > 0 && g_cells[sbase + b - 1] != 0 { b } else { used_len(g_cells[sbase..sbase + b]) }
                     }
                     let si: u64 = 0
                     while si < sn {
                         if !dst_open {
-                            let (ndst, nold) = to.alloc_row()
+                            let (ndst, nold) = if to.count < to_cap && to.head == 0 {
+                                let d = to.count
+                                to.count = d + 1
+                                clk += 1
+                                to.info[d].gen = clk
+                                (d, 0u64)
+                            } else {
+                                to.clock = clk
+                                let r = to.alloc_row()
+                                clk = to.clock
+                                to_cap = to.cap
+                                r
+                            }
                             dst = ndst; dst_old = nold; dst_x = 0; dst_open = true
-                            if start { to.info[dst].flags = flags; start = false }
+                            if start { to.info[dst].flags = flags; start = false } else { to.info[dst].flags = 0 }
                         } else if dst_x == cols {
                             to.info[dst].used = cols.to_u32()
                             to.info[dst].flags |= WRAPPED
-                            let (ndst, nold) = to.alloc_row()
+                            let (ndst, nold) = if to.count < to_cap && to.head == 0 {
+                                let d = to.count
+                                to.count = d + 1
+                                clk += 1
+                                to.info[d].gen = clk
+                                (d, 0u64)
+                            } else {
+                                to.clock = clk
+                                let r = to.alloc_row()
+                                clk = to.clock
+                                to_cap = to.cap
+                                r
+                            }
                             dst = ndst; dst_old = nold; dst_x = 0
+                            to.info[dst].flags = 0
                         }
                         let take = std.num.min(cols - dst_x, sn - si)
                         let base = dst * cols
-                        let _ = std.slice.copy_from(mut to.cells.slice_mut(base + dst_x, base + dst_x + take), scells[si..si + take])
+                        let _ = std.slice.copy_from(mut to.cells.slice_mut(base + dst_x, base + dst_x + take), g_cells[sbase + si..sbase + si + take])
                         dst_x += take
                         si += take
                     }
                     src_r += 1
                 }
                 if !dst_open {
+                    to.clock = clk
                     let (ndst, nold) = to.alloc_row()
+                    clk = to.clock
+                    to_cap = to.cap
                     to.info[ndst].flags = flags
                     if nold > 0 { std.slice.fill(mut to.cells.slice_mut(ndst * cols, ndst * cols + nold), 0u64) }
                     to.info[ndst].used = 0
@@ -478,22 +611,23 @@ pub fn Grid.reflow(g: Grid, cols: u64, rows: u64, history: u64, mut marks: Vec<M
                 continue
             }
         }
+        to.clock = clk
         line.clear()
         let has_wide = false
         let has_complex = (first_flags & HAS_COMPLEX) != 0
         while true {
             let slot = g.slot(row)
             let cells = g.row(slot)
-            let sflags = g.info[slot].flags
+            let sflags = g_info[slot].flags
             if (sflags & HAS_COMPLEX) != 0 { has_complex = true }
             let wraps = sflags & WRAPPED != 0 && row + 1 < last
-            let bound = std.num.min(g.cols, g.info[slot].used.to_u64())
-            let n = if wraps { g.cols } else { used_len(cells[0..bound]) }
+            let bound = std.num.min(g_cols, g_info[slot].used.to_u64())
+            let n = if wraps { g_cols } else { used_len(cells[0..bound]) }
             if wraps && cells[n - 1] & FILLER != 0 { n -= 1 }
             for i in 0..marks.len() {
                 if marks[i].row == row && !done[i] {
                     offsets[i] = line.len() + marks[i].col
-                    if i == 0 && !wraps && marks[i].col > n { n = std.num.min(marks[i].col, g.cols) }
+                    if i == 0 && !wraps && marks[i].col > n { n = std.num.min(marks[i].col, g_cols) }
                 }
             }
             if n > 0 {
@@ -560,7 +694,10 @@ pub fn Grid.reflow(g: Grid, cols: u64, rows: u64, history: u64, mut marks: Vec<M
             if ends { break }
             to.info[slot].flags |= WRAPPED
         }
+        clk = to.clock
+        to_cap = to.cap
     }
+    to.clock = clk
     // More rows show more of the history. The text at the top stays in place when only the width changes.
     let top = new_top.saturating_sub(rows.saturating_sub(g.rows))
     while to.count < rows || to.dropped + to.count < top + rows { to.push_row(0) }

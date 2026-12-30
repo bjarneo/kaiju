@@ -14,7 +14,7 @@
 #include <unistd.h>
 #include <webp/decode.h>
 
-typedef struct { char *path; uint32_t tag, w, h; uint8_t *pixels; } Picture;
+typedef struct { char *path; uint32_t win, tag, w, h; uint8_t *pixels; } Picture;
 static int done[2] = {-1, -1};
 
 static uint8_t *decode_png(const uint8_t *data, size_t len, uint32_t *w, uint32_t *h) {
@@ -80,7 +80,7 @@ static void *work(void *data) {
 static void ready(int fd, void *data) {
     Picture *p;
     while (read(fd, &p, sizeof p) == sizeof p) {
-        kj_push_owned((KjEvent){.kind = EV_PICTURE, .a = p->w, .b = p->h, .c = p->tag, .d = p->pixels != NULL}, (char *)p->pixels);
+        kj_push_owned((KjEvent){.kind = EV_PICTURE, .win = p->win, .a = p->w, .b = p->h, .c = p->tag, .d = p->pixels != NULL}, (char *)p->pixels);
         free(p);
     }
 }
@@ -95,6 +95,7 @@ void kj_picture_start(void) {
 void kj_picture(const uint8_t *path, size_t len, uint32_t tag) {
     Picture *p = calloc(1, sizeof *p);
     p->path = strndup((const char *)path, len);
+    p->win = kj_current_win_id();
     p->tag = tag;
     pthread_t t;
     if (pthread_create(&t, NULL, work, p)) { free(p->path); free(p); return; }

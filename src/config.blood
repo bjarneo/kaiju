@@ -849,6 +849,10 @@ pub fn unescape(s: str) -> str {
 
 /// Pure XKB keysym lookup for common names + single characters + keypad/XF86 symbols.
 pub fn key_sym(name: str) -> u32 {
+    if name.len() == 1 {
+        let b = name.byte(0)
+        if b < 128 { return b.to_u32() }
+    }
     if name.char_count() == 1 { for c in name.chars() { return c + 0 } }
     let lo = name.lower()
     if lo.starts_with("f") {
@@ -883,19 +887,37 @@ priv fn parse_combo_raw(combo: str) -> (u32, u32, str) {
     let mods: u32 = 0
     let sym: u32 = 0
     let raw = ""
-    for part in combo.split("+") {
-        let word = part.trim()
-        let lo = word.lower()
-        match lo {
-            "ctrl" | "control" => { mods |= CTRL }
-            "shift" => { mods |= SHIFT }
-            "alt" | "mod1" => { mods |= ALT }
-            "super" | "mod4" | "logo" => { mods |= SUPER }
+    let bytes: [u8] = combo
+    let i: u64 = 0
+    let n = bytes.len()
+    while i < n {
+        let end = bytes.find_byte(i, n, '+')
+        let s = i
+        let e = end
+        while s < e && (bytes[s] == ' ' || bytes[s] == '\t') { s += 1 }
+        while e > s && (bytes[e - 1] == ' ' || bytes[e - 1] == '\t') { e -= 1 }
+        let word: view str = combo[s..e]
+        match word {
+            "ctrl" | "Ctrl" | "Control" | "control" => { mods |= CTRL }
+            "shift" | "Shift" => { mods |= SHIFT }
+            "alt" | "Alt" | "mod1" | "Mod1" => { mods |= ALT }
+            "super" | "Super" | "mod4" | "Mod4" | "logo" | "Logo" => { mods |= SUPER }
             _ => {
-                sym = key_sym(word)
-                raw = word.clone()
+                let own = word.to_owned()
+                let lo = own.lower()
+                match lo {
+                    "ctrl" | "control" => { mods |= CTRL }
+                    "shift" => { mods |= SHIFT }
+                    "alt" | "mod1" => { mods |= ALT }
+                    "super" | "mod4" | "logo" => { mods |= SUPER }
+                    _ => {
+                        sym = key_sym(own)
+                        raw = own
+                    }
+                }
             }
         }
+        i = end + 1
     }
     (mods, sym, raw)
 }
@@ -953,6 +975,18 @@ pub fn parse_search_binding(line: str) -> Option<SearchBinding> {
 }
 
 priv fn mouse_button_num(name: str) -> Option<u32> {
+    match name {
+        "BTN_LEFT" | "LEFT" => return .Some(0)
+        "BTN_MIDDLE" | "MIDDLE" => return .Some(1)
+        "BTN_RIGHT" | "RIGHT" => return .Some(2)
+        "BTN_SIDE" | "SIDE" => return .Some(8)
+        "BTN_EXTRA" | "EXTRA" => return .Some(9)
+        "BTN_WHEEL_BACK" | "WHEEL_UP" => return .Some(64)
+        "BTN_WHEEL_FORWARD" | "WHEEL_DOWN" => return .Some(65)
+        "BTN_WHEEL_LEFT" | "WHEEL_LEFT" => return .Some(66)
+        "BTN_WHEEL_RIGHT" | "WHEEL_RIGHT" => return .Some(67)
+        _ => {}
+    }
     match name.upper() {
         "BTN_LEFT" | "LEFT" => .Some(0)
         "BTN_MIDDLE" | "MIDDLE" => .Some(1)
@@ -967,44 +1001,69 @@ priv fn mouse_button_num(name: str) -> Option<u32> {
     }
 }
 
+priv fn parse_mouse_combo(combo: str) -> Option<(u32, u32, u32)> {
+    let mods: u32 = 0
+    let btn: Option<u32> = .None
+    let clicks: u32 = 1
+    let bytes: [u8] = combo
+    let i: u64 = 0
+    let n = bytes.len()
+    while i < n {
+        let end = bytes.find_byte(i, n, '+')
+        let s = i
+        let e = end
+        while s < e && (bytes[s] == ' ' || bytes[s] == '\t') { s += 1 }
+        while e > s && (bytes[e - 1] == ' ' || bytes[e - 1] == '\t') { e -= 1 }
+        let word: view str = combo[s..e]
+        match word {
+            "ctrl" | "Ctrl" | "Control" | "control" => { mods |= CTRL }
+            "shift" | "Shift" => { mods |= SHIFT }
+            "alt" | "Alt" | "mod1" | "Mod1" => { mods |= ALT }
+            "super" | "Super" | "mod4" | "Mod4" | "logo" | "Logo" => { mods |= SUPER }
+            _ => {
+                let own = word.to_owned()
+                let d = own.rfind("-") ?? own.len()
+                let bname = own.clone()
+                if d < own.len() {
+                    let num = std.num.parse_u64(own[d + 1..]) ?? 0
+                    if num > 0 {
+                        clicks = std.num.clamp(num, 1, 4).to_u32()
+                        bname = own[..d].clone()
+                    }
+                }
+                btn = mouse_button_num(bname)
+            }
+        }
+        i = end + 1
+    }
+    let .Some(button) = btn else { return .None }
+    .Some((mods, button, clicks))
+}
+
 /// Read a mouse binding such as `ctrl+BTN_LEFT-2=select-word-whitespace`.
 pub fn parse_mouse_binding(line: str) -> Option<MouseBinding> {
     let at = line.find_from("=", 1) ?? return .None
     let combo = line[..at].trim()
     let act_name = line[at + 1..].trim()
     let .Some(action) = parse_mouse_action(act_name) else { return .None }
-    let mods: u32 = 0
-    let btn: Option<u32> = .None
-    let clicks: u32 = 1
-    for part in combo.split("+") {
-        let word = part.trim()
-        let lo = word.lower()
-        match lo {
-            "ctrl" | "control" => { mods |= CTRL }
-            "shift" => { mods |= SHIFT }
-            "alt" | "mod1" => { mods |= ALT }
-            "super" | "mod4" | "logo" => { mods |= SUPER }
-            _ => {
-                let d = word.rfind("-") ?? word.len()
-                let bname = word.clone()
-                if d < word.len() {
-                    let n = std.num.parse_u64(word[d + 1..]) ?? 0
-                    if n > 0 {
-                        clicks = std.num.clamp(n, 1, 4).to_u32()
-                        bname = word[..d].clone()
-                    }
-                }
-                btn = mouse_button_num(bname)
-            }
-        }
-    }
-    let .Some(button) = btn else { return .None }
+    let .Some((mods, button, clicks)) = parse_mouse_combo(combo) else { return .None }
     .Some(MouseBinding { mods, button, clicks, action })
 }
 
-pub fn yes_no(v: str) -> Option<bool> { match v.lower() { "true" | "yes" | "on" => .Some(true), "false" | "no" | "off" => .Some(false), _ => .None } }
+pub fn yes_no(v: str) -> Option<bool> {
+    match v {
+        "true" | "yes" | "on" => .Some(true)
+        "false" | "no" | "off" => .Some(false)
+        _ => match v.lower() { "true" | "yes" | "on" => .Some(true), "false" | "no" | "off" => .Some(false), _ => .None }
+    }
+}
 
-priv fn when(v: str) -> Option<When> { match v.lower() { "always" => .Some(.Always), "auto" => .Some(.Auto), "never" => .Some(.Never), _ => .None } }
+priv fn when(v: str) -> Option<When> {
+    match v {
+        "always" => .Some(.Always), "auto" => .Some(.Auto), "never" => .Some(.Never)
+        _ => match v.lower() { "always" => .Some(.Always), "auto" => .Some(.Auto), "never" => .Some(.Never), _ => .None }
+    }
+}
 
 priv fn between(v: str, low: f32, high: f32) -> Option<f32> {
     let n = (std.num.parse_f64(v) ?? return .None).to_f32()
@@ -1047,10 +1106,14 @@ priv fn sides(v: str) -> Option<[f32; 4]> {
 }
 
 priv fn parse_ul_style(v: str) -> Option<u32> {
-    match v.lower() {
+    match v {
         "none" => .Some(0), "single" => .Some(1), "double" => .Some(2)
         "curly" => .Some(3), "dotted" => .Some(4), "dashed" => .Some(5)
-        _ => .None
+        _ => match v.lower() {
+            "none" => .Some(0), "single" => .Some(1), "double" => .Some(2)
+            "curly" => .Some(3), "dotted" => .Some(4), "dashed" => .Some(5)
+            _ => .None
+        }
     }
 }
 
@@ -1310,7 +1373,10 @@ pub fn Config.set_in(mut c: Config, section: str, key: str, v: str) -> bool {
         let .Some(act) = parse_mouse_action(key) else { return false }
         let any = false
         for combo in v.split_whitespace() {
-            if parse_mouse_binding("$combo=$key") is .Some(mb) { c.set_mouse_binding(move mb); any = true }
+            if parse_mouse_combo(combo) is .Some((mods, button, clicks)) {
+                c.set_mouse_binding(MouseBinding { mods, button, clicks, action: act.clone() })
+                any = true
+            }
         }
         return any
     }
@@ -1382,19 +1448,20 @@ priv fn Config.set_foot_key_binding(mut c: Config, action_key: str, val: str) ->
         act_name = "$action_key:$arg"
         combos_str = combos_str[close + 1..].trim()
     }
+    let .Some(action) = parse_action(act_name) else { return false }
     if combos_str == "none" {
-        if parse_action(act_name) is .Some(_) {
-            c.keys.retain { old => old.name != act_name }
-            return true
-        }
-        return false
+        c.keys.retain { old => old.name != act_name }
+        return true
     }
     let any = false
     for combo in combos_str.split_whitespace() {
-        if parse_binding("$combo=$act_name") is .Some(b) { c.set_key_binding(move b); any = true }
-        else if parse_action(act_name) is .Some(_) {
-            let (mods, sym, raw) = parse_combo_raw(combo)
-            if sym == 0 && looks_like_xkb_name(raw) { c.raw_keys.push((mods, raw, act_name.clone())); any = true }
+        let (mods, sym, raw) = parse_combo_raw(combo)
+        if sym != 0 {
+            c.set_key_binding(Binding { mods, sym, action: action.clone(), name: act_name.clone() })
+            any = true
+        } else if looks_like_xkb_name(raw) {
+            c.raw_keys.push((mods, raw, act_name.clone()))
+            any = true
         }
     }
     any
@@ -1700,21 +1767,45 @@ pub fn Config.set(mut c: Config, key: str, v: str) -> bool {
 
 /// Read a file of settings into `c`. Supports optional `[section]` headers.
 pub fn Config.read(mut c: Config, text: str) {
+    let bytes: [u8] = text
+    let total = bytes.len()
+    let pos: u64 = 0
     let n: u64 = 0
     let section = ""
-    for line in text.split("\n") {
+    while pos <= total {
+        let nl = bytes.find_byte(pos, total, '\n')
         n += 1
-        let line = line.trim()
-        if line.is_empty() || line.starts_with("#") { continue }
-        if line.starts_with("[") && line.ends_with("]") && line.len() >= 2 {
-            let s = line[1..line.len() - 1].trim()
-            section = if s == "main" { "" } else { s }
-            continue
+        let s = pos
+        let e = nl
+        while s < e && (bytes[s] == ' ' || bytes[s] == '\t' || bytes[s] == '\r') { s += 1 }
+        while e > s && (bytes[e - 1] == ' ' || bytes[e - 1] == '\t' || bytes[e - 1] == '\r') { e -= 1 }
+        if s < e && bytes[s] != '#' {
+            if bytes[s] == '[' && bytes[e - 1] == ']' && e - s >= 2 {
+                let s0 = s + 1
+                let s1 = e - 1
+                while s0 < s1 && (bytes[s0] == ' ' || bytes[s0] == '\t') { s0 += 1 }
+                while s1 > s0 && (bytes[s1 - 1] == ' ' || bytes[s1 - 1] == '\t') { s1 -= 1 }
+                let sec: view str = text[s0..s1]
+                section = if sec == "main" { "" } else { sec.to_owned() }
+            } else {
+                let eq = bytes.find_byte(s, e, '=')
+                if eq >= e {
+                    c.problems.push("line $n: `${text[s..e]}` has no `=`")
+                } else {
+                    let k1 = eq
+                    while k1 > s && (bytes[k1 - 1] == ' ' || bytes[k1 - 1] == '\t') { k1 -= 1 }
+                    let v0 = eq + 1
+                    while v0 < e && (bytes[v0] == ' ' || bytes[v0] == '\t') { v0 += 1 }
+                    let v1 = e
+                    if v1 - v0 >= 2 && bytes[v0] == '"' && bytes[v1 - 1] == '"' { v0 += 1; v1 -= 1 }
+                    let key = text[s..k1].clone()
+                    let value = text[v0..v1].clone()
+                    if !c.set_in(section, key, value) { c.problems.push("line $n: `$key = $value` is not valid") }
+                }
+            }
         }
-        let at = line.find("=") ?? { c.problems.push("line $n: `$line` has no `=`"); continue }
-        let key = line[..at].trim()
-        let value = unquote(line[at + 1..].trim())
-        if !c.set_in(section, key, value) { c.problems.push("line $n: `$key = $value` is not valid") }
+        if nl >= total { break }
+        pos = nl + 1
     }
 }
 

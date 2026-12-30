@@ -114,6 +114,7 @@ pub shareable extern service Sys {
     fn next(mut e: Event) -> bool = "kj_next"
     fn text(mut to: [u8]) = "kj_text"
     fn frame_ready() -> bool = "kj_frame_ready"
+    fn win_frame_ready(win: u32) -> bool = "kj_win_frame_ready"
     fn swap() = "kj_swap"
     fn close() = "kj_close"
     fn title(title: [u8]) = "kj_title"

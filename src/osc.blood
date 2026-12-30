@@ -22,7 +22,10 @@ priv fn number(d: [u8]) -> Option<u64> {
 
 /// Text from a program, without the characters that can control a window or a terminal.
 priv fn clean(d: [u8]) -> str {
-    let s = ""
+    let fast = true
+    for b in d { if b < 32 || b >= 127 { fast = false; break } }
+    if fast { return std.text.from_utf8_lossy(d) }
+    let s = std.text.with_capacity(d.len())
     for c in std.text.from_utf8_lossy(d).chars() { if c >= 32 && (c < 127 || c >= 160) { s.push_scalar(c) } }
     move s
 }
@@ -245,10 +248,14 @@ priv fn Term.osc66(mut t: Term, rest: [u8]) {
     let (params, text) = cut(rest)
     if text.len() == 0 { return }
     let width: u64 = 0
-    for kv in std.text.from_utf8_lossy(params).split(":") {
-        if kv.starts_with("w=") {
-            width = std.num.min(std.num.parse_u64(kv[2..]) ?? 0, 7)
+    let pi: u64 = 0
+    let pn = params.len()
+    while pi < pn {
+        let pe = params.find_byte(pi, pn, ':')
+        if pe >= pi + 3 && params[pi] == 'w' && params[pi + 1] == '=' {
+            if number(params[pi + 2..pe]) is .Some(w) { width = std.num.min(w, 7) }
         }
+        pi = pe + 1
     }
     let s = clean(text)
     if s.is_empty() { return }
@@ -295,7 +302,8 @@ priv fn Term.osc66(mut t: Term, rest: [u8]) {
 priv fn Term.osc99(mut t: Term, rest: [u8]) {
     let (meta, raw_payload) = cut(rest)
     let id = ""
-    let p_kind = "title"
+    // p_code: 0=title, 1=body, 2=buttons, 3=?, 4=close, 5=alive, 6=other
+    let p_code: u8 = 0
     let encoded = false
     let done = true
     let has_done = false
@@ -315,59 +323,76 @@ priv fn Term.osc99(mut t: Term, rest: [u8]) {
     let sound = ""
     let muted = false
     let has_sound = false
-    for kv in std.text.from_utf8_lossy(meta).split(":") {
-        let eq = kv.find("=") ?? continue
-        let k = kv[..eq].clone()
-        let v = kv[eq + 1..].clone()
-        match k {
-            "i" => { id = v }
-            "p" => { p_kind = v }
-            "e" => { encoded = v == "1" }
-            "d" => { done = v != "0"; has_done = true }
-            "a" => {
-                has_act = true
-                act_focus = false
-                act_report = false
-                for tok in v.split(",") {
-                    if tok == "focus" { act_focus = true }
-                    else if tok == "report" { act_report = true }
+    let mi: u64 = 0
+    let mn = meta.len()
+    while mi < mn {
+        let me = meta.find_byte(mi, mn, ':')
+        if me >= mi + 2 && meta[mi + 1] == '=' {
+            let k = meta[mi]
+            let vb = meta[mi + 2..me]
+            match k {
+                'i' => { id = std.text.from_utf8_lossy(vb) }
+                'p' => {
+                    if std.slice.eq(vb, b"title") { p_code = 0 }
+                    else if std.slice.eq(vb, b"body") { p_code = 1 }
+                    else if std.slice.eq(vb, b"buttons") { p_code = 2 }
+                    else if std.slice.eq(vb, b"?") { p_code = 3 }
+                    else if std.slice.eq(vb, b"close") { p_code = 4 }
+                    else if std.slice.eq(vb, b"alive") { p_code = 5 }
+                    else { p_code = 6 }
                 }
+                'e' => { encoded = vb.len() == 1 && vb[0] == '1' }
+                'd' => { done = !(vb.len() == 1 && vb[0] == '0'); has_done = true }
+                'a' => {
+                    has_act = true
+                    act_focus = false
+                    act_report = false
+                    let ai: u64 = 0
+                    while ai < vb.len() {
+                        let ae = vb.find_byte(ai, vb.len(), ',')
+                        let tok = vb[ai..ae]
+                        if std.slice.eq(tok, b"focus") { act_focus = true }
+                        else if std.slice.eq(tok, b"report") { act_report = true }
+                        ai = ae + 1
+                    }
+                }
+                'u' => {
+                    has_urgency = true
+                    urgency = if vb.len() == 1 && vb[0] == '0' { 0 } else if vb.len() == 1 && vb[0] == '2' { 2 } else { 1 }
+                }
+                'c' => { has_close = true; report_close = vb.len() == 1 && vb[0] == '1' }
+                'o' => {
+                    has_occ = true
+                    occasion = if std.slice.eq(vb, b"unfocused") { 1 } else if std.slice.eq(vb, b"invisible") { 2 } else { 0 }
+                }
+                'w' => {
+                    has_expire = true
+                    expire = std.num.parse_i32(std.text.from_utf8_lossy(vb)) ?? -1
+                }
+                't' => { category = std.text.from_utf8_lossy(vb) }
+                'n' => { icon = std.text.from_utf8_lossy(vb) }
+                's' => {
+                    has_sound = true
+                    if std.slice.eq(vb, b"silent") { muted = true } else { sound = std.text.from_utf8_lossy(vb) }
+                }
+                _ => {}
             }
-            "u" => {
-                has_urgency = true
-                urgency = match v { "0" => 0, "2" => 2, _ => 1 }
-            }
-            "c" => { has_close = true; report_close = v == "1" }
-            "o" => {
-                has_occ = true
-                occasion = match v { "unfocused" => 1, "invisible" => 2, _ => 0 }
-            }
-            "w" => {
-                has_expire = true
-                expire = std.num.parse_i32(v) ?? -1
-            }
-            "t" => { category = v }
-            "n" => { icon = v }
-            "s" => {
-                has_sound = true
-                if v == "silent" { muted = true } else { sound = v }
-            }
-            _ => {}
         }
+        mi = me + 1
     }
-    if p_kind == "?" {
+    if p_code == 3 {
         // Advertise supported OSC 99 capabilities.
         let id_part = if id.is_empty() { "" } else { "i=$id:" }
         t.reply.push_str("\x1b]99;${id_part}p=?;a=focus,report:o=always,unfocused,invisible:u=0,1,2:p=title,body,close,alive,buttons:c=1:w=1\x1b\\")
         return
     }
-    if p_kind == "close" {
+    if p_code == 4 {
         if !id.is_empty() {
             t.events.push(.Notify99(NotifyReq { id, kind: "close", buttons: [] }))
         }
         return
     }
-    if p_kind == "alive" {
+    if p_code == 5 {
         t.events.push(.Notify99(NotifyReq { id, kind: "alive", buttons: [] }))
         return
     }
@@ -387,10 +412,10 @@ priv fn Term.osc99(mut t: Term, rest: [u8]) {
     if !category.is_empty() { req.category = category }
     if !icon.is_empty() { req.icon = icon }
     if has_sound { req.muted = muted; req.sound = sound }
-    match p_kind {
-        "title" => { req.title.push(payload) }
-        "body" => { req.body.push(payload) }
-        "buttons" => {
+    match p_code {
+        0 => { req.title.push(payload) }
+        1 => { req.body.push(payload) }
+        2 => {
             for btn in payload.split("\u{2028}") {
                 let b = btn.trim()
                 if !b.is_empty() { req.buttons.push(b) }

@@ -723,14 +723,19 @@ pub fn list_sessions(p: Paths) -> Vec<SessionSnap> needs { std.sys.Fs } {
     out
 }
 
+pub fn valid_session_name(name: str) -> bool {
+    if name.is_empty() || name.contains("/") || name.contains("\\") || name.contains("..") { return false }
+    true
+}
+
 pub fn delete_session(p: Paths, name: str) -> bool needs { std.sys.Fs } {
-    if !valid_custom_name(name) { return false }
+    if !valid_session_name(name) { return false }
     try { std.sys.Fs.remove("${sessions_dir(p)}/$name.json")?; true } catch { std.sys.IoError { .. } => false }
 }
 
 pub fn App.session_save(mut a: App, raw_name: str) -> Result<str, str> needs { Host, std.sys.Fs } {
     let name = if raw_name.trim().is_empty() { "default" } else { raw_name.trim() }
-    if name.contains("/") || name.contains("..") { return .Err("Invalid session name `$name`") }
+    if !valid_session_name(name) { return .Err("Invalid session name `$name`") }
     let tabs: Vec<SessionTabSnap> = []
     for t in 0..a.tabs.len() {
         let layout = if a.tabs[t].plan is .Some(p) { p.name.clone() } else { "none" }
@@ -766,6 +771,7 @@ pub fn App.session_save(mut a: App, raw_name: str) -> Result<str, str> needs { H
 
 pub fn App.session_restore(mut a: App, raw_name: str) -> Result<str, str> needs { Host, std.sys.Fs } {
     let name = if raw_name.trim().is_empty() { "default" } else { raw_name.trim() }
+    if !valid_session_name(name) { return .Err("Invalid session name `$name`") }
     let path = "${sessions_dir(a.paths)}/$name.json"
     let .Some(raw) = read_file(path) else { return .Err("No saved session `$name`") }
     let snap = try { std.json.decode<SessionSnap>(raw)? } catch { std.json.Bad { .. } => return .Err("Corrupted session `$name`") }

@@ -41,6 +41,7 @@ void kj_watch_fd_events(int fd, short events, void (*ready)(int fd, void *data),
 void kj_unwatch_fd(int fd);
 void kj_push_owned(KjEvent e, char *data);
 const void *kj_given(void);
+uint32_t kj_current_win_id(void);
 void kj_picture_start(void);
 int kj_pty_read_fd(int32_t fd);
 bool kj_pty_has_data(int32_t fd);

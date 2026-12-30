@@ -136,7 +136,7 @@ pub fn start_server(base_start: Start, sock_path: str, inherited_fd: i32, print_
     let event = Event {}
     let default_dark = base_cfg.initial_color_theme != "light"
 
-    for dir in [config_folder(paths), "${paths.config_dir}/shaders", "${paths.config_dir}/layouts", paths.omarchy.clone(), "${paths.home}/.config/fontconfig"] { Sys.watch(dir) }
+    for dir in [config_folder(paths), "${paths.config_dir}/shaders", "${paths.config_dir}/layouts", "${paths.config_dir}/plugins", paths.omarchy.clone(), "${paths.home}/.config/fontconfig"] { Sys.watch(dir) }
 
     while true {
         let now = Sys.now()
@@ -233,7 +233,11 @@ pub fn start_server(base_start: Start, sock_path: str, inherited_fd: i32, print_
                 continue
             }
             if event.kind == EV_CHANGED || event.kind == EV_RELOAD {
-                for wi in 0..hosted.len() { hosted[wi].app.reload_at = Sys.now() + 0.08 }
+                let fc = event.kind == EV_CHANGED && event.a != 0
+                for wi in 0..hosted.len() {
+                    hosted[wi].app.reload_at = Sys.now() + 0.08
+                    if fc { hosted[wi].app.reload_fonts = true }
+                }
                 continue
             }
             // Route window-specific event to matching hosted window.
