@@ -646,7 +646,8 @@ priv fn match_rest_direct(cells: [u64], limit: u64, cols: u64, x: u64, want: [u3
 }
 
 /// Direct zero-allocation search on a single unwrapped row (fast path for 99%+ of rows).
-/// Collapses CLUSTER/TAIL/FILLER/empty/case checks into 2 integer ops per cell using `(c & HIT_MASK) | fold_bit == w0_64`.
+/// Uses a 4x-unrolled branchless prefilter (`((c & hit_mask) | fold_bit) == w0_64`) so LLVM emits AVX2 comparisons.
+@overflow(wrap)
 priv fn Term.find_row_direct(t: Term, r: u64, want: [u32], exact: bool, w0: u32, fold_bit: u64, from: Point, first_pass: bool, back: bool) -> Option<Option<Range>> {
     let .Some(slot) = t.slot_of(r) else { return .Some(.None) }
     let cells = t.grid.row(slot)
@@ -661,6 +662,33 @@ priv fn Term.find_row_direct(t: Term, r: u64, want: [u32], exact: bool, w0: u32,
     if back {
         let x = if first_pass && r == from.row { std.num.min(limit, from.col) } else { limit }
         if non_space {
+            while x >= 4 {
+                let c3 = cells[x - 1]
+                let c2 = cells[x - 2]
+                let c1 = cells[x - 3]
+                let c0 = cells[x - 4]
+                let any_hit = (((c3 & hit_mask) | fold_bit) == w0_64)
+                    || (((c2 & hit_mask) | fold_bit) == w0_64)
+                    || (((c1 & hit_mask) | fold_bit) == w0_64)
+                    || (((c0 & hit_mask) | fold_bit) == w0_64)
+                if !any_hit {
+                    cluster_seen |= c3 | c2 | c1 | c0
+                    x -= 4
+                    continue
+                }
+                for step in 0..4u64 {
+                    x -= 1
+                    let c = cells[x]
+                    cluster_seen |= c
+                    if ((c & hit_mask) | fold_bit) != w0_64 { continue }
+                    if (cluster_seen & CLUSTER) != 0 { return .None }
+                    match match_rest_direct(cells, limit, t.cols, x, want, exact) {
+                        .Some(.Some(end_col)) => return .Some(.Some(Range { from: Point { row: r, col: x }, to: Point { row: r, col: end_col } }))
+                        .Some(.None) => {}
+                        .None => return .None
+                    }
+                }
+            }
             while x > 0 {
                 x -= 1
                 let c = cells[x]
@@ -694,6 +722,35 @@ priv fn Term.find_row_direct(t: Term, r: u64, want: [u32], exact: bool, w0: u32,
     if start_x >= limit { return .Some(.None) }
     let x = start_x
     if non_space {
+        while x + 4 <= limit {
+            let c0 = cells[x]
+            let c1 = cells[x + 1]
+            let c2 = cells[x + 2]
+            let c3 = cells[x + 3]
+            let any_hit = (((c0 & hit_mask) | fold_bit) == w0_64)
+                || (((c1 & hit_mask) | fold_bit) == w0_64)
+                || (((c2 & hit_mask) | fold_bit) == w0_64)
+                || (((c3 & hit_mask) | fold_bit) == w0_64)
+            if !any_hit {
+                cluster_seen |= c0 | c1 | c2 | c3
+                x += 4
+                continue
+            }
+            for step in 0..4u64 {
+                let cx = x + step
+                let c = cells[cx]
+                cluster_seen |= c
+                if ((c & hit_mask) | fold_bit) == w0_64 {
+                    if (cluster_seen & CLUSTER) != 0 { return .None }
+                    match match_rest_direct(cells, limit, t.cols, cx, want, exact) {
+                        .Some(.Some(end_col)) => return .Some(.Some(Range { from: Point { row: r, col: cx }, to: Point { row: r, col: end_col } }))
+                        .Some(.None) => {}
+                        .None => return .None
+                    }
+                }
+            }
+            x += 4
+        }
         while x < limit {
             let c = cells[x]
             cluster_seen |= c

@@ -532,6 +532,7 @@ priv const LINES: [u32; 32] = [
 ]
 
 /// Write printable ASCII. This is the fast path for almost all text.
+@overflow(wrap)
 pub fn Term.ascii(mut t: Term, d: [u8]) {
     let i: u64 = 0
     let total = d.len()

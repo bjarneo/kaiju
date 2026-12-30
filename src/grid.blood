@@ -127,6 +127,7 @@ pub fn Grid.clear_row(mut g: Grid, slot: u64, cell: u64) {
 
 /// Fast path: write a batch of clean `\r\n`-terminated ASCII lines at the bottom of the grid,
 /// avoiding redundant zeroing of recycled rows that are immediately overwritten.
+@overflow(wrap)
 pub fn Grid.write_ascii_lines(mut g: Grid, d: [u8], from: u64, pen: u64) -> (u64, u32) {
     let i = from
     let n = d.len()
@@ -203,9 +204,9 @@ priv fn Grid.grow(mut g: Grid) {
     g.cap = cap
 }
 
-/// Reserve an uninitialized row slot at the bottom (the caller writes `[0..filled)` and zeroes `[filled..cols)`).
+/// Reserve an uninitialized row slot at the bottom and return `(slot, old_used)` so the caller only zeroes `[filled..old_used)`.
 @inline
-priv fn Grid.alloc_row(mut g: Grid) -> u64 {
+priv fn Grid.alloc_row(mut g: Grid) -> (u64, u64) {
     if g.count == g.cap && g.cap < g.max { g.grow() }
     if g.count < g.cap {
         g.count += 1
@@ -215,11 +216,11 @@ priv fn Grid.alloc_row(mut g: Grid) -> u64 {
         g.dropped += 1
     }
     let slot = g.slot(g.count - 1)
+    let old_used = g.info[slot].used.to_u64()
     g.clock += 1
     g.info[slot].gen = g.clock
     g.info[slot].flags = 0
-    g.info[slot].used = g.cols.to_u32()
-    slot
+    (slot, old_used)
 }
 
 /// Add an empty row at the bottom. The top row of the screen goes into the history.
@@ -360,12 +361,12 @@ pub fn Grid.reflow(g: Grid, cols: u64, rows: u64, history: u64, mut marks: Vec<M
             }
             if n <= cols {
                 if first <= old_top { new_top = to.dropped + to.count }
-                let dst = to.alloc_row()
+                let (dst, old_used) = to.alloc_row()
                 to.info[dst].flags = flags
                 to.info[dst].used = n.to_u32()
                 let base = dst * cols
                 if n > 0 { let _ = std.slice.copy_from(mut to.cells.slice_mut(base, base + n), cells[0..n]) }
-                if to.dropped > 0 && n < cols { std.slice.fill(mut to.cells.slice_mut(base + n, base + cols), 0u64) }
+                if old_used > n { std.slice.fill(mut to.cells.slice_mut(base + n, base + old_used), 0u64) }
                 for m in 0..marks.len() {
                     if marks[m].row == row && !done[m] {
                         marks[m] = Mark { row: to.dropped + to.count - 1, col: std.num.min(marks[m].col, cols) }
@@ -407,7 +408,7 @@ pub fn Grid.reflow(g: Grid, cols: u64, rows: u64, history: u64, mut marks: Vec<M
         let i: u64 = 0
         let start = true
         while true {
-            let slot = to.alloc_row()
+            let (slot, old_used) = to.alloc_row()
             if start { to.info[slot].flags = flags; start = false }
             let base = slot * cols
             let from = i
@@ -436,7 +437,7 @@ pub fn Grid.reflow(g: Grid, cols: u64, rows: u64, history: u64, mut marks: Vec<M
                     }
                 }
             }
-            if to.dropped > 0 && x < cols { std.slice.fill(mut to.cells.slice_mut(base + x, base + cols), 0u64) }
+            if old_used > x { std.slice.fill(mut to.cells.slice_mut(base + x, base + old_used), 0u64) }
             to.info[slot].used = x.to_u32()
             let ends = i >= line_len
             for m in 0..marks.len() {
