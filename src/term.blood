@@ -97,6 +97,8 @@ pub enum TermEvent {
     Opacity(f32)
     AppId(str)
     Ime(bool)
+    CommandStart
+    CommandEnd(i32)
     /// The number of columns and rows that the program wants.
     Size { cols: u64, rows: u64 }
 }

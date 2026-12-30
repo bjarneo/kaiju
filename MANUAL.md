@@ -69,7 +69,7 @@ Drop any `.glsl` or `.frag` file into `~/.config/kaiju/shaders/` (or scaffold on
 Kaiju supports **two** shader styles:
 
 1. **Ghostty / Shadertoy (`mainImage`)**: write `void mainImage(out vec4 fragColor, in vec2 fragCoord)` using `iChannel0`, `iResolution`, `iTime`, `iTimeDelta`, `iFrame`, `iFocus`, `iCurrentCursor`, `iPreviousCursor`, `iCurrentCursorColor`, `iPreviousCursorColor`, `iTimeCursorChange`, `iBackgroundColor`, `iForegroundColor`, `iCursorColor`, `iPalette[256]`, and `iOpacity`. Any leading `#version` or `precision` lines are stripped automatically so Ghostty/Shadertoy files run without edits.
-2. **Native Kaiju (`look`)**: write `vec4 look(vec2 at)` with full access to Kaiju's multi-pass textures (`iFront`, `iBack`, `iGlow`, `iWide`, `iFade`, `iGlyphs`), helpers (`front(uv)`, `back(uv)`, `scene(uv)`, `glow(uv)`, `wide(uv)`, `tube(p, most, corner)`, `grain(at)`, `noise(p)`, `random(p)`), and theme uniforms (`iAccent`, `iUnit`, `iPower`, `iPalette[16]`).
+2. **Native Kaiju (`look`)**: write `vec4 look(vec2 at)` with full access to Kaiju's multi-pass textures (`iFront`, `iBack`, `iGlow`, `iWide`, `iFade`, `iGlyphs`), helpers (`front(uv)`, `back(uv)`, `scene(uv)`, `glow(uv)`, `wide(uv)`, `tube(p, most, corner)`, `grain(at)`, `noise(p)`, `random(p)`), and theme/plugin uniforms (`iAccent`, `iUnit`, `iPower`, `iPalette[16]`, `iPlugin[2]`).
 
 You can optionally configure shader passes, frame rate, and curved-glass mouse hit-testing with `// @kaiju` comments at the top of the file:
 
@@ -434,6 +434,89 @@ The repository includes an Agent Skill at [skills/kaiju/SKILL.md](skills/kaiju/S
 ```sh
 npx skills add bjarneo/kaiju
 ```
+
+## Plugins & community packs
+
+All plugins are **disabled by default** so Kaiju stays zero-overhead until you explicitly enable the ones you want by hand:
+
+```sh
+kaiju plugin list                        # list built-in plugins and installed community packs
+kaiju plugin enable palette              # enable a built-in plugin in ~/.config/kaiju/config
+kaiju plugin disable palette             # disable it again
+kaiju plugin new mypack                  # scaffold ~/.config/kaiju/plugins/mypack/
+kaiju plugin install github:user/pack    # install a community pack (disabled until enabled)
+kaiju plugin remove mypack               # remove an installed community pack
+```
+
+Or add `plugin = <name>` (repeatable) / `plugins = a, b, c` in `~/.config/kaiju/config`. Open windows watch `~/.config/kaiju/plugins/` and hot-reload on save.
+
+### Opt-in built-in plugins
+
+| Plugin | Shortcut (when enabled) | What it does |
+|---|---|---|
+| `workspace` (`session`) | `ctrl+shift+alt+s`, `ctrl+shift+alt+r` | Save/restore tabs, layouts, cwds, titles & shaders (`~/.config/kaiju/sessions/*.json`), plus project picker from `[plugin:workspace] projects = ~/Code` |
+| `context` (`safety`) | automatic | Safety & context-aware appearance: applies crimson/orange/cyan borders, pane badges (`PROD`, `ROOT`, `SSH`), and per-window shaders on prod/root/SSH or custom `[context:<name>]` rules; cleanly restores when leaving |
+| `agent-monitor` (`agents`) | `ctrl+shift+a`, `ctrl+shift+alt+a` | Detects AI coding agents (`claude`, `codex`, `aider`, `goose`, `opencode`, `gemini`, `agy`, `amp`, `cline`, `copilot`), shows live `AI ⚡ / ?` status pills & pane badges, notifies on input-wait, and jumps straight to waiting panes |
+| `palette` | `ctrl+shift+p` | Fuzzy command palette over all Kaiju actions, shaders, layouts, open tabs, sessions, agents, and community plugin commands |
+| `broadcast` | `ctrl+shift+i` | Broadcast keyboard input & pastes to every pane in the active tab with a bright `BROADCAST` pill and orange-red pane borders |
+| `reactive` | automatic | Live reactive shaders: streams `/proc/stat` CPU load, `/proc/meminfo` memory, typing/PTY output activity, and custom `ctl shader-var` energy into GLSL `uniform vec4 iPlugin[2]` (`ember`, `aurora`, `cyber`, `water`, `snow`, `starfield`, `neon`) |
+
+Example plugin configuration in `~/.config/kaiju/config`:
+
+```ini
+plugin = workspace
+plugin = context
+plugin = agent-monitor
+plugin = palette
+plugin = broadcast
+plugin = reactive
+
+[plugin:workspace]
+projects = ~/Code
+project-layout = main
+auto-save = true
+
+[plugin:context]
+prod-shader = amber
+
+[context:staging]
+match-title = staging
+match-cwd = ~/infra
+shader = blueprint
+badge = STG
+border = #f59e0b
+
+[plugin:agent-monitor]
+notify = true
+idle-seconds = 3
+
+[plugin:reactive]
+intensity = 1.2
+interval-ms = 400
+```
+
+### Building community plugin packs
+
+A community plugin pack is any folder in `~/.config/kaiju/plugins/<name>/` (or a git repo installed via `kaiju plugin install`). It can bundle:
+
+- `shaders/*.glsl` / `.frag` — shaders (user `~/.config/kaiju/shaders/` overrides on collision)
+- `layouts/*.conf` — split layouts (user `~/.config/kaiju/layouts/` overrides on collision)
+- `themes/*.conf` — themes usable via `theme = plugin:<pack>/<theme>`
+- `plugin.conf` — manifest supporting `name`, `description`, `version`, `author`, `exec` (persistent background worker receiving `KAIJU_SOCKET`, `KAIJU_PLUGIN`, `KAIJU_PLUGIN_DIR`), `[hooks]` (async scripts receiving JSON events on stdin), `[commands]` (invokable via `plugin:<pack>:<cmd>` keybindings and the Command Palette), `[key-bindings]`, `[regex:<name>]`, and `[context:<name>]`.
+
+Community plugins and external scripts drive Kaiju via the extended `kaiju ctl` primitives:
+
+| Command | Effect |
+|---|---|
+| `kaiju ctl subscribe` | Stream newline-delimited JSON events (`command-start`, `command-end`, `title-changed`, `cwd-changed`, `bell`, `focus-changed`, `pane-close`, `shader-changed`, `broadcast-changed`) |
+| `kaiju ctl picker [--title=TEXT] [ITEM...]` | Open Kaiju's native fuzzy picker (`label\|note\|value`) and return the chosen value |
+| `kaiju ctl status-item --id=ID [--color=#HEX] [--bg=#HEX] [TEXT]` | Add, update, or clear a right-aligned status pill |
+| `kaiju ctl badge [--pane=ID] [--color=#HEX] [TEXT]` | Set or clear a per-pane corner badge |
+| `kaiju ctl shader-var <0..7> <FLOAT>` | Stream live floats into shader uniform `iPlugin[0..1]` (`0..3` = cpu/mem/activity/audio, `4..7` = custom) |
+| `kaiju ctl session <save\|restore\|list\|delete> [NAME]` | Manage workspace session snapshots |
+| `kaiju ctl agents` | Inspect detected AI coding agent panes (`--json` supported) |
+| `kaiju ctl broadcast [on\|off\|toggle]` | Control pane input broadcast mode |
+| `kaiju ctl plugins` | List built-in and community plugins (`--json` supported) |
 
 ## Compatibility
 

@@ -43,6 +43,7 @@ pub shareable extern service Gl {
     fn set3(at: i32, x: f32, y: f32, z: f32) = "glUniform3f"
     fn set4(at: i32, x: f32, y: f32, z: f32, w: f32) = "glUniform4f"
     fn set3s(at: i32, n: i32, @ptr v: [f32]) = "glUniform3fv"
+    fn set4s(at: i32, n: i32, @ptr v: [f32]) = "glUniform4fv"
     fn finish() = "glFinish"
 }
 
@@ -174,6 +175,10 @@ pub shareable extern service Sys {
     fn save_png(path: [u8], w: u32, h: u32, @ptr pixels: [u8]) -> bool = "kj_save_png"
     fn ctl_start(path: [u8], mut out: [u8], mut out_len: u64) -> bool = "kj_ctl_start"
     fn ctl_reply(req_id: u32, data: [u8]) = "kj_ctl_reply"
+    fn ctl_subscribe(req_id: u32) = "kj_ctl_subscribe"
+    fn ctl_subscribers() -> u32 = "kj_ctl_subscribers"
+    fn ctl_emit(data: [u8]) = "kj_ctl_emit"
+    fn ctl_stream(path: [u8], req: [u8]) -> i32 = "kj_ctl_stream"
     fn ctl_stop() = "kj_ctl_stop"
     fn ctl_dir(mut to: [u8]) -> u64 = "kj_ctl_dir"
     fn ctl_call(path: [u8], req: [u8]) -> i64 = "kj_ctl_call"

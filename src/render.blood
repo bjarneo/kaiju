@@ -44,7 +44,7 @@ priv struct Program {
     id: u32 = 0
     size: i32 = -1, origin: i32 = -1, time: i32 = -1, open: i32 = -1, focus: i32 = -1, unit: i32 = -1
     cursor: i32 = -1, before: i32 = -1, age: i32 = -1, cursor_color: i32 = -1
-    bg: i32 = -1, fg: i32 = -1, accent: i32 = -1, palette: i32 = -1, opacity: i32 = -1, power: i32 = -1, linear: i32 = -1
+    bg: i32 = -1, fg: i32 = -1, accent: i32 = -1, palette: i32 = -1, opacity: i32 = -1, power: i32 = -1, linear: i32 = -1, plugin: i32 = -1
 }
 
 priv fn compile(vertex: str, pixel: str) -> (u32, str) needs { Host } {
@@ -69,7 +69,7 @@ priv fn new_program(code: str, trail: bool) -> (Program, str) needs { Host } {
         focus: Sys.uniform(id, "iFocus"), unit: Sys.uniform(id, "iUnit"), cursor: Sys.uniform(id, "iCursor"), before: Sys.uniform(id, "iCursorBefore")
         age: Sys.uniform(id, "iCursorAge"), cursor_color: Sys.uniform(id, "iCursorColor"), bg: Sys.uniform(id, "iBackgroundColor")
         fg: Sys.uniform(id, "iForegroundColor"), accent: Sys.uniform(id, "iAccent"), palette: Sys.uniform(id, "iPalette[0]")
-        opacity: Sys.uniform(id, "iOpacity"), power: Sys.uniform(id, "iPower"), linear: Sys.uniform(id, "iLinear")
+        opacity: Sys.uniform(id, "iOpacity"), power: Sys.uniform(id, "iPower"), linear: Sys.uniform(id, "iLinear"), plugin: Sys.uniform(id, "iPlugin[0]")
     }, "")
 }
 
@@ -179,6 +179,7 @@ pub struct Renderer {
     pub cursor: [f32; 4] = [0.0; 4]
     pub cursor_before: [f32; 4] = [0.0; 4]
     pub cursor_moved: f32 = -100.0
+    pub plugin_vars: [f32; 8] = [0.0; 8]
     frames: u64 = 0
 }
 
@@ -915,6 +916,7 @@ pub fn Renderer.present(mut r: Renderer, colors: Colors, s: Scene, l: Layout, cf
     Gl.set(r.program.opacity, opacity)
     Gl.set4(r.program.power, cfg.glow, cfg.curve, cfg.lines, cfg.noise)
     if r.program.linear >= 0 { Gl.set_int(r.program.linear, if cfg.gamma_correct { 1 } else { 0 }) }
+    if r.program.plugin >= 0 { Gl.set4s(r.program.plugin, 2, r.plugin_vars) }
     r.cover()
 }
 

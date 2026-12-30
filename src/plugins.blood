@@ -1,0 +1,1329 @@
+/// Kaiju Plugin System: community packs (`~/.config/kaiju/plugins/<name>/`) and opt-in built-in plugins
+/// (`workspace`, `context`, `agent-monitor`, `palette`, `broadcast`, `reactive`).
+///
+/// Every plugin is strictly opt-in (`plugin = <name>` or `kaiju plugin enable <name>`).
+/// When no plugins are enabled, hot paths incur zero allocations and zero extra syscalls.
+namespace kaiju
+
+// ---- Plugin Metadata & Manifest ----
+
+pub struct PluginMeta {
+    pub name: str
+    pub description: str
+    pub version: str = "1.0.0"
+    pub author: str = ""
+    pub builtin: bool = false
+    pub enabled: bool = false
+    pub dir: str = ""
+    pub exec: str = ""
+    pub shaders: Vec<str>
+    pub layouts: Vec<str>
+    pub themes: Vec<str>
+    pub hooks: Vec<(str, str)>
+    pub commands: Vec<(str, str)>
+    pub key_bindings: Vec<str>
+    pub regexes: Vec<RegexRule>
+    pub context_rules: Vec<ContextRule>
+}
+
+pub struct ContextRule {
+    pub name: str
+    pub match_title: Vec<str>
+    pub match_fg: Vec<str>
+    pub match_cwd: Vec<str>
+    pub shader: str = ""
+    pub badge: str = ""
+    pub border: u32 = 0
+    pub has_border: bool = false
+}
+
+pub struct StatusPill {
+    pub id: str
+    pub text: str
+    pub fg: u32 = 0
+    pub bg: u32 = 0
+    pub has_fg: bool = false
+    pub has_bg: bool = false
+}
+
+pub struct PaneBadge {
+    pub pane_id: u64
+    pub text: str
+    pub fg: u32 = 0
+    pub bg: u32 = 0
+    pub has_colors: bool = false
+}
+
+// ---- Built-in Plugin Registry & Aliases ----
+
+/// Normalize built-in plugin aliases (`session` -> `workspace`, `safety` -> `context`, `agents` -> `agent-monitor`).
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn canonical_plugin_name(raw: str) -> str {
+    let lo = raw.trim().lower()
+    match lo {
+        "session" | "sessions" | "workspaces" => "workspace"
+        "safety" | "ssh-guard" | "context-appearance" => "context"
+        "agents" | "ai" | "ai-monitor" => "agent-monitor"
+        "command-palette" => "palette"
+        "pane-broadcast" => "broadcast"
+        "reactive-shaders" | "live-shaders" => "reactive"
+        _ => lo
+    }
+}
+
+pub fn is_builtin_plugin(name: str) -> bool {
+    let c = canonical_plugin_name(name)
+    c == "workspace" || c == "context" || c == "agent-monitor" || c == "palette" || c == "broadcast" || c == "reactive"
+}
+
+pub fn builtin_plugins() -> Vec<PluginMeta> {
+    [
+        PluginMeta {
+            name: "workspace"
+            description: "Workspace & session manager: save/restore tabs, layouts, cwds, and project picker (ctrl+shift+alt+s / r)"
+            version: VERSION.clone(), author: "kaiju", builtin: true
+            shaders: [], layouts: [], themes: [], hooks: [], commands: [], key_bindings: [], regexes: [], context_rules: []
+        }
+        PluginMeta {
+            name: "context"
+            description: "Safety & context-aware appearance: prod/root/SSH borders, badges, and per-window shaders"
+            version: VERSION.clone(), author: "kaiju", builtin: true
+            shaders: [], layouts: [], themes: [], hooks: [], commands: [], key_bindings: [], regexes: [], context_rules: []
+        }
+        PluginMeta {
+            name: "agent-monitor"
+            description: "AI coding agent monitor: tracks Claude/Codex/Aider/Gemini panes with live status & jump picker (ctrl+shift+a)"
+            version: VERSION.clone(), author: "kaiju", builtin: true
+            shaders: [], layouts: [], themes: [], hooks: [], commands: [], key_bindings: [], regexes: [], context_rules: []
+        }
+        PluginMeta {
+            name: "palette"
+            description: "Fuzzy command palette over all actions, shaders, layouts, tabs, sessions, and plugin commands (ctrl+shift+p)"
+            version: VERSION.clone(), author: "kaiju", builtin: true
+            shaders: [], layouts: [], themes: [], hooks: [], commands: [], key_bindings: [], regexes: [], context_rules: []
+        }
+        PluginMeta {
+            name: "broadcast"
+            description: "Pane broadcast mode: type into every pane in the active tab at once with clear visual guard (ctrl+shift+i)"
+            version: VERSION.clone(), author: "kaiju", builtin: true
+            shaders: [], layouts: [], themes: [], hooks: [], commands: [], key_bindings: [], regexes: [], context_rules: []
+        }
+        PluginMeta {
+            name: "reactive"
+            description: "Live reactive shaders: streams CPU, memory, typing activity, and custom vars into GLSL iPlugin[2]"
+            version: VERSION.clone(), author: "kaiju", builtin: true
+            shaders: [], layouts: [], themes: [], hooks: [], commands: [], key_bindings: [], regexes: [], context_rules: []
+        }
+    ]
+}
+
+// ---- Community Pack Discovery & Manifest Parsing ----
+
+priv fn split_csv(v: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in v.replace(",", " ").split_whitespace() {
+        let t = part.trim()
+        if !t.is_empty() { out.push(t.clone()) }
+    }
+    out
+}
+
+pub fn upsert_ctx_rule(mut list: Vec<ContextRule>, name: str, key: str, v: str) {
+    let idx: Option<u64> = .None
+    for i in 0..list.len() { if list[i].name == name { idx = .Some(i); break } }
+    let i = match idx {
+        .Some(k) => k
+        .None => {
+            list.push(ContextRule { name: name.clone(), match_title: [], match_fg: [], match_cwd: [] })
+            list.len() - 1
+        }
+    }
+    match key {
+        "match-title" | "title" => { for s in split_csv(v) { list[i].match_title.push(s.clone()) } }
+        "match-fg" | "match-process" | "process" | "fg" => { for s in split_csv(v) { list[i].match_fg.push(s.clone()) } }
+        "match-cwd" | "cwd" | "path" => { for s in split_csv(v) { list[i].match_cwd.push(s.clone()) } }
+        "shader" => { list[i].shader = v.clone() }
+        "badge" => { list[i].badge = v.clone() }
+        "border" | "border-color" => {
+            if parse_color(v) is .Some(rgb) { list[i].border = rgb; list[i].has_border = true }
+        }
+        _ => {}
+    }
+}
+
+/// Parse a `plugin.conf` manifest for a community plugin pack located at `dir`.
+pub fn parse_plugin_manifest(dir_name: str, dir: str, text: str) -> PluginMeta {
+    let meta = PluginMeta {
+        name: dir_name.clone()
+        description: "Community plugin pack"
+        dir: dir.clone()
+        shaders: [], layouts: [], themes: [], hooks: [], commands: [], key_bindings: [], regexes: [], context_rules: []
+    }
+    let section = ""
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        if line.starts_with("[") && line.ends_with("]") && line.len() >= 2 {
+            section = line[1..line.len() - 1].trim().lower()
+            continue
+        }
+        let at = line.find("=") ?? continue
+        let key = line[..at].trim()
+        let val = unquote(line[at + 1..].trim())
+        if section.is_empty() || section == "plugin" || section == "main" {
+            match key {
+                "name" => { if !val.is_empty() { meta.name = val } }
+                "description" | "note" => { if !val.is_empty() { meta.description = val } }
+                "version" => { if !val.is_empty() { meta.version = val } }
+                "author" => { meta.author = val }
+                "exec" | "daemon" => { meta.exec = val }
+                "key" => { if !val.is_empty() { meta.key_bindings.push(val) } }
+                _ => {}
+            }
+        } else if section == "hooks" {
+            if !key.is_empty() && !val.is_empty() { meta.hooks.push((key.lower(), val)) }
+        } else if section == "commands" {
+            if !key.is_empty() && !val.is_empty() { meta.commands.push((key.clone(), val)) }
+        } else if section == "key-bindings" {
+            if !key.is_empty() && !val.is_empty() {
+                for combo in val.split_whitespace() { meta.key_bindings.push("$combo=$key") }
+            }
+        } else if section.starts_with("regex:") {
+            let rname = section[6..].trim()
+            if !rname.is_empty() {
+                let idx: Option<u64> = .None
+                for i in 0..meta.regexes.len() { if meta.regexes[i].name == rname { idx = .Some(i); break } }
+                let i = match idx {
+                    .Some(k) => k
+                    .None => { meta.regexes.push(RegexRule { name: rname.clone(), pattern: "", launch: "" }); meta.regexes.len() - 1 }
+                }
+                if key == "regex" { meta.regexes[i].pattern = val }
+                else if key == "launch" { meta.regexes[i].launch = val }
+            }
+        } else if section.starts_with("context:") {
+            let cname = section[8..].trim()
+            if !cname.is_empty() { upsert_ctx_rule(mut meta.context_rules, cname, key, val) }
+        }
+    }
+    meta
+}
+
+/// Discover all built-in plugins and community plugin packs under `~/.config/kaiju/plugins/`.
+pub fn discover_plugins(p: Paths, enabled_names: [str]) -> Vec<PluginMeta> needs { std.sys.Fs } {
+    let all = builtin_plugins()
+    let norm_enabled: Vec<str> = []
+    for n in enabled_names { norm_enabled.push(canonical_plugin_name(n)) }
+    for i in 0..all.len() {
+        for e in norm_enabled { if e == all[i].name { all[i].enabled = true; break } }
+    }
+    let root = "${p.config_dir}/plugins"
+    let entries = try { std.sys.Fs.list(root)? } catch { std.sys.IoError { .. } => return all }
+    let dirs: Vec<str> = []
+    for entry in entries {
+        if !entry.name.starts_with(".") { dirs.push(entry.name.clone()) }
+    }
+    dirs.sort()
+    for dname in dirs {
+        let dir = "$root/$dname"
+        let manifest = read_file("$dir/plugin.conf") ?? ""
+        let shaders = files_in("$dir/shaders", [".glsl", ".frag"])
+        let layouts = files_in("$dir/layouts", [".conf", ".ini"])
+        let themes = files_in("$dir/themes", [".conf"])
+        if manifest.is_empty() && shaders.is_empty() && layouts.is_empty() && themes.is_empty() { continue }
+        let meta = parse_plugin_manifest(dname, dir, manifest)
+        meta.shaders = move shaders
+        meta.layouts = move layouts
+        meta.themes = move themes
+        let lo = meta.name.lower()
+        let dlo = dname.lower()
+        for e in norm_enabled {
+            if e == lo || e == dlo { meta.enabled = true; break }
+        }
+        all.push(move meta)
+    }
+    all
+}
+
+/// Resolve a relative executable path inside a plugin pack directory.
+pub fn resolve_plugin_exec(dir: str, cmd: str) -> str {
+    let trimmed = cmd.trim()
+    if trimmed.starts_with("./") { "$dir/${trimmed[2..]}" }
+    else if trimmed.starts_with("/") || trimmed.contains(" ") { trimmed.clone() }
+    else { "$dir/$trimmed" }
+}
+
+// ---- Config Helpers for Enabling / Disabling Plugins ----
+
+pub fn with_plugin_enabled(text: str, raw_name: str) -> str {
+    let name = canonical_plugin_name(raw_name)
+    let out: Vec<str> = []
+    let lines = text.split("\n")
+    while lines.len() > 0 && lines[lines.len() - 1].is_empty() { lines.truncate(lines.len() - 1) }
+    let already = false
+    let in_main = true
+    let first_sec: u64 = std.u64.MAX
+    for line in lines {
+        let trimmed = line.trim()
+        if trimmed.starts_with("[") && trimmed.ends_with("]") && trimmed.len() >= 2 {
+            let s = trimmed[1..trimmed.len() - 1].trim()
+            in_main = s == "main"
+            if !in_main && first_sec == std.u64.MAX { first_sec = out.len() }
+            out.push(line.clone())
+            continue
+        }
+        if in_main && !trimmed.starts_with("#") {
+            let at = line.find("=") ?? 0
+            if at > 0 {
+                let k = line[..at].trim()
+                let v = unquote(line[at + 1..].trim())
+                if k == "plugin" && canonical_plugin_name(v) == name { already = true }
+                if k == "plugins" {
+                    for part in split_csv(v) { if canonical_plugin_name(part) == name { already = true } }
+                }
+            }
+        }
+        out.push(line.clone())
+    }
+    if !already {
+        if first_sec < out.len() { out.insert(first_sec, "plugin = $name") ?? () }
+        else { out.push("plugin = $name") }
+    }
+    out.push("")
+    std.text.join(out, "\n")
+}
+
+pub fn with_plugin_disabled(text: str, raw_name: str) -> str {
+    let name = canonical_plugin_name(raw_name)
+    let out: Vec<str> = []
+    let lines = text.split("\n")
+    while lines.len() > 0 && lines[lines.len() - 1].is_empty() { lines.truncate(lines.len() - 1) }
+    let in_main = true
+    for line in lines {
+        let trimmed = line.trim()
+        if trimmed.starts_with("[") && trimmed.ends_with("]") && trimmed.len() >= 2 {
+            let s = trimmed[1..trimmed.len() - 1].trim()
+            in_main = s == "main"
+            out.push(line.clone())
+            continue
+        }
+        if in_main && !trimmed.starts_with("#") {
+            let at = line.find("=") ?? 0
+            if at > 0 {
+                let k = line[..at].trim()
+                let v = unquote(line[at + 1..].trim())
+                if k == "plugin" && canonical_plugin_name(v) == name { continue }
+                if k == "plugins" {
+                    let kept: Vec<str> = []
+                    for part in split_csv(v) {
+                        if canonical_plugin_name(part) != name { kept.push(part.clone()) }
+                    }
+                    if !kept.is_empty() { out.push("plugins = ${std.text.join(kept, ", ")}") }
+                    continue
+                }
+            }
+        }
+        out.push(line.clone())
+    }
+    out.push("")
+    std.text.join(out, "\n")
+}
+
+// ---- Workspace & Session Snapshot Wire Types ----
+
+@derive(std.Json)
+pub struct SessionPaneSnap {
+    pub cwd: str = ""
+    pub title: str = ""
+    pub fg: str = ""
+}
+
+@derive(std.Json)
+pub struct SessionTabSnap {
+    pub layout: str = "none"
+    pub title: str = ""
+    pub active: bool = false
+    pub panes: Vec<SessionPaneSnap>
+}
+
+@derive(std.Json)
+pub struct SessionSnap {
+    pub name: str = ""
+    pub shader: str = ""
+    pub saved_at: u64 = 0
+    pub tabs: Vec<SessionTabSnap>
+}
+
+// ---- AI Agent Monitor Wire Types ----
+
+@derive(std.Json)
+pub struct AgentInfo {
+    pub pane: u64 = 0
+    pub tab: u64 = 0
+    pub agent: str = ""
+    pub status: str = "working"
+    pub cwd: str = ""
+    pub title: str = ""
+    pub summary: str = ""
+}
+
+@derive(std.Json)
+pub struct CtlAgents {
+    pub ok: bool = true
+    pub agents: Vec<AgentInfo>
+}
+
+@derive(std.Json)
+pub struct CtlPluginItem {
+    pub name: str = ""
+    pub builtin: bool = false
+    pub enabled: bool = false
+    pub version: str = ""
+    pub description: str = ""
+    pub shaders: u64 = 0
+    pub layouts: u64 = 0
+}
+
+@derive(std.Json)
+pub struct CtlPlugins {
+    pub ok: bool = true
+    pub plugins: Vec<CtlPluginItem>
+}
+
+@derive(std.Json)
+pub struct CtlEvent {
+    pub event: str = ""
+    pub pane: u64 = 0
+    pub tab: u64 = 0
+    pub value: str = ""
+    pub code: i32 = 0
+    pub duration_ms: u64 = 0
+}
+
+// ---- Live Reactive Telemetry ----
+
+pub struct ReactiveState {
+    pub prev_total: u64 = 0
+    pub prev_idle: u64 = 0
+    pub cpu: f32 = 0.0
+    pub mem: f32 = 0.0
+    pub activity: f32 = 0.0
+    pub audio: f32 = 0.0
+    pub custom: [f32; 4] = [0.0; 4]
+    pub last_sample: f64 = 0.0
+    pub last_decay: f64 = 0.0
+}
+
+/// Parse the first `cpu ...` line of `/proc/stat` into `(total_jiffies, idle_jiffies)`.
+pub fn parse_proc_stat(text: str) -> Option<(u64, u64)> {
+    for line in text.split("\n") {
+        let t = line.trim()
+        if !t.starts_with("cpu ") { continue }
+        let nums: Vec<u64> = []
+        for part in t[4..].split_whitespace() {
+            let v = std.num.parse_u64(part) ?? continue
+            nums.push(v)
+        }
+        if nums.len() < 4 { return .None }
+        let total: u64 = 0
+        for n in nums { total += n }
+        let idle = nums[3] + (if nums.len() > 4 { nums[4] } else { 0 })
+        return .Some((total, idle))
+    }
+    .None
+}
+
+/// Parse `/proc/meminfo` into used memory fraction `0.0..1.0`.
+pub fn parse_proc_meminfo(text: str) -> Option<f32> {
+    let total: u64 = 0
+    let avail: u64 = 0
+    for line in text.split("\n") {
+        if line.starts_with("MemTotal:") {
+            for part in line[9..].split_whitespace() {
+                total = std.num.parse_u64(part) ?? 0
+                if total > 0 { break }
+            }
+        } else if line.starts_with("MemAvailable:") {
+            for part in line[13..].split_whitespace() {
+                avail = std.num.parse_u64(part) ?? 0
+                if avail > 0 { break }
+            }
+        }
+        if total > 0 && avail > 0 { break }
+    }
+    if total == 0 { return .None }
+    let used = total.saturating_sub(avail)
+    .Some(std.f32.clamp(used.to_f32() / total.to_f32(), 0.0, 1.0))
+}
+
+// ---- Runtime Plugin State (owned by App) ----
+
+pub struct PluginState {
+    pub workspace: bool = false
+    pub context: bool = false
+    pub agent_monitor: bool = false
+    pub palette: bool = false
+    pub broadcast: bool = false
+    pub reactive: bool = false
+    pub any_hooks: bool = false
+    // Broadcast state
+    pub broadcast_on: bool = false
+    // Context-aware safety state
+    pub context_active: str = ""
+    pub context_prev_local: str = ""
+    pub context_applied_shader: bool = false
+    pub context_border: u32 = 0
+    pub context_has_border: bool = false
+    pub context_badge: str = ""
+    pub context_badge_bg: u32 = 0
+    pub last_context_scan: f64 = 0.0
+    // Agent monitor state
+    pub agents: Vec<AgentInfo>
+    pub agent_notified: Vec<u64>
+    pub last_agent_scan: f64 = 0.0
+    // Reactive shader state
+    pub reactive_state: ReactiveState = ReactiveState {}
+    // External & built-in UI overlays
+    pub pills: Vec<StatusPill>
+    pub badges: Vec<PaneBadge>
+    // Async `ctl picker` request state
+    pub picker_req_id: u32 = 0
+    pub picker_title: str = ""
+    // Palette action dispatch table (parallel to `App.items`)
+    pub palette_kinds: Vec<str>
+    // Spawned community daemon names (avoid double-spawning across reloads)
+    pub started_daemons: Vec<str>
+}
+
+pub fn PluginState.new() -> PluginState {
+    PluginState {
+        agents: [], agent_notified: [], pills: [], badges: [], palette_kinds: [], started_daemons: []
+    }
+}
+
+pub fn Config.plugin_enabled(c: Config, raw: str) -> bool {
+    let want = canonical_plugin_name(raw)
+    for p in c.plugins { if canonical_plugin_name(p) == want { return true } }
+    false
+}
+
+pub fn Config.plugin_opt(c: Config, plugin_name: str, key: str, fallback: str) -> str {
+    let want = canonical_plugin_name(plugin_name)
+    let out = fallback.clone()
+    for (p, k, v) in c.plugin_settings {
+        if canonical_plugin_name(p) == want && k == key { out = v.clone() }
+    }
+    out
+}
+
+pub fn Config.plugin_opt_bool(c: Config, plugin_name: str, key: str, fallback: bool) -> bool {
+    let v = c.plugin_opt(plugin_name, key, "")
+    if v.is_empty() { return fallback }
+    yes_no(v) ?? fallback
+}
+
+// ---- Default Safety Context Rules ----
+
+pub fn default_context_rules(cfg: Config) -> Vec<ContextRule> {
+    let prod_shader = cfg.plugin_opt("context", "prod-shader", "amber")
+    let ssh_shader = cfg.plugin_opt("context", "ssh-shader", "")
+    let root_shader = cfg.plugin_opt("context", "root-shader", "")
+    let rules: Vec<ContextRule> = []
+    // User-defined `[context:*]` rules take priority over defaults.
+    for r in cfg.context_rules { rules.push(r.clone()) }
+    for p in cfg.installed_plugins {
+        if p.enabled { for r in p.context_rules { rules.push(r.clone()) } }
+    }
+    rules.push(ContextRule {
+        name: "prod"
+        match_title: ["prod", "production", ".prd", "prod-", "-prod", "live-db"]
+        match_fg: []
+        match_cwd: []
+        shader: prod_shader
+        badge: "PROD"
+        border: 0xe5484d
+        has_border: true
+    })
+    rules.push(ContextRule {
+        name: "root"
+        match_title: ["root@", "# root"]
+        match_fg: ["sudo", "su", "doas"]
+        match_cwd: []
+        shader: root_shader
+        badge: "ROOT"
+        border: 0xf97316
+        has_border: true
+    })
+    rules.push(ContextRule {
+        name: "ssh"
+        match_title: []
+        match_fg: ["ssh", "mosh", "sftp"]
+        match_cwd: []
+        shader: ssh_shader
+        badge: "SSH"
+        border: 0x38bdf8
+        has_border: true
+    })
+    rules
+}
+
+priv fn rule_matches(rule: ContextRule, p: Paths, title_lo: str, fg_lo: str, cwd_lo: str) -> bool {
+    let any_cond = !rule.match_title.is_empty() || !rule.match_fg.is_empty() || !rule.match_cwd.is_empty()
+    if !any_cond { return false }
+    if !rule.match_title.is_empty() {
+        let hit = false
+        for pat in rule.match_title { if title_lo.contains(pat.lower()) { hit = true; break } }
+        if !hit && rule.match_fg.is_empty() && rule.match_cwd.is_empty() { return false }
+        if hit { return true }
+    }
+    if !rule.match_fg.is_empty() {
+        let hit = false
+        for pat in rule.match_fg {
+            let plo = pat.lower()
+            if fg_lo == plo || fg_lo.starts_with("$plo ") || fg_lo.ends_with("/$plo") { hit = true; break }
+        }
+        if hit { return true }
+    }
+    if !rule.match_cwd.is_empty() {
+        for pat in rule.match_cwd {
+            let exp = expand(p, pat).lower()
+            if !exp.is_empty() && cwd_lo.starts_with(exp) { return true }
+        }
+    }
+    false
+}
+
+// ---- AI Agent Detection ----
+
+priv fn default_agent_names(cfg: Config) -> Vec<str> {
+    let custom = cfg.plugin_opt("agent-monitor", "agents", "")
+    if !custom.is_empty() { return split_csv(custom) }
+    ["claude", "codex", "aider", "goose", "opencode", "gemini", "agy", "amp", "cline", "copilot"]
+}
+
+pub fn detect_agent_name(names: [str], fg: str, title: str) -> str {
+    let fg_lo = fg.lower()
+    let ti_lo = title.lower()
+    for n in names {
+        let lo = n.lower()
+        if fg_lo == lo || fg_lo.ends_with("/$lo") || fg_lo.starts_with("$lo ") { return lo }
+        if ti_lo.contains(lo) { return lo }
+    }
+    ""
+}
+
+pub fn screen_looks_waiting(tail: str) -> bool {
+    let lo = tail.lower()
+    if lo.contains("(y/n)") || lo.contains("[y/n]") || lo.contains("allow") || lo.contains("approve") || lo.contains("proceed?") || lo.contains("continue?") || lo.contains("waiting for") || lo.contains("press enter") || lo.contains("confirm") {
+        return true
+    }
+    for raw in tail.split("\n") {
+        let t = raw.trim()
+        if t.ends_with("?") || t == ">" || t == "❯" || t.starts_with("❯ ") || t.starts_with("? ") { return true }
+    }
+    false
+}
+
+// ---- App Integration Methods ----
+
+/// Sync `App.plugins` flags from `App.cfg` (called at startup and on every config reload).
+pub fn App.plugins_sync(mut a: App) needs { Host, std.sys.Fs } {
+    let was_context = a.plugins.context
+    a.plugins.workspace = a.cfg.plugin_enabled("workspace")
+    a.plugins.context = a.cfg.plugin_enabled("context")
+    a.plugins.agent_monitor = a.cfg.plugin_enabled("agent-monitor")
+    a.plugins.palette = a.cfg.plugin_enabled("palette")
+    a.plugins.broadcast = a.cfg.plugin_enabled("broadcast")
+    a.plugins.reactive = a.cfg.plugin_enabled("reactive")
+    if !a.plugins.broadcast { a.plugins.broadcast_on = false }
+    if was_context && !a.plugins.context { a.plugin_clear_context() }
+    if !a.plugins.agent_monitor { a.plugins.agents.clear(); a.plugins.agent_notified.clear() }
+    if !a.plugins.reactive {
+        a.plugins.reactive_state = ReactiveState {}
+        a.r.plugin_vars = [0.0; 8]
+    }
+    a.plugins.any_hooks = false
+    for p in a.cfg.installed_plugins {
+        if !p.enabled { continue }
+        if !p.hooks.is_empty() { a.plugins.any_hooks = true }
+        if !p.exec.is_empty() && !a.socket.is_empty() && !a.plugins.started_daemons.contains(p.name) {
+            a.plugins.started_daemons.push(p.name.clone())
+            let full = resolve_plugin_exec(p.dir, p.exec)
+            let argv = pack_argv(["/bin/sh", "-c", "KAIJU_SOCKET=\"$$1\" KAIJU_PLUGIN=\"$$2\" KAIJU_PLUGIN_DIR=\"$$3\" exec $$4", "_", a.socket.clone(), p.name.clone(), p.dir.clone(), full])
+            let _ = Sys.launch(argv.view_of(), p.dir)
+        }
+    }
+}
+
+/// Emit a lifecycle event to `ctl subscribe` listeners and enabled community plugin hooks.
+/// Fast-paths immediately when nobody is subscribed and no external hooks exist (zero allocation).
+pub fn App.emit_event(a: App, name: str, pane_id: u64, tab_idx: u64, value: str, code: i32, duration_ms: u64) needs { Host } {
+    let subs = Sys.ctl_subscribers()
+    if subs == 0 && !a.plugins.any_hooks { return }
+    let payload = std.json.encode(CtlEvent { event: name.clone(), pane: pane_id, tab: tab_idx, value: value.clone(), code, duration_ms })
+    if subs > 0 { Sys.ctl_emit(payload) }
+    if a.plugins.any_hooks {
+        for p in a.cfg.installed_plugins {
+            if !p.enabled { continue }
+            for (ev, cmd) in p.hooks {
+                if ev == name || ev == "*" {
+                    let full = resolve_plugin_exec(p.dir, cmd)
+                    let argv = pack_argv(["/bin/sh", "-c", "KAIJU_SOCKET=\"$$1\" KAIJU_PLUGIN=\"$$2\" KAIJU_PLUGIN_DIR=\"$$3\" exec $$4", "_", a.socket.clone(), p.name.clone(), p.dir.clone(), full])
+                    let _ = Sys.pipe_cmd(argv.view_of(), p.dir, "$payload\n")
+                }
+            }
+        }
+    }
+}
+
+/// Run a community plugin command registered under `[commands]` in `plugin.conf`.
+pub fn App.run_plugin_command(mut a: App, pack: str, cmd_name: str) needs { Host } {
+    for p in a.cfg.installed_plugins {
+        if !p.enabled || p.name != pack { continue }
+        for (k, cmd) in p.commands {
+            if k == cmd_name {
+                let full = resolve_plugin_exec(p.dir, cmd)
+                let argv = pack_argv(["/bin/sh", "-c", "KAIJU_SOCKET=\"$$1\" KAIJU_PLUGIN=\"$$2\" KAIJU_PLUGIN_DIR=\"$$3\" exec $$4", "_", a.socket.clone(), p.name.clone(), p.dir.clone(), full])
+                let _ = Sys.launch(argv.view_of(), a.folder())
+                a.say("$pack:$cmd_name")
+                return
+            }
+        }
+    }
+    a.say("Plugin command `$pack:$cmd_name` is not enabled")
+}
+
+// ---- Plugin 1: Workspace & Session Manager ----
+
+priv fn sessions_dir(p: Paths) -> str { "${p.config_dir}/sessions" }
+
+pub fn list_sessions(p: Paths) -> Vec<SessionSnap> needs { std.sys.Fs } {
+    let out: Vec<SessionSnap> = []
+    for path in files_in(sessions_dir(p), [".json"]) {
+        if read_file(path) is .Some(raw) {
+            try { out.push(std.json.decode<SessionSnap>(raw)?) } catch { std.json.Bad { .. } => {} }
+        }
+    }
+    out
+}
+
+pub fn delete_session(p: Paths, name: str) -> bool needs { std.sys.Fs } {
+    if !valid_custom_name(name) { return false }
+    try { std.sys.Fs.remove("${sessions_dir(p)}/$name.json")?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn App.session_save(mut a: App, raw_name: str) -> Result<str, str> needs { Host, std.sys.Fs } {
+    let name = if raw_name.trim().is_empty() { "default" } else { raw_name.trim() }
+    if name.contains("/") || name.contains("..") { return .Err("Invalid session name `$name`") }
+    let tabs: Vec<SessionTabSnap> = []
+    for t in 0..a.tabs.len() {
+        let layout = if a.tabs[t].plan is .Some(p) { p.name.clone() } else { "none" }
+        let panes: Vec<SessionPaneSnap> = []
+        for pid in a.tabs[t].order {
+            if a.index(pid) is .Some(pi) {
+                panes.push(SessionPaneSnap {
+                    cwd: a.pane_cwd(pi)
+                    title: a.panes[pi].term.title.clone()
+                    fg: a.pane_fg(pi)
+                })
+            }
+        }
+        tabs.push(SessionTabSnap { layout, title: a.title_of(t), active: t == a.tab, panes })
+    }
+    let snap = SessionSnap {
+        name: name.clone()
+        shader: a.active_shader_name()
+        saved_at: Sys.now().to_u64()
+        tabs
+    }
+    let dir = sessions_dir(a.paths)
+    let path = "$dir/$name.json"
+    let json = std.json.encode(snap)
+    let bytes: [u8] = json
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write(path, bytes.to_vec())?
+    } catch { std.sys.IoError { .. } => return .Err("Cannot write session `$path`") }
+    a.say("session saved: $name (${a.tabs.len()} tabs)")
+    .Ok(path)
+}
+
+pub fn App.session_restore(mut a: App, raw_name: str) -> Result<str, str> needs { Host, std.sys.Fs } {
+    let name = if raw_name.trim().is_empty() { "default" } else { raw_name.trim() }
+    let path = "${sessions_dir(a.paths)}/$name.json"
+    let .Some(raw) = read_file(path) else { return .Err("No saved session `$name`") }
+    let snap = try { std.json.decode<SessionSnap>(raw)? } catch { std.json.Bad { .. } => return .Err("Corrupted session `$name`") }
+    if snap.tabs.is_empty() { return .Err("Session `$name` has no tabs") }
+    let active_tab_idx: u64 = a.tabs.len()
+    let restored: u64 = 0
+    for st in snap.tabs {
+        let first_cwd = if !st.panes.is_empty() && !st.panes[0].cwd.is_empty() { st.panes[0].cwd.clone() } else { a.folder() }
+        let layout_name = if st.layout != "none" && a.cfg.preset(st.layout) is .Some(_) { st.layout.clone() } else { "none" }
+        let empty_cmd: Vec<str> = []
+        if a.open_tab_custom(first_cwd, layout_name, st.title, empty_cmd) is .Ok((t_idx, _)) {
+            if st.active { active_tab_idx = t_idx - 1 }
+            restored += 1
+            // Add any extra panes beyond what the layout preset opened.
+            let have = a.tabs[a.tab].order.len()
+            for pi in have..st.panes.len() {
+                let pcwd = if !st.panes[pi].cwd.is_empty() { st.panes[pi].cwd.clone() } else { a.folder() }
+                let ecmd: Vec<str> = []
+                let _ = a.split_custom("auto", pcwd, ecmd)
+            }
+        }
+    }
+    if active_tab_idx < a.tabs.len() { a.go_tab(active_tab_idx) }
+    if !snap.shader.is_empty() && a.gl_ready {
+        a.shader_local = snap.shader.clone()
+        let _ = a.use_shader(snap.shader)
+    }
+    a.say("restored session: $name ($restored tabs)")
+    .Ok("$restored")
+}
+
+pub fn App.session_menu_items(a: App) -> Vec<Item> needs { std.sys.Fs } {
+    let out: Vec<Item> = []
+    out.push(Item { label: "+ Save current session (default)", note: "Snapshot tabs, layouts, and cwds", value: "save:default" })
+    for s in list_sessions(a.paths) {
+        let pcount: u64 = 0
+        for t in s.tabs { pcount += t.panes.len() }
+        out.push(Item { label: "session: ${s.name}", note: "${s.tabs.len()} tabs, $pcount panes", value: "restore:${s.name}" })
+    }
+    // Optional project directories configured via `[plugin:workspace] projects = ~/Code, ...`
+    let proj_spec = a.cfg.plugin_opt("workspace", "projects", "")
+    let proj_layout = a.cfg.plugin_opt("workspace", "project-layout", "main")
+    for raw_dir in split_csv(proj_spec) {
+        let root = expand(a.paths, raw_dir)
+        let entries = try { std.sys.Fs.list(root)? } catch { std.sys.IoError { .. } => continue }
+        let names: Vec<str> = []
+        for e in entries { if !e.name.starts_with(".") { names.push(e.name.clone()) } }
+        names.sort()
+        for nm in names {
+            let full = "$root/$nm"
+            if path_exists("$full/.git") {
+                out.push(Item { label: "project: $nm", note: "Open with layout `$proj_layout` ($full)", value: "project:$full" })
+            }
+        }
+    }
+    out
+}
+
+// ---- Plugin 2: Safety & Context-Aware Appearance ----
+
+pub fn App.plugin_clear_context(mut a: App) needs { Host } {
+    if a.plugins.context_active.is_empty() { return }
+    a.plugins.context_active = ""
+    a.plugins.context_has_border = false
+    a.plugins.context_badge = ""
+    if a.plugins.context_applied_shader {
+        a.plugins.context_applied_shader = false
+        a.shader_local = a.plugins.context_prev_local.clone()
+        let restore = a.active_shader_name()
+        if a.gl_ready { let _ = a.use_shader(restore) }
+    }
+    a.dirty = true
+}
+
+pub fn App.plugin_update_context(mut a: App, now: f64) needs { Host } {
+    if !a.plugins.context || a.panes.is_empty() { return }
+    a.plugins.last_context_scan = now
+    let i = a.at
+    let title_lo = a.panes[i].term.title.lower()
+    let fg_lo = a.pane_fg(i).lower()
+    let cwd_lo = a.pane_cwd(i).lower()
+    let rules = default_context_rules(a.cfg)
+    let matched: Option<ContextRule> = .None
+    for r in rules {
+        if rule_matches(r, a.paths, title_lo, fg_lo, cwd_lo) { matched = .Some(r.clone()); break }
+    }
+    match matched {
+        .None => a.plugin_clear_context()
+        .Some(rule) => {
+            if a.plugins.context_active == rule.name { return }
+            if a.plugins.context_active.is_empty() {
+                a.plugins.context_prev_local = a.shader_local.clone()
+            }
+            a.plugins.context_active = rule.name.clone()
+            a.plugins.context_has_border = rule.has_border
+            a.plugins.context_border = rule.border
+            a.plugins.context_badge = rule.badge.clone()
+            a.plugins.context_badge_bg = if rule.has_border { rule.border } else { a.theme.accent }
+            if !rule.shader.is_empty() {
+                a.plugins.context_applied_shader = true
+                a.shader_local = rule.shader.clone()
+                if a.gl_ready { let _ = a.use_shader(rule.shader) }
+            } else if a.plugins.context_applied_shader {
+                a.plugins.context_applied_shader = false
+                a.shader_local = a.plugins.context_prev_local.clone()
+                if a.gl_ready { let _ = a.use_shader(a.active_shader_name()) }
+            }
+            a.dirty = true
+        }
+    }
+}
+
+// ---- Plugin 3: AI Coding Agent Monitor ----
+
+pub fn App.plugin_scan_agents(mut a: App, now: f64) needs { Host } {
+    if !a.plugins.agent_monitor { return }
+    a.plugins.last_agent_scan = now
+    let names = default_agent_names(a.cfg)
+    let idle_sec = (std.num.parse_f64(a.cfg.plugin_opt("agent-monitor", "idle-seconds", "3.0")) ?? 3.0)
+    let notify_on = a.cfg.plugin_opt_bool("agent-monitor", "notify", true)
+    let next: Vec<AgentInfo> = []
+    let changed = false
+    for i in 0..a.panes.len() {
+        let pid = a.panes[i].id
+        let p_ended = a.panes[i].ended
+        let p_bell = a.panes[i].bell
+        let p_last = a.panes[i].last_output
+        let title = a.panes[i].term.title.clone()
+        let fg = a.pane_fg(i)
+        let agent = detect_agent_name(names, fg, title)
+        if agent.is_empty() { continue }
+        let tab_idx = a.tab_of_pane(pid)
+        let cwd = a.pane_cwd(i)
+        let tail = a.panes[i].term.last_text(6)
+        let summary = ""
+        for raw in tail.split("\n") {
+            let t = raw.trim()
+            if !t.is_empty() { summary = t.clone() }
+        }
+        let status = if p_ended {
+            "done"
+        } else if p_bell {
+            "waiting"
+        } else if now - p_last < idle_sec {
+            "working"
+        } else if screen_looks_waiting(tail) {
+            "waiting"
+        } else {
+            "idle"
+        }
+        if status == "waiting" {
+            let already_notified = a.plugins.agent_notified.contains(pid)
+            if !already_notified {
+                a.plugins.agent_notified.push(pid)
+                if notify_on && (!a.focus || i != a.at) {
+                    a.spawn_notification(i, NotifyReq {
+                        title: "Kaiju AI: $agent waiting"
+                        body: if summary.is_empty() { "Pane $pid (tab $tab_idx) needs input" } else { summary.clone() }
+                        occasion: 0, buttons: []
+                    })
+                }
+            }
+        } else {
+            a.plugins.agent_notified.retain { x => x != pid }
+        }
+        next.push(AgentInfo { pane: pid, tab: tab_idx, agent, status, cwd, title, summary })
+    }
+    if next.len() != a.plugins.agents.len() { changed = true }
+    else {
+        for k in 0..next.len() {
+            if next[k].pane != a.plugins.agents[k].pane || next[k].status != a.plugins.agents[k].status { changed = true; break }
+        }
+    }
+    a.plugins.agents = move next
+    if changed { a.dirty = true }
+}
+
+pub fn App.agent_jump_next(mut a: App) needs { Host, std.sys.Fs } {
+    a.plugin_scan_agents(Sys.now())
+    if a.plugins.agents.is_empty() { a.say("No AI coding agents detected"); return }
+    // Prefer a waiting agent pane not currently focused; otherwise cycle through detected agents.
+    let target: u64 = 0
+    for ag in a.plugins.agents {
+        if ag.status == "waiting" && ag.pane != a.panes[a.at].id { target = ag.pane; break }
+    }
+    if target == 0 {
+        for ag in a.plugins.agents { if ag.pane != a.panes[a.at].id { target = ag.pane; break } }
+    }
+    if target == 0 { target = a.plugins.agents[0].pane }
+    let t = a.tab_of_pane(target)
+    if t > 0 && t - 1 != a.tab { a.go_tab(t - 1) }
+    a.show_all()
+    if a.index(target) is .Some(i) { a.go_pane(i); a.say("agent pane $target") }
+}
+
+pub fn App.agent_menu_items(mut a: App) -> Vec<Item> needs { Host } {
+    a.plugin_scan_agents(Sys.now())
+    let out: Vec<Item> = []
+    for ag in a.plugins.agents {
+        let icon = match ag.status { "working" => "⚡", "waiting" => "?", "done" => "✓", _ => "·" }
+        let note = "tab ${ag.tab}  ${ag.status}  ${short_path(a.paths, ag.cwd)}"
+        out.push(Item { label: "$icon ${ag.agent} (pane ${ag.pane})", note, value: "${ag.pane}" })
+    }
+    if out.is_empty() {
+        out.push(Item { label: "No active AI agents", note: "Monitors claude, codex, aider, gemini, goose, opencode...", value: "" })
+    }
+    out
+}
+
+// ---- Plugin 4: Command Palette & Pane Broadcast ----
+
+pub fn App.toggle_broadcast(mut a: App) needs { Host } {
+    a.plugins.broadcast_on = !a.plugins.broadcast_on
+    let msg = if a.plugins.broadcast_on { "BROADCAST ON (all panes in tab)" } else { "broadcast off" }
+    a.say(msg)
+    a.emit_event("broadcast-changed", a.panes[a.at].id, a.tab + 1, if a.plugins.broadcast_on { "on" } else { "off" }, 0, 0)
+    a.dirty = true
+}
+
+priv fn push_pal(mut out: Vec<Item>, mut kinds: Vec<str>, label: str, note: str, kind: str, val: str) {
+    out.push(Item { label: label.clone(), note: note.clone(), value: val.clone() })
+    kinds.push(kind.clone())
+}
+
+pub fn App.palette_items(mut a: App) -> Vec<Item> {
+    a.plugins.palette_kinds.clear()
+    let out: Vec<Item> = []
+    // High-frequency built-in plugin commands
+    if a.plugins.broadcast {
+        push_pal(mut out, mut a.plugins.palette_kinds, if a.plugins.broadcast_on { "Broadcast: Turn OFF" } else { "Broadcast: Turn ON (all panes in tab)" }, "ctrl+shift+i", "action", "toggle-broadcast")
+    }
+    if a.plugins.workspace {
+        push_pal(mut out, mut a.plugins.palette_kinds, "Workspace: Save session (default)", "Snapshot tabs, layouts & cwds", "action", "session-save")
+        push_pal(mut out, mut a.plugins.palette_kinds, "Workspace: Sessions & Projects...", "Restore saved session or open project", "action", "sessions")
+    }
+    if a.plugins.agent_monitor {
+        push_pal(mut out, mut a.plugins.palette_kinds, "AI Agents: Monitor & jump...", "Inspect active coding agent panes", "action", "agents")
+        push_pal(mut out, mut a.plugins.palette_kinds, "AI Agents: Jump to next waiting agent", "Focus waiting AI pane", "action", "agent-jump")
+    }
+    // Core terminal actions
+    push_pal(mut out, mut a.plugins.palette_kinds, "Shader: Pick shader...", "ctrl+shift+s (Shift+Enter: this window)", "action", "shaders")
+    push_pal(mut out, mut a.plugins.palette_kinds, "Shader: Toggle off/on (this window)", "ctrl+shift+x", "action", "toggle-shader")
+    push_pal(mut out, mut a.plugins.palette_kinds, "Layout: Pick pane layout...", "ctrl+shift+l", "action", "layouts")
+    push_pal(mut out, mut a.plugins.palette_kinds, "Background: Pick image...", "ctrl+shift+b", "action", "backgrounds")
+    push_pal(mut out, mut a.plugins.palette_kinds, "Window: Toggle transparency", "ctrl+shift+o", "action", "transparent")
+    push_pal(mut out, mut a.plugins.palette_kinds, "Window: Toggle fullscreen", "f11", "action", "fullscreen")
+    push_pal(mut out, mut a.plugins.palette_kinds, "Theme: Toggle dark / light", "Switch theme pair", "action", "color-theme-toggle")
+    push_pal(mut out, mut a.plugins.palette_kinds, "Pane: Split right", "ctrl+shift+r", "action", "split-right")
+    push_pal(mut out, mut a.plugins.palette_kinds, "Pane: Split down", "ctrl+shift+d", "action", "split-down")
+    push_pal(mut out, mut a.plugins.palette_kinds, "Pane: Zoom / unzoom", "ctrl+shift+z", "action", "zoom-pane")
+    push_pal(mut out, mut a.plugins.palette_kinds, "Pane: Equalize sizes", "ctrl+shift+e", "action", "even-panes")
+    push_pal(mut out, mut a.plugins.palette_kinds, "Tab: New tab", "ctrl+shift+t", "action", "new-tab")
+    push_pal(mut out, mut a.plugins.palette_kinds, "Search: Scrollback search", "ctrl+shift+f", "action", "search")
+    push_pal(mut out, mut a.plugins.palette_kinds, "URLs: Open keyboard URL hints", "ctrl+shift+y", "action", "show-urls-launch")
+    push_pal(mut out, mut a.plugins.palette_kinds, "Config: Reload settings & plugins", "Hot reload", "reload", "")
+    // Open tabs
+    for t in 0..a.tabs.len() {
+        push_pal(mut out, mut a.plugins.palette_kinds, "Tab ${t + 1}: ${a.title_of(t)}", "${a.tabs[t].order.len()} pane(s)", "tab", "$t")
+    }
+    // Enabled community plugin commands
+    for p in a.cfg.installed_plugins {
+        if !p.enabled { continue }
+        for (cname, _) in p.commands {
+            push_pal(mut out, mut a.plugins.palette_kinds, "Plugin ${p.name}: $cname", p.description.clone(), "plugin_cmd", "${p.name}:$cname")
+        }
+    }
+    // Shaders (apply locally to this window)
+    for look in a.r.looks {
+        push_pal(mut out, mut a.plugins.palette_kinds, "shader: ${look.name}", "${look.note} (this window)", "shader", look.name.clone())
+    }
+    // Layouts
+    for preset in a.cfg.all_presets() {
+        push_pal(mut out, mut a.plugins.palette_kinds, "layout: ${preset.name}", preset.note.clone(), "layout", preset.name.clone())
+    }
+    out
+}
+
+pub fn App.exec_palette(mut a: App, idx: u64) needs { Host, std.sys.Fs } {
+    if idx >= a.items.len() || idx >= a.plugins.palette_kinds.len() { return }
+    let kind = a.plugins.palette_kinds[idx].clone()
+    let val = a.items[idx].value.clone()
+    match kind {
+        "action" => { if parse_action(val) is .Some(act) { a.act(act) } }
+        "reload" => { if a.gl_ready { a.reload(); a.say("reloaded") } }
+        "tab" => { let t = std.num.parse_u64(val) ?? return; a.go_tab(t) }
+        "shader" => {
+            if val != "none" { a.shader_saved = val.clone() }
+            a.shader_local = val.clone()
+            if a.gl_ready && a.use_shader(val) { a.say("$val (this window)") }
+        }
+        "layout" => {
+            if a.cfg.preset(val) is .Some(p) { a.use_plan(p, false); a.say(val) }
+        }
+        "plugin_cmd" => {
+            let sep = val.find(":") ?? return
+            a.run_plugin_command(val[..sep].clone(), val[sep + 1..].clone())
+        }
+        _ => {}
+    }
+}
+
+// ---- Plugin 5: Live Reactive Shaders ----
+
+pub fn App.plugin_note_activity(mut a: App, boost: f32) {
+    if !a.plugins.reactive { return }
+    a.plugins.reactive_state.activity = std.f32.min(a.plugins.reactive_state.activity + boost, 1.0)
+}
+
+pub fn App.plugin_tick_reactive(mut a: App, now: f64) needs { std.sys.Fs } {
+    if !a.plugins.reactive { return }
+    let interval_s = std.f64.clamp((std.num.parse_f64(a.cfg.plugin_opt("reactive", "interval-ms", "400")) ?? 400.0) / 1000.0, 0.1, 5.0)
+    let intensity = std.f32.clamp((std.num.parse_f64(a.cfg.plugin_opt("reactive", "intensity", "1.0")) ?? 1.0).to_f32(), 0.0, 3.0)
+    let use_cpu = a.cfg.plugin_opt_bool("reactive", "cpu", true)
+    let use_mem = a.cfg.plugin_opt_bool("reactive", "mem", true)
+    let use_act = a.cfg.plugin_opt_bool("reactive", "activity", true)
+
+    if now - a.plugins.reactive_state.last_sample >= interval_s {
+        a.plugins.reactive_state.last_sample = now
+        if use_cpu {
+            if read_file("/proc/stat") is .Some(st) {
+                if parse_proc_stat(st) is .Some((total, idle)) {
+                    if a.plugins.reactive_state.prev_total > 0 && total > a.plugins.reactive_state.prev_total {
+                        let dt = (total - a.plugins.reactive_state.prev_total).to_f32()
+                        let di = idle.saturating_sub(a.plugins.reactive_state.prev_idle).to_f32()
+                        let raw_cpu = std.f32.clamp(1.0 - di / dt, 0.0, 1.0)
+                        a.plugins.reactive_state.cpu = a.plugins.reactive_state.cpu * 0.65 + raw_cpu * 0.35
+                    }
+                    a.plugins.reactive_state.prev_total = total
+                    a.plugins.reactive_state.prev_idle = idle
+                }
+            }
+        } else { a.plugins.reactive_state.cpu = 0.0 }
+        if use_mem {
+            if read_file("/proc/meminfo") is .Some(mi) {
+                if parse_proc_meminfo(mi) is .Some(m) {
+                    a.plugins.reactive_state.mem = a.plugins.reactive_state.mem * 0.70 + m * 0.30
+                }
+            }
+        } else { a.plugins.reactive_state.mem = 0.0 }
+    }
+    let dt = if a.plugins.reactive_state.last_decay > 0.0 { std.f64.clamp(now - a.plugins.reactive_state.last_decay, 0.0, 0.5).to_f32() } else { 0.033 }
+    a.plugins.reactive_state.last_decay = now
+    if use_act && a.plugins.reactive_state.activity > 0.001 {
+        a.plugins.reactive_state.activity *= std.f32.exp(-dt * 2.6)
+        if a.plugins.reactive_state.activity < 0.002 { a.plugins.reactive_state.activity = 0.0 }
+    } else if !use_act {
+        a.plugins.reactive_state.activity = 0.0
+    }
+    a.r.plugin_vars[0] = a.plugins.reactive_state.cpu * intensity
+    a.r.plugin_vars[1] = a.plugins.reactive_state.mem * intensity
+    a.r.plugin_vars[2] = a.plugins.reactive_state.activity * intensity
+    a.r.plugin_vars[3] = a.plugins.reactive_state.audio * intensity
+    a.r.plugin_vars[4] = a.plugins.reactive_state.custom[0]
+    a.r.plugin_vars[5] = a.plugins.reactive_state.custom[1]
+    a.r.plugin_vars[6] = a.plugins.reactive_state.custom[2]
+    a.r.plugin_vars[7] = a.plugins.reactive_state.custom[3]
+}
+
+// ---- Unified Plugin Tick ----
+
+pub fn App.plugins_tick(mut a: App, now: f64) needs { Host, std.sys.Fs } {
+    if a.plugins.context && now - a.plugins.last_context_scan >= 0.8 {
+        a.plugin_update_context(now)
+    }
+    if a.plugins.agent_monitor && now - a.plugins.last_agent_scan >= 1.0 {
+        a.plugin_scan_agents(now)
+    }
+    if a.plugins.reactive {
+        a.plugin_tick_reactive(now)
+    }
+}
+
+pub fn App.plugins_next_wake(a: App, now: f64) -> f64 {
+    let wake: f64 = 1.0e18
+    if a.plugins.context { wake = std.f64.min(wake, a.plugins.last_context_scan + 0.8) }
+    if a.plugins.agent_monitor { wake = std.f64.min(wake, a.plugins.last_agent_scan + 1.0) }
+    if a.plugins.reactive {
+        let step = if a.plugins.reactive_state.activity > 0.01 { 0.033 } else { 0.4 }
+        wake = std.f64.min(wake, now + step)
+    }
+    wake
+}
+
+// ---- CLI: `kaiju plugin list | enable | disable | new | install | remove` ----
+
+priv const PLUGIN_CONF_TEMPLATE: str = "# Kaiju Community Plugin Pack
+name = __NAME__
+description = Custom Kaiju plugin pack
+version = 0.1.0
+author = you
+
+# Optional persistent background worker (receives KAIJU_SOCKET, KAIJU_PLUGIN, KAIJU_PLUGIN_DIR):
+# exec = ./worker.sh
+
+[hooks]
+# Spawned asynchronously with event JSON on stdin:
+# command-end = ./hook.sh
+# bell = ./hook.sh
+
+[commands]
+# Callable via keybinding (`key = ctrl+shift+g=plugin:__NAME__:hello`) or Command Palette:
+hello = ./hook.sh
+"
+
+priv const PLUGIN_HOOK_TEMPLATE: str = "#!/bin/sh
+# Example Kaiju plugin hook / command script.
+# KAIJU_SOCKET points to the active Kaiju window.
+kaiju ctl toast \"Hello from $${KAIJU_PLUGIN:-plugin}!\"
+"
+
+priv const PLUGIN_SHADER_TEMPLATE: str = "// @kaiju note: Plugin shader (__NAME__)
+// @kaiju fps: 30
+// @kaiju glow: true
+
+vec4 look(vec2 at) {
+    vec2 uv = at / iResolution;
+    vec4 base = scene(uv);
+    float energy = 1.0 + iPlugin[0].x * 0.6 + iPlugin[0].z * 0.5;
+    vec3 tint = glow(uv) * 0.30 * energy;
+    return vec4(base.rgb + tint, base.a);
+}
+"
+
+priv fn copy_dir_recursive(src: str, dst: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(dst)?
+        for e in std.sys.Fs.list(src)? {
+            if e.name == ".git" { continue }
+            let sp = "$src/${e.name}"
+            let dp = "$dst/${e.name}"
+            let is_dir = try { let _ = std.sys.Fs.list(sp)?; true } catch { std.sys.IoError { .. } => false }
+            if is_dir {
+                if !copy_dir_recursive(sp, dp) { return false }
+            } else {
+                let data = std.sys.Fs.read(sp)?
+                std.sys.Fs.write(dp, data)?
+            }
+        }
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn remove_dir_recursive(dir: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn infer_pack_name(src: str) -> str {
+    let s = src.trim()
+    while s.ends_with("/") && s.len() > 1 { s = s[..s.len() - 1].clone() }
+    if s.ends_with(".git") && s.len() > 4 { s = s[..s.len() - 4].clone() }
+    let slash = s.rfind("/") ?? s.rfind(":") ?? 0
+    let name = if slash > 0 || s.starts_with("/") { s[slash + 1..].clone() } else { s.clone() }
+    if name.starts_with("kaiju-plugin-") && name.len() > 13 { name = name[13..].clone() }
+    else if name.starts_with("kaiju-") && name.len() > 6 { name = name[6..].clone() }
+    name.lower()
+}
+
+pub fn plugin_command(paths: Paths, cfg: Config, words: [str]) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let sub = if words.len() > 1 { words[1].clone() } else { "list" }
+    match sub {
+        "list" => {
+            let all = discover_plugins(paths, cfg.plugins)
+            let wide: u64 = 0
+            for p in all { wide = std.num.max(wide, p.name.char_count()) }
+            let out = "Built-in plugins (opt-in via `kaiju plugin enable NAME`):\n"
+            let has_comm = false
+            for p in all {
+                if !p.builtin { has_comm = true; continue }
+                let mark = if p.enabled { "* " } else { "  " }
+                let state = if p.enabled { "[on] " } else { "[off]" }
+                let gap = " ".repeat(wide + 2 - p.name.char_count())
+                out.push("$mark${p.name}$gap$state  ${p.description}\n")
+            }
+            if has_comm {
+                out.push("\nCommunity packs (~/.config/kaiju/plugins/):\n")
+                for p in all {
+                    if p.builtin { continue }
+                    let mark = if p.enabled { "* " } else { "  " }
+                    let state = if p.enabled { "[on] " } else { "[off]" }
+                    let gap = " ".repeat(wide + 2 - p.name.char_count())
+                    let assets = ""
+                    if !p.shaders.is_empty() { assets.push(" ${p.shaders.len()}s") }
+                    if !p.layouts.is_empty() { assets.push(" ${p.layouts.len()}l") }
+                    if !p.commands.is_empty() { assets.push(" ${p.commands.len()}c") }
+                    out.push("$mark${p.name}$gap$state  ${p.description}$assets\n")
+                }
+            } else {
+                out.push("\nNo community packs installed yet. Run `kaiju plugin new <name>` or `kaiju plugin install <git-url>`.\n")
+            }
+            .Ok(out)
+        }
+        "enable" => {
+            if words.len() < 3 { return .Err("Give a plugin name, such as `kaiju plugin enable palette`") }
+            let name = canonical_plugin_name(words[2])
+            let all = discover_plugins(paths, cfg.plugins)
+            let exists = false
+            for p in all { if p.name == name { exists = true; break } }
+            if !exists { return .Err("Unknown plugin `$name`. Run `kaiju plugin list`") }
+            let updated = with_plugin_enabled(read_file(paths.config) ?? "", name)
+            if !write_config(paths, updated) { return .Err("Kaiju cannot write ${paths.config}") }
+            .Ok("Enabled plugin `$name` in ${paths.config}\n")
+        }
+        "disable" => {
+            if words.len() < 3 { return .Err("Give a plugin name, such as `kaiju plugin disable palette`") }
+            let name = canonical_plugin_name(words[2])
+            let updated = with_plugin_disabled(read_file(paths.config) ?? "", name)
+            if !write_config(paths, updated) { return .Err("Kaiju cannot write ${paths.config}") }
+            .Ok("Disabled plugin `$name` in ${paths.config}\n")
+        }
+        "new" => {
+            if words.len() < 3 { return .Err("Give a plugin name, such as `kaiju plugin new mypack`") }
+            let name = words[2].lower()
+            if !valid_custom_name(name) || is_builtin_plugin(name) { return .Err("`$name` is not a valid custom plugin name") }
+            let dir = "${paths.config_dir}/plugins/$name"
+            if path_exists("$dir/plugin.conf") { return .Err("`$dir` already exists") }
+            try {
+                std.sys.Fs.make_dir_all("$dir/shaders")?
+                std.sys.Fs.make_dir_all("$dir/layouts")?
+                let conf: [u8] = PLUGIN_CONF_TEMPLATE.replace("__NAME__", name)
+                let hook: [u8] = PLUGIN_HOOK_TEMPLATE
+                let shdr: [u8] = PLUGIN_SHADER_TEMPLATE.replace("__NAME__", name)
+                std.sys.Fs.write("$dir/plugin.conf", conf.to_vec())?
+                std.sys.Fs.write("$dir/hook.sh", hook.to_vec())?
+                std.sys.Fs.write("$dir/shaders/$name.glsl", shdr.to_vec())?
+            } catch { std.sys.IoError { .. } => return .Err("Kaiju cannot create `$dir`") }
+            // Mark hook.sh executable if chmod is available.
+            try {
+                let cmd = std.sys.command("chmod")
+                std.sys.arg(mut cmd, "+x")
+                std.sys.arg(mut cmd, "$dir/hook.sh")
+                let _ = std.sys.Process.run_status(cmd)?
+            } catch { std.sys.IoError { .. } => {} }
+            .Ok("Created community plugin pack at $dir\nEnable it with: kaiju plugin enable $name\n")
+        }
+        "install" => {
+            if words.len() < 3 { return .Err("Give a git URL or local folder path, e.g. `kaiju plugin install https://github.com/user/kaiju-pack`") }
+            let src = words[2].clone()
+            let name = if words.len() > 3 { words[3].lower() } else { infer_pack_name(src) }
+            if !valid_custom_name(name) || is_builtin_plugin(name) { return .Err("Invalid plugin pack name `$name`") }
+            let dir = "${paths.config_dir}/plugins/$name"
+            if path_exists(dir) { return .Err("Plugin `$name` is already installed at `$dir`") }
+            try { std.sys.Fs.make_dir_all("${paths.config_dir}/plugins")? } catch { std.sys.IoError { .. } => return .Err("Cannot create plugins directory") }
+            let expanded_src = expand(paths, src)
+            if path_exists(expanded_src) {
+                if !copy_dir_recursive(expanded_src, dir) { return .Err("Failed to copy `$expanded_src` into `$dir`") }
+            } else {
+                let url = if src.starts_with("github:") { "https://github.com/${src[7..]}" } else { src.clone() }
+                let ok = try {
+                    let cmd = std.sys.command("git")
+                    std.sys.arg(mut cmd, "clone")
+                    std.sys.arg(mut cmd, "--depth")
+                    std.sys.arg(mut cmd, "1")
+                    std.sys.arg(mut cmd, url)
+                    std.sys.arg(mut cmd, dir)
+                    let res = std.sys.Process.run_status(cmd)?
+                    res.status is .Code { code: 0 }
+                } catch { std.sys.IoError { .. } => false }
+                if !ok { return .Err("`git clone` failed for `$src`") }
+            }
+            .Ok("Installed plugin pack `$name` at $dir (disabled by default).\nEnable it by hand with: kaiju plugin enable $name\n")
+        }
+        "remove" | "uninstall" => {
+            if words.len() < 3 { return .Err("Give a plugin name to remove") }
+            let name = words[2].lower()
+            if is_builtin_plugin(name) { return .Err("Cannot remove built-in plugin `$name`; use `kaiju plugin disable $name`") }
+            let dir = "${paths.config_dir}/plugins/$name"
+            if !path_exists(dir) { return .Err("Plugin `$name` is not installed") }
+            let _ = remove_dir_recursive(dir)
+            let updated = with_plugin_disabled(read_file(paths.config) ?? "", name)
+            let _ = write_config(paths, updated)
+            .Ok("Removed plugin pack `$name`\n")
+        }
+        _ => .Err("Unknown plugin subcommand `$sub`. Use: list, enable, disable, new, install, remove")
+    }
+}

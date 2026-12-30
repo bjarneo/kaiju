@@ -40,6 +40,17 @@ Per-window appearance (does not overwrite global config):
   toast <TEXT>
   reload
 
+Plugins, sessions, and UI overlays:
+  subscribe                                      Stream live JSON lifecycle events
+  picker [--title=TEXT] [ITEM...]                Open native fuzzy picker (label|note|value)
+  status-item --id=ID [--color=#HEX] [--bg=#HEX] [TEXT]
+  badge [--pane=ID] [--color=#HEX] [TEXT]        Set/clear per-pane corner badge
+  shader-var <0..7> <FLOAT>                      Set GLSL uniform iPlugin[0..1] value
+  session <save|restore|list|delete> [NAME]      Manage workspace session snapshots
+  agents                                         List active AI coding agent panes
+  broadcast [on|off|toggle]                      Control pane input broadcast mode
+  plugins                                        List built-in and community plugins
+
 Socket discovery:
   1. --socket=PATH
   2. $$KAIJU_SOCKET (set automatically inside Kaiju)
@@ -155,11 +166,17 @@ priv struct CtlRequest {
     title: str = ""
     value: str = ""
     text: str = ""
+    id: str = ""
+    color: str = ""
+    bg: str = ""
+    index: u64 = 0
+    float_val: f32 = 0.0
     cmd: Vec<str>
+    items: Vec<str>
 }
 
-priv fn ctl_err(msg: str) -> str { std.json.encode(CtlErr { ok: false, error: msg.clone() }) }
-priv fn ctl_ok(pane: u64, tab: u64, value: str) -> str { std.json.encode(CtlOk { ok: true, pane, tab, value: value.clone() }) }
+pub fn ctl_err(msg: str) -> str { std.json.encode(CtlErr { ok: false, error: msg.clone() }) }
+pub fn ctl_ok(pane: u64, tab: u64, value: str) -> str { std.json.encode(CtlOk { ok: true, pane, tab, value: value.clone() }) }
 
 priv fn parse_side(s: str) -> Option<Side> {
     match s {
@@ -179,6 +196,11 @@ priv fn decode_request(raw: [u8]) -> Result<CtlRequest, str> {
             let mut_fc = fc
             while mut_fc.next_elem()? is .Some(el) { cmd.push(el.as_str()?) }
         }
+        let items: Vec<str> = []
+        if cur.opt_field("items")? is .Some(fi) {
+            let mut_fi = fi
+            while mut_fi.next_elem()? is .Some(el) { items.push(el.as_str()?) }
+        }
         .Ok(CtlRequest {
             op: cur.str_or("op", "")?
             pane: cur.u64_or("pane", 0)?
@@ -194,7 +216,13 @@ priv fn decode_request(raw: [u8]) -> Result<CtlRequest, str> {
             title: cur.str_or("title", "")?
             value: cur.str_or("value", "")?
             text: cur.str_or("text", "")?
+            id: cur.str_or("id", "")?
+            color: cur.str_or("color", "")?
+            bg: cur.str_or("bg", "")?
+            index: cur.u64_or("index", 0)?
+            float_val: (cur.f64_or("float_val", 0.0)?).to_f32()
             cmd
+            items
         })
     } catch {
         std.json.Bad { .. } => .Err("Invalid JSON request")
@@ -203,16 +231,23 @@ priv fn decode_request(raw: [u8]) -> Result<CtlRequest, str> {
 
 // ---- Server side (inside a running Kaiju window) ----
 
-/// Handle one remote control request and reply immediately on its client socket.
+/// Handle one remote control request and reply immediately on its client socket (or keep open for subscribe/picker).
 pub fn App.ctl(mut a: App, req_id: u32, raw: [u8]) needs { Host, std.sys.Fs } {
-    let reply = match decode_request(raw) {
-        .Ok(req) => a.ctl_run(req)
-        .Err(msg) => ctl_err(msg)
+    match decode_request(raw) {
+        .Ok(req) => {
+            if req.op == "subscribe" { Sys.ctl_subscribe(req_id); return }
+            if req.op == "picker" {
+                if a.ctl_open_picker(req_id, req) { return }
+                Sys.ctl_reply(req_id, ctl_err("Picker requires at least one item"))
+                return
+            }
+            Sys.ctl_reply(req_id, a.ctl_run(req))
+        }
+        .Err(msg) => Sys.ctl_reply(req_id, ctl_err(msg))
     }
-    Sys.ctl_reply(req_id, reply)
 }
 
-priv fn App.pane_cwd(a: App, i: u64) -> str needs { Host } {
+pub fn App.pane_cwd(a: App, i: u64) -> str needs { Host } {
     let p = a.panes[i]
     let to: Vec<u8> = Vec.filled(4096, 0u8)
     let n = Sys.folder(p.pty, p.child, mut to)
@@ -220,7 +255,7 @@ priv fn App.pane_cwd(a: App, i: u64) -> str needs { Host } {
     p.term.folder.clone()
 }
 
-priv fn App.pane_fg(a: App, i: u64) -> str needs { Host } {
+pub fn App.pane_fg(a: App, i: u64) -> str needs { Host } {
     let p = a.panes[i]
     if p.ended || p.child <= 0 { return "" }
     let to: Vec<u8> = Vec.filled(256, 0u8)
@@ -239,7 +274,7 @@ priv fn App.resolve_pane(a: App, id: u64) -> Result<u64, str> {
     }
 }
 
-priv fn App.tab_of_pane(a: App, pane_id: u64) -> u64 {
+pub fn App.tab_of_pane(a: App, pane_id: u64) -> u64 {
     for t in 0..a.tabs.len() {
         if a.tabs[t].order.contains(pane_id) { return t + 1 }
     }
@@ -291,7 +326,120 @@ priv fn App.ctl_run(mut a: App, req: CtlRequest) -> str needs { Host, std.sys.Fs
             if a.gl_ready { a.reload() }
             ctl_ok(a.panes[a.at].id, a.tab + 1, "reloaded")
         }
+        "status-item" => a.ctl_status_item(req),
+        "badge" => a.ctl_badge(req),
+        "shader-var" => a.ctl_shader_var(req),
+        "session" => a.ctl_session(req),
+        "agents" => {
+            a.plugin_scan_agents(Sys.now())
+            std.json.encode(CtlAgents { ok: true, agents: a.plugins.agents.clone() })
+        }
+        "broadcast" => {
+            match req.value.lower() {
+                "on" | "true" | "1" => { if !a.plugins.broadcast_on { a.toggle_broadcast() } }
+                "off" | "false" | "0" => { if a.plugins.broadcast_on { a.toggle_broadcast() } }
+                "toggle" => a.toggle_broadcast()
+                "" => {}
+                _ => return ctl_err("Use `on`, `off`, or `toggle`")
+            }
+            ctl_ok(a.panes[a.at].id, a.tab + 1, if a.plugins.broadcast_on { "on" } else { "off" })
+        }
+        "plugins" => {
+            let list: Vec<CtlPluginItem> = []
+            for p in a.cfg.installed_plugins {
+                list.push(CtlPluginItem {
+                    name: p.name.clone(), builtin: p.builtin, enabled: p.enabled, version: p.version.clone()
+                    description: p.description.clone(), shaders: p.shaders.len(), layouts: p.layouts.len()
+                })
+            }
+            std.json.encode(CtlPlugins { ok: true, plugins: list })
+        }
         _ => ctl_err("Unknown ctl command `${req.op}`"),
+    }
+}
+
+priv fn App.ctl_open_picker(mut a: App, req_id: u32, req: CtlRequest) -> bool needs { Host, std.sys.Fs } {
+    if req.items.is_empty() { return false }
+    if a.plugins.picker_req_id != 0 {
+        Sys.ctl_reply(a.plugins.picker_req_id, ctl_err("replaced"))
+        a.plugins.picker_req_id = 0
+    }
+    if a.menu != .None { a.close_menu(false) }
+    a.items.clear()
+    for raw in req.items {
+        let parts = raw.split("|")
+        let label = parts[0].clone()
+        let note = if parts.len() >= 2 { parts[1].clone() } else { "" }
+        let val = if parts.len() >= 3 { parts[2].clone() } else { label.clone() }
+        a.items.push(Item { label, note, value: val })
+    }
+    a.plugins.picker_req_id = req_id
+    a.plugins.picker_title = if req.title.is_empty() { "Pick" } else { req.title.clone() }
+    a.menu = .Picker
+    a.query = ""
+    a.picked = 0
+    a.dirty = true
+    true
+}
+
+priv fn App.ctl_status_item(mut a: App, req: CtlRequest) -> str {
+    let id = if req.id.is_empty() { "default" } else { req.id.clone() }
+    a.plugins.pills.retain { p => p.id != id }
+    if !req.text.is_empty() {
+        let pill = StatusPill { id: id.clone(), text: req.text.clone() }
+        if !req.color.is_empty() { if parse_color(req.color) is .Some(rgb) { pill.fg = rgb; pill.has_fg = true } }
+        if !req.bg.is_empty() { if parse_color(req.bg) is .Some(rgb) { pill.bg = rgb; pill.has_bg = true } }
+        a.plugins.pills.push(move pill)
+    }
+    a.dirty = true
+    ctl_ok(a.panes[a.at].id, a.tab + 1, if req.text.is_empty() { "cleared" } else { req.text })
+}
+
+priv fn App.ctl_badge(mut a: App, req: CtlRequest) -> str {
+    let i = match a.resolve_pane(req.pane) { .Ok(i) => i, .Err(e) => return ctl_err(e) }
+    let pid = a.panes[i].id
+    a.plugins.badges.retain { b => b.pane_id != pid }
+    if !req.text.is_empty() {
+        let badge = PaneBadge { pane_id: pid, text: req.text.clone() }
+        if !req.color.is_empty() {
+            if parse_color(req.color) is .Some(rgb) { badge.bg = rgb; badge.fg = 0x121111; badge.has_colors = true }
+        }
+        a.plugins.badges.push(move badge)
+    }
+    a.dirty = true
+    ctl_ok(pid, a.tab_of_pane(pid), if req.text.is_empty() { "cleared" } else { req.text })
+}
+
+priv fn App.ctl_shader_var(mut a: App, req: CtlRequest) -> str {
+    if req.index >= 8 { return ctl_err("Index must be 0..7") }
+    a.r.plugin_vars[req.index] = req.float_val
+    if req.index == 3 { a.plugins.reactive_state.audio = req.float_val }
+    else if req.index >= 4 { a.plugins.reactive_state.custom[req.index - 4] = req.float_val }
+    a.dirty = true
+    ctl_ok(a.panes[a.at].id, a.tab + 1, "${req.index}=${req.float_val}")
+}
+
+priv fn App.ctl_session(mut a: App, req: CtlRequest) -> str needs { Host, std.sys.Fs } {
+    match req.value.lower() {
+        "save" => match a.session_save(req.text) {
+            .Ok(path) => ctl_ok(a.panes[a.at].id, a.tab + 1, path)
+            .Err(e) => ctl_err(e)
+        }
+        "restore" | "load" => match a.session_restore(req.text) {
+            .Ok(n) => ctl_ok(a.panes[a.at].id, a.tab + 1, n)
+            .Err(e) => ctl_err(e)
+        }
+        "delete" | "rm" => {
+            if req.text.is_empty() { return ctl_err("Give a session name to delete") }
+            if delete_session(a.paths, req.text) { ctl_ok(a.panes[a.at].id, a.tab + 1, "deleted") }
+            else { ctl_err("No saved session `${req.text}`") }
+        }
+        "list" | "" => {
+            let names: Vec<str> = []
+            for s in list_sessions(a.paths) { names.push("${s.name} (${s.tabs.len()} tabs)") }
+            ctl_ok(a.panes[a.at].id, a.tab + 1, if names.is_empty() { "No saved sessions." } else { std.text.join(names, "\n") })
+        }
+        _ => ctl_err("Use `session save|restore|list|delete [NAME]`")
     }
 }
 
@@ -661,7 +809,7 @@ pub fn ctl_command(args: [str], initial_socket: str) -> Result<str, str> needs {
         return .Ok(out)
     }
 
-    let req = CtlRequest { op: op.clone(), cmd: [] }
+    let req = CtlRequest { op: op.clone(), cmd: [], items: [] }
     let pos: Vec<str> = []
     let j: u64 = 0
     while j < sub.len() {
@@ -686,6 +834,9 @@ pub fn ctl_command(args: [str], initial_socket: str) -> Result<str, str> needs {
                 "cwd" => { req.cwd = v }
                 "layout" => { req.layout = v }
                 "title" => { req.title = v }
+                "id" => { req.id = v }
+                "color" | "fg" => { req.color = v }
+                "bg" => { req.bg = v }
                 _ => return .Err("Unknown option `--$k` for `kaiju ctl $op`"),
             }
         } else {
@@ -693,8 +844,14 @@ pub fn ctl_command(args: [str], initial_socket: str) -> Result<str, str> needs {
         }
     }
 
+    if op == "subscribe" {
+        let sock = resolve_socket(socket)?
+        let rc = Sys.ctl_stream(sock, "{\"op\":\"subscribe\"}")
+        return if rc == 0 { .Ok("") } else { .Err("Cannot connect to Kaiju socket `$sock`") }
+    }
+
     match op {
-        "ls" | "status" | "get-text" | "zoom" | "even" | "reload" | "close" => {}
+        "ls" | "status" | "get-text" | "zoom" | "even" | "reload" | "close" | "agents" | "plugins" => {}
         "new-tab" | "split" => {
             if req.cmd.is_empty() && !pos.is_empty() {
                 if op == "split" && pos.len() == 1 && (pos[0] == "right" || pos[0] == "down" || pos[0] == "auto") && req.direction.is_empty() {
@@ -714,6 +871,32 @@ pub fn ctl_command(args: [str], initial_socket: str) -> Result<str, str> needs {
         "layout" | "action" | "shader" | "background" | "opacity" => {
             if pos.is_empty() { return .Err("`kaiju ctl $op` needs a value") }
             req.value = pos[0].clone()
+        }
+        "broadcast" => {
+            if !pos.is_empty() { req.value = pos[0].clone() }
+        }
+        "session" => {
+            req.value = if pos.is_empty() { "list" } else { pos[0].clone() }
+            if pos.len() > 1 { req.text = pos[1].clone() }
+        }
+        "shader-var" => {
+            if pos.len() < 2 { return .Err("`kaiju ctl shader-var` needs <0..7> <FLOAT>") }
+            req.index = std.num.parse_u64(pos[0]) ?? return .Err("Index must be 0..7")
+            req.float_val = (std.num.parse_f64(pos[1]) ?? return .Err("Value must be a number")).to_f32()
+        }
+        "status-item" | "badge" => {
+            if !pos.is_empty() { req.text = std.text.join(pos, " ") }
+        }
+        "picker" => {
+            if pos.is_empty() {
+                for line in read_stdin_all().split("\n") {
+                    let t = line.trim()
+                    if !t.is_empty() { req.items.push(t.clone()) }
+                }
+            } else {
+                for p in pos { req.items.push(p.clone()) }
+            }
+            if req.items.is_empty() { return .Err("`kaiju ctl picker` needs items as arguments or stdin lines") }
         }
         "title" => {
             if pos.is_empty() && req.title.is_empty() { return .Err("`kaiju ctl title` needs text") }
@@ -768,6 +951,27 @@ priv fn format_human(op: str, resp: str) -> Result<str, str> {
                             out.push("\n    $pm pane ${p.id}  ${p.cols}x${p.rows}  ${p.cwd}$fg$st")
                         }
                     }
+                }
+                .Ok(out)
+            }
+            "agents" => {
+                let data = std.json.decode<CtlAgents>(resp)?
+                if data.agents.is_empty() { return .Ok("No active AI coding agents detected.") }
+                let out = ""
+                for ag in data.agents {
+                    if !out.is_empty() { out.push("\n") }
+                    out.push("pane ${ag.pane} (tab ${ag.tab})  ${ag.agent}  [${ag.status}]  ${ag.cwd}")
+                }
+                .Ok(out)
+            }
+            "plugins" => {
+                let data = std.json.decode<CtlPlugins>(resp)?
+                let out = ""
+                for p in data.plugins {
+                    if !out.is_empty() { out.push("\n") }
+                    let state = if p.enabled { "[on] " } else { "[off]" }
+                    let kind = if p.builtin { "builtin" } else { "pack" }
+                    out.push("$state ${p.name} ($kind)  ${p.description}")
                 }
                 .Ok(out)
             }

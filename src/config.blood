@@ -61,6 +61,13 @@ pub enum Action {
     Shaders
     NextShader(i64)
     ToggleShader
+    Palette
+    ToggleBroadcast
+    SessionSave
+    SessionMenu
+    AgentMenu
+    AgentJump
+    PluginCmd(str, str)
     Backgrounds
     NextBackground(i64)
     Transparent
@@ -331,6 +338,14 @@ pub struct Config {
     pub regexes: Vec<RegexRule>
     /// User-defined layout presets (`[layout:<name>]` or `~/.config/kaiju/layouts/*.conf`).
     pub layouts: Vec<Preset>
+    /// Explicitly enabled plugin names (opt-in by hand; empty by default).
+    pub plugins: Vec<str>
+    /// Per-plugin settings from `[plugin:<name>]` sections: `(plugin, key, value)`.
+    pub plugin_settings: Vec<(str, str, str)>
+    /// Safety / context-aware rules from `[context:<name>]` sections.
+    pub context_rules: Vec<ContextRule>
+    /// Discovered built-in and community plugins (populated by `load_config`).
+    pub installed_plugins: Vec<PluginMeta>
     pub env_set: Vec<(str, str)>
     pub env_unset: Vec<str>
     pub includes: Vec<str>
@@ -529,6 +544,11 @@ pub const EXAMPLE: str = "# Settings of Kaiju. Remove the # in front of a line t
 # cursor-trail = false
 # scroll-speed = 0.95
 
+# ---- Plugins (all opt-in by hand) ----
+# Built-ins: workspace, context, agent-monitor, palette, broadcast, reactive.
+# Community packs live in ~/.config/kaiju/plugins/<name>/.
+# plugin = none
+
 # ---- The rest ----
 # scrollback = 10000
 # copy-on-select = false
@@ -689,7 +709,8 @@ pub fn Config.new() -> Config {
     Config {
         fixed: [], fixed_dark: [], fixed_light: []
         keys: default_keys(), raw_keys: [], search_keys: default_search_keys(), mouse_keys: default_mouse_keys()
-        regexes: [], layouts: [], env_set: [], env_unset: [], includes: [], problems: []
+        regexes: [], layouts: [], plugins: [], plugin_settings: [], context_rules: [], installed_plugins: []
+        env_set: [], env_unset: [], includes: [], problems: []
     }
 }
 
@@ -710,6 +731,15 @@ pub fn parse_action(name: str) -> Option<Action> {
     if action_arg(name, "pipe-command-output:") is .Some(cmd) { return .Some(.PipeCommandOutput(cmd)) }
     if action_arg(name, "regex-launch:") is .Some(rn) { return .Some(.RegexLaunch(rn)) }
     if action_arg(name, "regex-copy:") is .Some(rn) { return .Some(.RegexCopy(rn)) }
+    if action_arg(name, "plugin:") is .Some(spec) {
+        let sep = spec.find(":") ?? return .None
+        if sep > 0 && sep + 1 < spec.len() {
+            let p = spec[..sep].clone()
+            let c = spec[sep + 1..].clone()
+            return .Some(.PluginCmd(p, c))
+        }
+        return .None
+    }
     if name.starts_with("tab-") {
         let n = std.num.parse_u64(name[4..]) ?? 0
         return if n > 0 { .Some(.Tab(n - 1)) } else { .None }
@@ -728,6 +758,10 @@ pub fn parse_action(name: str) -> Option<Action> {
         "zoom-pane" => .ZoomPane, "even-panes" => .EvenPanes
         "layouts" => .Layouts, "next-layout" => .NextLayout(1), "previous-layout" => .NextLayout(-1)
         "search" | "search-start" => .Search, "shaders" => .Shaders, "next-shader" => .NextShader(1), "previous-shader" => .NextShader(-1), "toggle-shader" => .ToggleShader
+        "palette" | "command-palette" => .Palette
+        "toggle-broadcast" | "broadcast" => .ToggleBroadcast
+        "session-save" => .SessionSave, "sessions" | "session-restore" | "workspace" => .SessionMenu
+        "agents" | "agent-monitor" => .AgentMenu, "agent-jump" => .AgentJump
         "backgrounds" => .Backgrounds, "next-background" => .NextBackground(1), "previous-background" => .NextBackground(-1)
         "transparent" => .Transparent, "more-opaque" => .Opacity(0.05), "less-opaque" => .Opacity(-0.05)
         "font-larger" | "font-increase" => .Zoom(1.0), "font-smaller" | "font-decrease" => .Zoom(-1.0), "font-reset" => .ZoomReset
@@ -968,7 +1002,7 @@ pub fn parse_mouse_binding(line: str) -> Option<MouseBinding> {
     .Some(MouseBinding { mods, button, clicks, action })
 }
 
-priv fn yes_no(v: str) -> Option<bool> { match v.lower() { "true" | "yes" | "on" => .Some(true), "false" | "no" | "off" => .Some(false), _ => .None } }
+pub fn yes_no(v: str) -> Option<bool> { match v.lower() { "true" | "yes" | "on" => .Some(true), "false" | "no" | "off" => .Some(false), _ => .None } }
 
 priv fn when(v: str) -> Option<When> { match v.lower() { "always" => .Some(.Always), "auto" => .Some(.Auto), "never" => .Some(.Never), _ => .None } }
 
@@ -1221,6 +1255,18 @@ pub fn Config.set_in(mut c: Config, section: str, key: str, v: str) -> bool {
         let lname = section[7..].trim()
         return c.set_layout_key(lname, key, v)
     }
+    if section.starts_with("plugin:") {
+        let pname = section[7..].trim()
+        if pname.is_empty() || key.is_empty() { return false }
+        c.plugin_settings.push((canonical_plugin_name(pname), key.clone(), v.clone()))
+        return true
+    }
+    if section.starts_with("context:") {
+        let cname = section[8..].trim()
+        if cname.is_empty() || key.is_empty() { return false }
+        upsert_ctx_rule(mut c.context_rules, cname, key, v)
+        return true
+    }
     if section == "colors-dark" || section == "colors-light" || section == "colors" {
         let dark = section != "colors-light"
         if section == "colors-dark" || section == "colors-light" { c.has_theme_pair = true }
@@ -1411,7 +1457,7 @@ pub fn Config.set(mut c: Config, key: str, v: str) -> bool {
     if dot < key.len() {
         let sec = key[..dot].clone()
         let sub = key[dot + 1..].clone()
-        if sec.starts_with("regex:") || sec.starts_with("layout:") || sec == "main" || sec == "bell" || sec == "desktop-notifications" || sec == "scrollback" || sec == "url" || sec == "cursor" || sec == "mouse" || sec == "touch" || sec == "csd" || sec == "security" || sec == "colors-dark" || sec == "colors-light" || sec == "colors" || sec == "environment" || sec == "tweak" {
+        if sec.starts_with("regex:") || sec.starts_with("layout:") || sec.starts_with("plugin:") || sec.starts_with("context:") || sec == "main" || sec == "bell" || sec == "desktop-notifications" || sec == "scrollback" || sec == "url" || sec == "cursor" || sec == "mouse" || sec == "touch" || sec == "csd" || sec == "security" || sec == "colors-dark" || sec == "colors-light" || sec == "colors" || sec == "environment" || sec == "tweak" {
             return c.set_in(sec, sub, v)
         }
     }
@@ -1587,6 +1633,25 @@ pub fn Config.set(mut c: Config, key: str, v: str) -> bool {
         "login-shell" => if yes_no(v) is .Some(b) { c.login_shell = b; true } else { false }
         "utmp-helper" => { c.utmp_helper = v.clone(); true }
         "include" => { if !v.is_empty() { c.includes.push(v.clone()); true } else { false } }
+        "plugin" => {
+            let p = canonical_plugin_name(v)
+            if p == "none" { c.plugins.clear(); return true }
+            if p.is_empty() { return false }
+            if !c.plugins.contains(p) { c.plugins.push(p) }
+            true
+        }
+        "plugins" => {
+            if v.trim().lower() == "none" { c.plugins.clear(); return true }
+            let any = false
+            for raw in v.replace(",", " ").split_whitespace() {
+                let p = canonical_plugin_name(raw)
+                if !p.is_empty() {
+                    if !c.plugins.contains(p) { c.plugins.push(p) }
+                    any = true
+                }
+            }
+            any
+        }
         "env" => {
             let at = v.find("=") ?? return false
             if at == 0 { return false }
@@ -1653,7 +1718,7 @@ pub fn Config.read(mut c: Config, text: str) {
     }
 }
 
-priv fn unquote(s: str) -> str { if s.len() >= 2 && s.starts_with("\"") && s.ends_with("\"") { s[1..s.len() - 1].clone() } else { s.clone() } }
+pub fn unquote(s: str) -> str { if s.len() >= 2 && s.starts_with("\"") && s.ends_with("\"") { s[1..s.len() - 1].clone() } else { s.clone() } }
 
 /// The text of a settings file after `key` gets a new value (in `[main]` / top-level). All other lines stay the same.
 pub fn with_setting(text: str, key: str, value: str) -> str {

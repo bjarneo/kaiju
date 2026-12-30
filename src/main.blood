@@ -10,6 +10,7 @@ Usage:
   kaiju ctl [--socket=PATH] [--json] <command> [options]
   kaiju shader [list | next | previous | NAME | new NAME [--shadertoy]]
   kaiju layout [list | next | previous | none | NAME | new NAME]
+  kaiju plugin [list | enable NAME | disable NAME | new NAME | install SRC | remove NAME]
   kaiju background [list | next | none | omarchy | FILE]
   kaiju opacity NUMBER
   kaiju set KEY VALUE
@@ -292,19 +293,20 @@ overflow = last
 # panes = 3
 "
 
-priv fn valid_custom_name(name: str) -> bool {
+pub fn valid_custom_name(name: str) -> bool {
     if name.is_empty() || name == "none" || name == "list" || name == "next" || name == "previous" || name == "new" { return false }
     if name.contains("/") || name.contains("\\") || name.contains("..") { return false }
     true
 }
 
 /// Do a command such as `kaiju shader next` or `kaiju layout new dev`. Return a message, or `.None` when the words are not a command.
-priv fn command(line: Line) -> Option<Result<str, str>> needs { std.sys.Fs, std.sys.Env } {
+priv fn command(line: Line) -> Option<Result<str, str>> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     if line.words.is_empty() { return .None }
     let paths = Paths.new(line.start.config)
     let cfg = load_config(paths, line.start)
     let verb = line.words[0].clone()
     let what = if line.words.len() > 1 { line.words[1].clone() } else { "list" }
+    if verb == "plugin" { return .Some(plugin_command(paths, cfg, line.words)) }
     if verb == "shader" && what == "new" {
         if line.words.len() < 3 { return .Some(.Err("Give a shader name, such as `kaiju shader new wave`")) }
         let name = line.words[2].clone()
@@ -420,7 +422,7 @@ priv fn find_ctl(args: [str]) -> Option<(str, u64)> {
     .None
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let args = std.os.args()
     // Auto-detect `kaijuclient` symlink or `kaiju client ...`.
     let is_client = provide { Sys } { Sys.is_client_name() }

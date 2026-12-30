@@ -54,6 +54,10 @@ pub struct Pane {
     pub used: u64 = 0
     /// The pointer that the program asked for.
     pub shape: str = ""
+    /// Last monotonic timestamp when PTY output arrived (used by agent-monitor/reactive).
+    pub last_output: f64 = 0.0
+    /// Monotonic timestamp of the latest OSC 133;C command-start marker.
+    pub cmd_started: f64 = 0.0
 }
 
 /// A place in the window that has no program yet.
@@ -74,9 +78,9 @@ pub struct Start {
 }
 
 @derive(Copy, Eq)
-priv enum Menu { None, Search, Hints, Unicode, Shaders, Backgrounds, Layouts, Help }
+pub enum Menu { None, Search, Hints, Unicode, Shaders, Backgrounds, Layouts, Help, Palette, Sessions, Agents, Picker }
 
-priv struct Item { label: str, note: str, value: str }
+pub struct Item { pub label: str, pub note: str, pub value: str }
 
 pub struct App {
     pub win_id: u32 = 1
@@ -159,9 +163,9 @@ pub struct App {
     touch_selecting: bool = false
     touch_scroll: f32 = 0.0
     // The menus, search, hints, unicode input.
-    menu: Menu = .None
-    items: Vec<Item>
-    query: str = ""
+    pub menu: Menu = .None
+    pub items: Vec<Item>
+    pub query: str = ""
     search_cursor: u64 = 0
     last_search: str = ""
     search_saved_view: u64 = 0
@@ -173,7 +177,7 @@ pub struct App {
     hint_mode: u8 = 0
     hint_launch: str = ""
     hint_show_uri: bool = false
-    picked: u64 = 0
+    pub picked: u64 = 0
     before: str = ""
     /// Per-window shader override (empty means follow global `cfg.shader`). Not saved or synced to other windows.
     pub shader_local: str = ""
@@ -193,6 +197,7 @@ pub struct App {
     pub gl_error: str = ""
     pub socket: str = ""
     pub code: i32 = 0
+    pub plugins: PluginState
 }
 
 /// The folders that Kaiju reads.
@@ -248,6 +253,30 @@ pub fn load_config(p: Paths, s: Start) -> Config needs { std.sys.Fs } {
             }
         }
     }
+    for (key, value) in s.settings { if !c.set(key, value) { c.problems.push("`--$key=$value` is not valid") } }
+    // Discover built-in + community plugin packs and integrate enabled pack assets (user overrides take priority).
+    c.installed_plugins = discover_plugins(p, c.plugins)
+    for pack in c.installed_plugins {
+        if !pack.enabled || pack.builtin { continue }
+        for path in pack.layouts {
+            if read_file(path) is .Some(text) {
+                let slash = path.rfind("/") ?? 0
+                let fname = path[slash + 1..].clone()
+                let dot = fname.rfind(".") ?? fname.len()
+                let lname = fname[..dot].clone()
+                if !lname.is_empty() { c.read_layout_file(lname, text) }
+            }
+        }
+        for r in pack.regexes {
+            let exists = false
+            for old in c.regexes { if old.name == r.name { exists = true; break } }
+            if !exists { c.regexes.push(r.clone()) }
+        }
+        for kb in pack.key_bindings {
+            if parse_binding(kb) is .Some(b) { add_default_plugin_binding(mut c, move b) }
+        }
+    }
+    // User `~/.config/kaiju/layouts/*.conf` always take priority over community plugin packs.
     for path in files_in("${p.config_dir}/layouts", [".conf", ".ini"]) {
         if read_file(path) is .Some(text) {
             let slash = path.rfind("/") ?? 0
@@ -257,12 +286,27 @@ pub fn load_config(p: Paths, s: Start) -> Config needs { std.sys.Fs } {
             if !lname.is_empty() { c.read_layout_file(lname, text) }
         }
     }
-    for (key, value) in s.settings { if !c.set(key, value) { c.problems.push("`--$key=$value` is not valid") } }
+    // Activate default keybindings ONLY for built-in plugins the user explicitly enabled by hand.
+    if c.plugin_enabled("palette") { add_default_plugin_binding(mut c, Binding { mods: CTRL | SHIFT, sym: 'p', action: .Palette, name: "palette" }) }
+    if c.plugin_enabled("broadcast") { add_default_plugin_binding(mut c, Binding { mods: CTRL | SHIFT, sym: 'i', action: .ToggleBroadcast, name: "toggle-broadcast" }) }
+    if c.plugin_enabled("workspace") {
+        add_default_plugin_binding(mut c, Binding { mods: CTRL | SHIFT | ALT, sym: 's', action: .SessionSave, name: "session-save" })
+        add_default_plugin_binding(mut c, Binding { mods: CTRL | SHIFT | ALT, sym: 'r', action: .SessionMenu, name: "sessions" })
+    }
+    if c.plugin_enabled("agent-monitor") {
+        add_default_plugin_binding(mut c, Binding { mods: CTRL | SHIFT, sym: 'a', action: .AgentMenu, name: "agents" })
+        add_default_plugin_binding(mut c, Binding { mods: CTRL | SHIFT | ALT, sym: 'a', action: .AgentJump, name: "agent-jump" })
+    }
     c.finalize_layouts()
     if c.layout != "none" && c.preset(c.layout) is .None {
         c.problems.push("`layout = ${c.layout}` is not a known layout")
     }
     c
+}
+
+priv fn add_default_plugin_binding(mut c: Config, move b: Binding) {
+    for old in c.keys { if old.mods == b.mods && old.sym == b.sym { return } }
+    c.keys.push(move b)
 }
 
 /// The colors of the theme, with dark/light theme pair support and user overrides.
@@ -292,6 +336,15 @@ pub fn load_theme_for(p: Paths, c: Config, dark: bool) -> Colors needs { std.sys
                 }
             }
         }
+    } else if theme_name.starts_with("plugin:") {
+        let rest = theme_name[7..].clone()
+        let slash = rest.find("/") ?? rest.len()
+        if slash < rest.len() {
+            let pack = rest[..slash].clone()
+            let tfile = rest[slash + 1..].clone()
+            let tpath = if tfile.ends_with(".conf") { "${p.config_dir}/plugins/$pack/themes/$tfile" } else { "${p.config_dir}/plugins/$pack/themes/$tfile.conf" }
+            if read_file(tpath) is .Some(text) { colors = read_theme(text); colors.accent = colors.list[1] }
+        }
     } else if theme_name != "kaiju" && !theme_name.is_empty() {
         if read_file(expand(p, theme_name)) is .Some(text) { colors = read_theme(text); colors.accent = colors.list[1] }
     }
@@ -305,10 +358,23 @@ pub fn load_theme_for(p: Paths, c: Config, dark: bool) -> Colors needs { std.sys
 
 pub fn expand(p: Paths, path: str) -> str { if path.starts_with("~/") { "${p.home}${path[1..]}" } else { path.clone() } }
 
-/// The built-in shaders, plus custom `.glsl`/`.frag` shaders in `~/.config/kaiju/shaders`.
-/// A custom file with the same name as a built-in shader replaces it cleanly.
+/// The built-in shaders, plus enabled community plugin pack shaders, plus custom `.glsl`/`.frag` shaders in `~/.config/kaiju/shaders`.
+/// A custom file with the same name as a built-in or plugin shader replaces it cleanly.
 pub fn load_looks(p: Paths, c: Config) -> Vec<Look> needs { std.sys.Fs } {
     let all = looks()
+    for pack in c.installed_plugins {
+        if !pack.enabled || pack.builtin { continue }
+        for path in pack.shaders {
+            if read_file(path) is .Some(code) {
+                let look = file_look(path, code)
+                let replaced = false
+                for i in 0..all.len() {
+                    if all[i].name == look.name { all[i] = look.clone(); replaced = true; break }
+                }
+                if !replaced { all.push(move look) }
+            }
+        }
+    }
     for path in files_in("${p.config_dir}/shaders", [".glsl", ".frag"]) {
         if read_file(path) is .Some(code) {
             let look = file_look(path, code)
@@ -390,7 +456,7 @@ pub fn file_look(path: str, code: str) -> Look {
     look
 }
 
-priv fn files_in(dir: str, ends: [str]) -> Vec<str> needs { std.sys.Fs } {
+pub fn files_in(dir: str, ends: [str]) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
     let list = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return out }
     for entry in list {
@@ -723,6 +789,7 @@ pub fn App.go_tab(mut a: App, t: u64) needs { Host } {
     a.tab_changed()
     a.tell_focus(a.focus)
     a.arrange()
+    if a.plugins.context { a.plugin_update_context(Sys.now()) }
 }
 
 pub fn App.go_pane(mut a: App, i: u64) needs { Host } {
@@ -732,6 +799,7 @@ pub fn App.go_pane(mut a: App, i: u64) needs { Host } {
     a.tabs[a.tab].focus = a.panes[i].id
     a.use_pane()
     a.tell_focus(a.focus)
+    if a.plugins.context { a.plugin_update_context(Sys.now()) }
 }
 
 priv fn App.pane_at(a: App, side: Side) -> Option<u64> {
@@ -782,6 +850,8 @@ pub fn App.drop_pane(mut a: App, i: u64) needs { Host, std.sys.Fs } {
     if had_keys { a.tab_changed(); a.tell_focus(a.focus) } else if a.at > i { a.at -= 1 }
     a.hover = .None
     a.grip = .None
+    a.plugins.badges.retain { b => b.pane_id != id }
+    a.emit_event("pane-close", id, t + 1, "", 0, 0)
     a.arrange()
 }
 
@@ -824,7 +894,7 @@ priv fn short_title(title: str) -> str {
     if at < colon && colon < space && colon + 1 < title.len() { title[colon + 1..].trim() } else { title.clone() }
 }
 
-priv fn short_path(p: Paths, path: str) -> str { if p.home.len() > 1 && path.starts_with(p.home) { "~${path[p.home.len()..]}" } else { path.clone() } }
+pub fn short_path(p: Paths, path: str) -> str { if p.home.len() > 1 && path.starts_with(p.home) { "~${path[p.home.len()..]}" } else { path.clone() } }
 
 pub fn App.show_title(a: App) needs { Host } {
     if a.cfg.locked_title || !a.start.title.is_empty() {
@@ -842,7 +912,18 @@ pub fn App.folder(a: App) -> str needs { Host } {
     tab.term.folder.clone()
 }
 
-priv fn App.send(mut a: App, bytes: [u8]) needs { Host } { a.send_to(a.at, bytes) }
+priv fn App.send(mut a: App, bytes: [u8]) needs { Host } {
+    if a.plugins.broadcast_on && a.tab < a.tabs.len() {
+        let ids = a.tabs[a.tab].order.clone()
+        for pid in ids {
+            if a.index(pid) is .Some(pi) {
+                if !a.panes[pi].ended { a.send_to(pi, bytes) }
+            }
+        }
+        return
+    }
+    a.send_to(a.at, bytes)
+}
 
 pub fn App.send_to(mut a: App, i: u64, bytes: [u8]) needs { Host } {
     if bytes.is_empty() { return }
@@ -863,6 +944,7 @@ priv fn App.typed(mut a: App) {
     let i = a.at
     if a.panes[i].term.view != 0 { a.panes[i].term.view = 0; a.dirty = true }
     if a.panes[i].select.on { a.panes[i].select.on = false; a.dirty = true }
+    a.plugin_note_activity(0.28)
 }
 
 priv fn App.tell_focus(mut a: App, on: bool) needs { Host } { if a.panes[a.at].term.modes.focus { a.send(if on { "\x1b[I" } else { "\x1b[O" }) } }
@@ -999,6 +1081,13 @@ pub fn App.act(mut a: App, action: Action) needs { Host, std.sys.Fs } {
             if a.use_shader(name) { a.shader_local = ""; a.save("shader", name); a.say(name) }
         }
         .ToggleShader => a.toggle_shader()
+        .Palette => a.open_menu(.Palette)
+        .ToggleBroadcast => a.toggle_broadcast()
+        .SessionSave => { let _ = a.session_save("default") }
+        .SessionMenu => a.open_menu(.Sessions)
+        .AgentMenu => a.open_menu(.Agents)
+        .AgentJump => a.agent_jump_next()
+        .PluginCmd(pack, cmd) => a.run_plugin_command(pack, cmd)
         .NextBackground(by) => {
             let list = a.backgrounds()
             let now: u64 = 0
@@ -1065,7 +1154,7 @@ pub fn save_setting(p: Paths, key: str, value: str) -> bool needs { std.sys.Fs }
 
 priv fn config_folder(p: Paths) -> str { p.config[..p.config.rfind("/") ?? 0].clone() }
 
-priv fn write_config(p: Paths, text: str) -> bool needs { std.sys.Fs } {
+pub fn write_config(p: Paths, text: str) -> bool needs { std.sys.Fs } {
     try {
         std.sys.Fs.make_dir_all(config_folder(p))?
         let bytes: [u8] = text
@@ -1139,6 +1228,7 @@ pub fn App.use_shader(mut a: App, name: str) -> bool needs { Host } {
         }
         a.began = Sys.now()
         a.last_change = a.began
+        if !a.panes.is_empty() { a.emit_event("shader-changed", a.panes[a.at].id, a.tab + 1, name, 0, 0) }
         return true
     }
     a.say("There is no shader `$name`")
@@ -1352,6 +1442,9 @@ priv fn App.open_menu(mut a: App, m: Menu) needs { Host, std.sys.Fs } {
             a.preview()
         }
         .Help => { a.items = key_list(a.cfg.keys) }
+        .Palette => { a.items = a.palette_items() }
+        .Sessions => { a.items = a.session_menu_items() }
+        .Agents => { a.items = a.agent_menu_items() }
         _ => {}
     }
     a.dirty = true
@@ -1407,7 +1500,7 @@ priv fn App.preview(mut a: App) needs { Host, std.sys.Fs } {
 
 priv fn App.restore_tab(mut a: App) { if a.saved is .Some(tab) { a.tabs[a.tab] = tab.clone() } }
 
-priv fn App.close_menu(mut a: App, keep: bool) needs { Host, std.sys.Fs } { a.close_menu_ex(keep, false) }
+pub fn App.close_menu(mut a: App, keep: bool) needs { Host, std.sys.Fs } { a.close_menu_ex(keep, false) }
 
 priv fn App.close_menu_ex(mut a: App, keep: bool, local_only: bool) needs { Host, std.sys.Fs } {
     let menu = a.menu
@@ -1437,8 +1530,43 @@ priv fn App.close_menu_ex(mut a: App, keep: bool, local_only: bool) needs { Host
         }
     }
     if menu == .Backgrounds { if keep { a.save("background-image", value) } else { a.use_background(before) } }
+    if menu == .Picker {
+        let req_id = a.plugins.picker_req_id
+        a.plugins.picker_req_id = 0
+        if req_id != 0 {
+            if keep && a.picked < a.items.len() { Sys.ctl_reply(req_id, ctl_ok(a.panes[a.at].id, a.tab + 1, value)) }
+            else { Sys.ctl_reply(req_id, ctl_err("cancelled")) }
+        }
+    }
+    let picked_idx = a.picked
     a.menu = .None
     a.dirty = true
+    if menu == .Palette && keep { a.exec_palette(picked_idx); return }
+    if menu == .Sessions && keep {
+        if value.starts_with("save:") {
+            let _ = a.session_save(value[5..])
+        } else if value.starts_with("restore:") {
+            match a.session_restore(value[8..]) { .Ok(_) => {}, .Err(e) => a.say(e) }
+        } else if value.starts_with("project:") {
+            let dir = value[8..].clone()
+            let layout_name = a.cfg.plugin_opt("workspace", "project-layout", "main")
+            let slash = dir.rfind("/") ?? 0
+            let title = dir[slash + 1..].clone()
+            let empty_cmd: Vec<str> = []
+            match a.open_tab_custom(dir, layout_name, title, empty_cmd) { .Ok(_) => a.say("project: $title"), .Err(e) => a.say(e) }
+        }
+        return
+    }
+    if menu == .Agents && keep && !value.is_empty() {
+        let pid = std.num.parse_u64(value) ?? 0
+        if pid > 0 {
+            let t = a.tab_of_pane(pid)
+            if t > 0 && t - 1 != a.tab { a.go_tab(t - 1) }
+            a.show_all()
+            if a.index(pid) is .Some(i) { a.go_pane(i) }
+        }
+        return
+    }
     if menu != .Layouts { return }
     let fits = a.has_room(a.tabs[a.tab])
     if !keep || !fits { a.restore_tab() }
@@ -1616,6 +1744,18 @@ priv fn App.draw_ui(mut a: App) needs { Host } {
     let colors = a.colors()
     let line = line_width(a.scale)
 
+    // Safety context-aware border (when `context` plugin matched a rule like prod/root/ssh).
+    if a.plugins.context_has_border {
+        let m = std.num.max(line * 2, 3)
+        a.r.frame(Area { x: 0, y: 0, w: l.sw, h: l.sh }, m, a.plugins.context_border)
+    }
+
+    // Broadcast guard border when pane broadcast is active (even in single-pane tabs).
+    if a.plugins.broadcast_on && !a.is_split() {
+        let m = std.num.max(line * 2, 3)
+        a.r.frame(Area { x: 0, y: 0, w: l.sw, h: l.sh }, m, 0xff5533)
+    }
+
     // Red margins fallback when BEL urgency fired on a compositor without xdg-activation.
     if a.urgent_margin {
         let m = std.num.max(line * 2, 4)
@@ -1673,6 +1813,12 @@ priv fn App.draw_ui(mut a: App) needs { Host } {
             let _ = a.r.label(px + ((n + 2) * c.w).to_i64(), text_y, title, if on { colors.fg } else { mix_rgb(colors.bg, colors.fg, 0.55) }, false, cells.saturating_sub(n + 3))
         }
     }
+
+    // Plugin status pills (right-aligned in the tab bar when shown, or compact top-right floating pills otherwise).
+    let drew_pills = a.draw_status_pills(colors, line)
+
+    // Per-pane corner badges (from `ctl badge`, `context`, and `agent-monitor`).
+    a.draw_pane_badges(colors, drew_pills)
 
     // Scrollback position indicator for scrolled panes.
     if a.cfg.scrollback_indicator_pos != 0 {
@@ -1786,7 +1932,8 @@ priv fn App.draw_frames(mut a: App, colors: Colors, line: u64) needs { Host } {
     let dim = mix_rgb(colors.bg, colors.fg, 0.24)
     for k in 0..a.views.len() {
         let i = a.views[k].at
-        a.r.frame(a.views[k].l.area, line, if i == a.at { colors.accent } else if a.panes[i].bell { colors.list[3] } else { dim })
+        let col = if a.plugins.broadcast_on { 0xff5533 } else if i == a.at { if a.plugins.context_has_border { a.plugins.context_border } else { colors.accent } } else if a.panes[i].bell { colors.list[3] } else { dim }
+        a.r.frame(a.views[k].l.area, if a.plugins.broadcast_on { std.num.max(line * 2, 2) } else { line }, col)
     }
     for k in 0..a.holes.len() {
         let area = a.holes[k].l.area
@@ -1829,6 +1976,87 @@ priv fn App.panel_colored(mut a: App, l: Layout, col: u64, row: u64, cols: u64, 
     a.r.box(x, y - air, w, h, bg, 255)
 }
 
+priv fn App.draw_status_pills(mut a: App, colors: Colors, line: u64) -> bool needs { Host } {
+    let pills: Vec<StatusPill> = []
+    if a.plugins.broadcast_on {
+        pills.push(StatusPill { id: "_bc", text: "BROADCAST", fg: 0x121111, bg: 0xff5533, has_fg: true, has_bg: true })
+    }
+    if !a.plugins.context_badge.is_empty() {
+        pills.push(StatusPill { id: "_ctx", text: a.plugins.context_badge.clone(), fg: 0x121111, bg: a.plugins.context_badge_bg, has_fg: true, has_bg: true })
+    }
+    if a.plugins.agent_monitor && !a.plugins.agents.is_empty() {
+        let work: u64 = 0
+        let wait: u64 = 0
+        for ag in a.plugins.agents {
+            if ag.status == "working" { work += 1 } else if ag.status == "waiting" { wait += 1 }
+        }
+        let lbl = if wait > 0 && work > 0 { "AI ${work}⚡ ${wait}?" }
+            else if wait > 0 { "AI ${wait}? input" }
+            else if work > 0 { "AI ${work}⚡" }
+            else { "AI ${a.plugins.agents.len()}" }
+        let bg = if wait > 0 { colors.list[3] } else { colors.list[6] }
+        pills.push(StatusPill { id: "_ai", text: lbl, fg: 0x121111, bg, has_fg: true, has_bg: true })
+    }
+    for p in a.plugins.pills { pills.push(p.clone()) }
+    if pills.is_empty() { return false }
+    let l = a.l
+    let c = a.r.fonts.cell
+    let right_x = (l.x + l.cols * c.w).to_i64()
+    let py = if l.bar_h > 0 { l.bar_y.to_i64() + ((l.bar_h.saturating_sub(line + c.h)) / 2).to_i64() } else { l.y.to_i64() }
+    let cursor_x = right_x
+    let k = pills.len()
+    while k > 0 {
+        k -= 1
+        let p = pills[k]
+        let cells = text_cells(p.text) + 2
+        let pw = (cells * c.w).to_i64()
+        cursor_x -= pw
+        if cursor_x < l.x.to_i64() { break }
+        let bg = if p.has_bg { p.bg } else { mix_rgb(colors.bg, colors.fg, 0.14) }
+        let fg = if p.has_fg { p.fg } else { colors.fg }
+        a.r.box(cursor_x, py, pw.to_u64(), c.h, bg, 235)
+        let _ = a.r.label(cursor_x + c.w.to_i64(), py, p.text, fg, true, cells.saturating_sub(2))
+        cursor_x -= c.w.to_i64()
+    }
+    true
+}
+
+priv fn App.draw_pane_badges(mut a: App, colors: Colors, drew_top_pills: bool) needs { Host } {
+    if a.plugins.badges.is_empty() && a.plugins.agents.is_empty() { return }
+    let c = a.r.fonts.cell
+    for k in 0..a.views.len() {
+        let pid = a.views[k].id
+        let pl = a.views[k].l
+        let text = ""
+        let bg = colors.accent
+        let fg: u32 = 0x121111
+        for b in a.plugins.badges {
+            if b.pane_id == pid {
+                text = b.text.clone()
+                if b.has_colors { bg = b.bg; fg = b.fg }
+                break
+            }
+        }
+        if text.is_empty() && a.plugins.agent_monitor {
+            for ag in a.plugins.agents {
+                if ag.pane == pid {
+                    text = match ag.status { "working" => "${ag.agent} ⚡", "waiting" => "${ag.agent} ?", "done" => "${ag.agent} ✓", _ => ag.agent.clone() }
+                    bg = if ag.status == "waiting" { colors.list[3] } else if ag.status == "working" { colors.list[6] } else { colors.list[2] }
+                    break
+                }
+            }
+        }
+        if text.is_empty() { continue }
+        let bw = std.num.min(text_cells(text) + 2, pl.cols)
+        if bw < 3 { continue }
+        let bx = (pl.x + pl.cols.saturating_sub(bw) * c.w).to_i64()
+        let shift_down = drew_top_pills && a.l.bar_h == 0 && pl.y <= a.l.y + c.h && pl.rows > 2
+        let by = (pl.y + (if shift_down { c.h + c.h / 4 } else { 0 })).to_i64()
+        a.r.box(bx, by, bw * c.w, c.h, bg, 225)
+        let _ = a.r.label(bx + c.w.to_i64(), by, text, fg, true, bw.saturating_sub(2))
+    }
+}
+
 priv fn App.draw_list(mut a: App, colors: Colors) needs { Host } {
     let l = a.l
     let c = a.r.fonts.cell
@@ -1846,7 +2074,16 @@ priv fn App.draw_list(mut a: App, colors: Colors) needs { Host } {
     a.panel(l, col, row, width, shown + 2, colors)
     let at = a.panel_at(l, col, row)
     let muted = mix_rgb(colors.bg, colors.fg, 0.50)
-    let title = match a.menu { .Shaders => "Shader (shift+enter: this window)", .Backgrounds => "Background", .Layouts => "Layout", _ => "Keys" }
+    let title = match a.menu {
+        .Shaders => "Shader (shift+enter: this window)"
+        .Backgrounds => "Background"
+        .Layouts => "Layout"
+        .Palette => "Command Palette"
+        .Sessions => "Sessions & Projects"
+        .Agents => "AI Coding Agents"
+        .Picker => a.plugins.picker_title.clone()
+        _ => "Keys"
+    }
     let head = if a.query.is_empty() { title.clone() } else { a.query.clone() }
     let _ = a.r.label(at.0, at.1, head, if a.query.is_empty() { colors.accent } else { colors.fg }, true, width - 2)
     if !a.query.is_empty() { a.r.box(at.0 + (text_cells(head) * c.w).to_i64(), at.1, std.num.max(c.w / 6, 1), c.h, colors.accent, 255) }
@@ -2308,7 +2545,7 @@ priv fn App.key(mut a: App, k: Key, code: u32) needs { Host, std.sys.Fs } {
         }
         if found is .Some(i) {
             let alone = !a.is_split() && (a.cfg.keys[i].action is .FocusPane(_) || a.cfg.keys[i].action is .GrowPane(_))
-            let menu_only = a.menu != .None && !(a.cfg.keys[i].name == "shaders" || a.cfg.keys[i].name == "layouts" || a.cfg.keys[i].name == "backgrounds" || a.cfg.keys[i].name == "search" || a.cfg.keys[i].name == "help")
+            let menu_only = a.menu != .None && !(a.cfg.keys[i].name == "shaders" || a.cfg.keys[i].name == "layouts" || a.cfg.keys[i].name == "backgrounds" || a.cfg.keys[i].name == "search" || a.cfg.keys[i].name == "help" || a.cfg.keys[i].name == "palette" || a.cfg.keys[i].name == "sessions" || a.cfg.keys[i].name == "agents")
             if !menu_only && !alone {
                 if k.action == 1 { a.swallow.push(code) }
                 if a.cfg.keys[i].action is .Copy && !a.panes[a.at].select.on { return }
@@ -2380,6 +2617,7 @@ pub fn App.event(mut a: App, e: Event) needs { Host, std.sys.Fs } {
             if a.focus && a.urgent_margin { a.urgent_margin = false }
             if !a.focus { a.swallow.clear() }
             a.tell_focus(a.focus)
+            if !a.panes.is_empty() { a.emit_event("focus-changed", a.panes[a.at].id, a.tab + 1, if a.focus { "focused" } else { "unfocused" }, 0, 0) }
             a.dirty = true
         }
         EV_KEY => a.key(Key { sym: e.b, plain: e.c, us: e.d, mods: e.mods, action: e.a, text: std.text.from_utf8_lossy(text) }, e.extra)
@@ -2463,6 +2701,8 @@ pub fn App.reload(mut a: App) needs { Host, std.sys.Fs } {
     if changed || old.trail != a.cfg.trail { if !a.use_shader(name) { if a.r.look >= a.r.looks.len() { let _ = a.use_shader("none") } } }
     Sys.watch("${a.paths.config_dir}/shaders")
     Sys.watch("${a.paths.config_dir}/layouts")
+    Sys.watch("${a.paths.config_dir}/plugins")
+    a.plugins_sync()
     if a.cfg.opacity != old.opacity { a.see_through = false }
     let background = a.cfg.background.clone()
     a.use_background(background)
@@ -2473,7 +2713,7 @@ pub fn App.reload(mut a: App) needs { Host, std.sys.Fs } {
 
 // ---- Desktop Notifications (OSC 9, 777, 99, Bell) ----
 
-priv fn App.spawn_notification(mut a: App, pane_idx: u64, req: NotifyReq) needs { Host } {
+pub fn App.spawn_notification(mut a: App, pane_idx: u64, req: NotifyReq) needs { Host } {
     if req.kind == "close" {
         for idx in 0..a.notifies.len() {
             if a.notifies[idx].osc_id == req.id {
@@ -2586,11 +2826,22 @@ priv fn App.handle_notify_out(mut a: App, local_id: u32, exited: bool, line: str
 /// Do what the program of a pane asked for.
 priv fn App.answer(mut a: App, i: u64) needs { Host } {
     let events = std.mem.take(mut a.panes[i].term.events)
+    let pid = a.panes[i].id
+    let tab_idx = a.tab_of_pane(pid)
     for event in events {
         match event {
-            .Title(_) => { if i == a.at { a.show_title() }; if a.l.bar_h > 0 { a.dirty = true } }
+            .Title(t) => {
+                if i == a.at { a.show_title() }
+                if a.l.bar_h > 0 { a.dirty = true }
+                a.emit_event("title-changed", pid, tab_idx, t, 0, 0)
+                if a.plugins.context && i == a.at { a.plugin_update_context(Sys.now()) }
+            }
             .IconTitle(_) => {}
-            .Folder(_) => { if a.l.bar_h > 0 { a.dirty = true } }
+            .Folder(f) => {
+                if a.l.bar_h > 0 { a.dirty = true }
+                a.emit_event("cwd-changed", pid, tab_idx, f, 0, 0)
+                if a.plugins.context && i == a.at { a.plugin_update_context(Sys.now()) }
+            }
             .Bell => {
                 if i != a.at { a.panes[i].bell = true; a.dirty = true }
                 if a.cfg.bell_system { Sys.system_bell() }
@@ -2604,6 +2855,16 @@ priv fn App.answer(mut a: App, i: u64) needs { Host } {
                 if !a.cfg.bell_command.is_empty() && (!a.focus || a.cfg.bell_command_focused) {
                     let _ = Sys.launch(pack_argv(split_argv(a.cfg.bell_command)).view_of(), a.folder())
                 }
+                a.emit_event("bell", pid, tab_idx, a.panes[i].term.title, 0, 0)
+            }
+            .CommandStart => {
+                a.panes[i].cmd_started = Sys.now()
+                a.emit_event("command-start", pid, tab_idx, a.panes[i].term.folder, 0, 0)
+            }
+            .CommandEnd(code) => {
+                let dur: u64 = if a.panes[i].cmd_started > 0.0 { std.f64.max((Sys.now() - a.panes[i].cmd_started) * 1000.0, 0.0).to_u64() } else { 0 }
+                a.panes[i].cmd_started = 0.0
+                a.emit_event("command-end", pid, tab_idx, a.panes[i].term.folder, code, dur)
             }
             .Flash => { a.flash_until = Sys.now() + 0.16; a.dirty = true }
             .Copy { text, primary } => if a.cfg.osc52 & 1 != 0 { Sys.copy(text, primary) }
@@ -2647,6 +2908,10 @@ pub fn App.pull(mut a: App, i: u64, mut buffer: Vec<u8>) -> u64 needs { Host, st
         if now > top { a.panes[i].term.scroll_view((now - top).to_i64()) }
     }
     if a.panes[i].term.modes.sync && !was { a.panes[i].synced = Sys.now() }
+    if a.plugins.agent_monitor || a.plugins.reactive {
+        a.panes[i].last_output = Sys.now()
+        if a.plugins.reactive { a.plugin_note_activity(std.f32.min(n.to_f32() / 16384.0, 0.35)) }
+    }
     if !a.panes[i].term.events.is_empty() || !a.panes[i].term.reply.is_empty() { a.answer(i) }
     if a.panes[i].shown { a.dirty = true }
     n
@@ -2757,6 +3022,7 @@ pub fn App.next_wake(a: App, now: f64) -> f64 needs { Host } {
         let half = std.f64.max(a.cfg.cursor_blink_rate.to_f64() / 2000.0, 0.05)
         wake = std.f64.min(wake, now + half)
     }
+    wake = std.f64.min(wake, a.plugins_next_wake(now))
     wake
 }
 
@@ -2777,6 +3043,7 @@ pub fn App.tick(mut a: App, now: f64) needs { Host, std.sys.Fs } {
         a.drag_at = now + 0.03
         a.dirty = true
     }
+    a.plugins_tick(now)
 }
 
 priv fn App.finish_gl(mut a: App) needs { Host, std.sys.Fs } {
@@ -2804,7 +3071,7 @@ priv fn App.finish_gl(mut a: App) needs { Host, std.sys.Fs } {
     a.show_title()
     a.set_pointer()
     if a.start.config.is_empty() && read_file(a.paths.config) is .None { let _ = write_config(a.paths, EXAMPLE) }
-    for dir in [config_folder(a.paths), "${a.paths.config_dir}/shaders", "${a.paths.config_dir}/layouts", a.paths.omarchy.clone(), "${a.paths.home}/.config/fontconfig"] { Sys.watch(dir) }
+    for dir in [config_folder(a.paths), "${a.paths.config_dir}/shaders", "${a.paths.config_dir}/layouts", "${a.paths.config_dir}/plugins", a.paths.omarchy.clone(), "${a.paths.home}/.config/fontconfig"] { Sys.watch(dir) }
     a.dirty = true
 }
 
@@ -2943,8 +3210,9 @@ pub fn open_hosted_window(move start: Start, client_env: Vec<str>, dark: bool) -
         win_id, start, cfg, theme, color_dark: dark, paths, r: renderer
         panes: [], tabs: [], views: [], holes: [], edges: [], swallow: [], items: [], hints: [], notifies: [], client_env: client_env.clone()
         w: w.to_u64(), h: h.to_u64(), scale, dpi, screen_w: sw.to_u64(), screen_h: sh.to_u64(), state_bits: st
-        gl_ready: true, began: Sys.now()
+        gl_ready: true, began: Sys.now(), plugins: PluginState.new()
     }
+    a.plugins_sync()
     a.add_tab()
     let c = a.r.fonts.cell
     let main = a.tabs[0].focus
@@ -3043,8 +3311,9 @@ pub fn start_app(move start: Start, shot: Option<Shot>) -> Result<u8, str> needs
         panes: [], tabs: [], views: [], holes: [], edges: [], swallow: [], items: [], hints: [], notifies: [], client_env: []
         w: w.to_u64(), h: h.to_u64(), scale, dpi, screen_w: sw.to_u64(), screen_h: sh.to_u64()
         state_bits: if is_shot && cfg.csd_preferred == 1 { WIN_CSD } else { st }
-        focus: is_shot, gl_ready: is_shot, socket, began: Sys.now()
+        focus: is_shot, gl_ready: is_shot, socket, began: Sys.now(), plugins: PluginState.new()
     }
+    a.plugins_sync()
     if early_pty >= 0 {
         a.add_tab()
         let c = a.r.fonts.cell
@@ -3067,6 +3336,9 @@ pub fn start_app(move start: Start, shot: Option<Shot>) -> Result<u8, str> needs
         return a.take(s)
     }
     a.run()
+    if a.plugins.workspace && a.cfg.plugin_opt_bool("workspace", "auto-save", false) && !a.panes.is_empty() {
+        let _ = a.session_save("last")
+    }
     for pane in a.panes { Sys.hangup(pane.child) }
     Sys.close()
     if !a.gl_error.is_empty() { return .Err(a.gl_error) }

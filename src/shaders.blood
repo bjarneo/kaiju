@@ -74,6 +74,7 @@ uniform vec3 iPalette[16];
 uniform float iOpacity;
 uniform vec4 iPower;          // the glow, the curve, the lines and the noise that the user wants
 uniform int iLinear;          // 1 when gamma-correct linear blending is active
+uniform vec4 iPlugin[2];      // live reactive plugin uniforms: [0]=(cpu, mem, activity, audio), [1]=(custom 4..7)
 out vec4 result;
 
 const float TAU = 6.2831853;
@@ -684,7 +685,7 @@ vec4 look(vec2 at) {
         }
         far += mix(pink, blue, uv.x) * exp(-abs(uv.y - horizon) * 26.0) * 0.12;
         // The scene is weak behind the text.
-        far *= mix(0.65, 1.0, iFocus) * exp(-light(texture(iGlow, uv).rgb) * 6.0);
+        far *= mix(0.65, 1.0, iFocus) * exp(-light(texture(iGlow, uv).rgb) * 6.0) * (1.0 + iPlugin[0].x * 0.45 + iPlugin[0].z * 0.35 + iPlugin[0].w * 0.55);
     }
 
     vec4 b = back(uv);
@@ -734,7 +735,7 @@ vec4 look(vec2 at) {
             float shape = smoothstep(1.1, 0.2, length(fract(at / iUnit / 6.0) * 6.0 - 1.5 - 3.0 * vec2(random(star + 1.0), random(star + 2.0))));
             sky += shape * 0.32 * (0.55 + 0.45 * sin(iTime * (0.7 + random(star + 5.0) * 2.0) + random(star) * 60.0)) * smoothstep(0.05, 0.6, uv.y);
         }
-        sky *= mix(0.70, 1.0, iFocus) * exp(-light(texture(iGlow, uv).rgb) * 3.0);
+        sky *= mix(0.70, 1.0, iFocus) * exp(-light(texture(iGlow, uv).rgb) * 3.0) * (1.0 + iPlugin[0].x * 0.50 + iPlugin[0].z * 0.30 + iPlugin[0].w * 0.65);
     }
     vec3 color = f.rgb + (b.rgb + sky) * (1.0 - f.a) + glow(uv) * 0.30;
     // Noise hides the steps between dark colors.
@@ -875,8 +876,9 @@ vec4 look(vec2 at) {
         sparks += ember_layer(px + vec2(83.0, 29.0), 12.0, 1.55, 3.0) * 0.34;
         // Subtle hearth warmth rising from the bottom edge.
         float hearth = pow(clamp(1.0 - uv.y * 1.45, 0.0, 1.0), 2.4) * (0.85 + 0.15 * noise(vec2(px.x * 0.03, iTime * 0.5)));
-        vec3 base_glow = vec3(0.16, 0.036, 0.007) * hearth;
-        sparks = (sparks * (0.35 + 0.65 * rise) + base_glow) * clear * mix(0.55, 1.0, iFocus);
+        float heat = 1.0 + iPlugin[0].x * 0.95 + iPlugin[0].z * 0.45 + iPlugin[0].w * 0.70;
+        vec3 base_glow = vec3(0.16, 0.036, 0.007) * hearth * heat;
+        sparks = (sparks * (0.35 + 0.65 * rise) * (1.0 + iPlugin[0].x * 0.55 + iPlugin[0].z * 0.40) + base_glow) * clear * mix(0.55, 1.0, iFocus);
     }
     vec3 color = f.rgb + (b.rgb + sparks * iOpacity) * (1.0 - f.a);
     color += glow(uv) * vec3(1.18, 0.74, 0.44) * 0.38 + wide(uv) * vec3(1.0, 0.45, 0.14) * 0.24;
@@ -914,7 +916,7 @@ vec4 look(vec2 at) {
         flakes += snow_layer(px + vec2(41.0, 19.0), 21.0, 0.48, 0.16, 2.0) * 0.42;
         flakes += snow_layer(px + vec2(73.0, 53.0), 13.0, 0.30, 0.10, 3.0) * 0.24;
         vec3 frost = vec3(0.010, 0.018, 0.032) + vec3(0.020, 0.032, 0.055) * pow(uv.y, 2.2);
-        sky = (vec3(0.84, 0.92, 1.0) * flakes * dry + frost) * mix(0.60, 1.0, iFocus);
+        sky = (vec3(0.84, 0.92, 1.0) * flakes * (1.0 + iPlugin[0].z * 0.35 + iPlugin[0].w * 0.45) * dry + frost) * mix(0.60, 1.0, iFocus);
     }
     vec3 color = f.rgb + (b.rgb + sky * iOpacity) * (1.0 - f.a);
     color += glow(uv) * vec3(0.76, 0.89, 1.0) * 0.26;
@@ -962,7 +964,7 @@ vec4 look(vec2 at) {
         vec3 stars = star_layer(px, 28.0, vec2(-0.08, 0.03), 0.89, 1.0) * 0.92;
         stars += star_layer(px + vec2(51.0, 17.0), 18.0, vec2(-0.04, 0.015), 0.91, 2.0) * 0.62;
         stars += star_layer(px + vec2(93.0, 41.0), 11.0, vec2(-0.015, 0.006), 0.93, 3.0) * 0.40;
-        cosmos = (nebula + stars) * open * mix(0.60, 1.0, iFocus);
+        cosmos = (nebula * (1.0 + iPlugin[0].y * 0.45 + iPlugin[0].w * 0.60) + stars * (1.0 + iPlugin[0].z * 0.40)) * open * mix(0.60, 1.0, iFocus);
     }
     vec3 color = f.rgb + (b.rgb + cosmos * iOpacity) * (1.0 - f.a);
     color += glow(uv) * 0.30;
@@ -1003,7 +1005,7 @@ vec4 look(vec2 at) {
         vec3 glint = mix(vec3(0.32, 0.82, 0.92), iPalette[6], 0.22);
         float clear = exp(-light(texture(iGlow, uv).rgb) * 4.5);
         aquatic = mix(deep, shallow, smoothstep(0.0, 1.0, uv.y) * 0.65);
-        aquatic += glint * web * (0.14 + 0.14 * uv.y) * clear * mix(0.55, 1.0, iFocus);
+        aquatic += glint * web * (0.14 + 0.14 * uv.y) * (1.0 + iPlugin[0].x * 0.35 + iPlugin[0].z * 0.50 + iPlugin[0].w * 0.55) * clear * mix(0.55, 1.0, iFocus);
     }
     vec3 color = f.rgb + (b.rgb + aquatic * iOpacity) * (1.0 - f.a);
     color += glow(uv) * vec3(0.68, 0.94, 1.0) * 0.30;
@@ -1195,8 +1197,9 @@ vec4 look(vec2 at) {
 
         float clear = exp(-light(texture(iGlow, uv).rgb) * 5.0);
         vec3 cyan = mix(vec3(0.08, 0.88, 0.98), iPalette[6], 0.35);
-        vec3 grid_col = mix(cyan, iAccent, clamp(ring * 1.4 + sweep * 0.35, 0.0, 1.0));
-        float strength = (0.095 + sweep + ring * 0.60) * hex_line + ring * 0.09 + sweep * 0.028;
+        float react = iPlugin[0].x * 0.40 + iPlugin[0].z * 0.50 + iPlugin[0].w * 0.55;
+        vec3 grid_col = mix(cyan, iAccent, clamp(ring * 1.4 + sweep * 0.35 + iPlugin[0].x * 0.45, 0.0, 1.0));
+        float strength = (0.095 + sweep + ring * 0.60 + react * 0.35) * hex_line + ring * 0.09 + sweep * 0.028 + iPlugin[0].z * 0.02;
         color += grid_col * strength * clear * mix(0.55, 1.0, iFocus) * (1.0 - f.a) * iOpacity;
     }
 

@@ -214,8 +214,19 @@ pub fn Term.osc(mut t: Term, d: [u8]) {
             let slot = t.grid.line(t.cur.y)
             match rest[0] {
                 'A' => { t.grid.info[slot].flags |= PROMPT }
-                'C' => { t.grid.info[slot].flags = (t.grid.info[slot].flags & (OUTPUT_END ^ 0xff)) | OUTPUT }
-                'D' => { t.grid.info[slot].flags |= OUTPUT_END }
+                'C' => {
+                    t.grid.info[slot].flags = (t.grid.info[slot].flags & (OUTPUT_END ^ 0xff)) | OUTPUT
+                    t.events.push(.CommandStart)
+                }
+                'D' => {
+                    t.grid.info[slot].flags |= OUTPUT_END
+                    let exit_code: i32 = -1
+                    if rest.len() >= 3 && rest[1] == ';' {
+                        let (c_part, _) = cut(rest[2..])
+                        if number(c_part) is .Some(n) { exit_code = n.to_i32() }
+                    }
+                    t.events.push(.CommandEnd(exit_code))
+                }
                 _ => {}
             }
         }

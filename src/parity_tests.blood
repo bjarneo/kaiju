@@ -570,3 +570,128 @@ test "built-in shaders include all 19 effects plus none last" {
         assert found
     }
 }
+
+test "plugins are opt-in by default and activate keybindings only when enabled by hand" {
+    provide { std.sys.MemFs } {
+        let paths = Paths { config: "/mem/config", config_dir: "/mem", omarchy: "/mem/no-omarchy", home: "/mem", system_configs: [] }
+        let empty_set: Vec<(str, str)> = []
+        let cfg_off = load_config(paths, Start { args: std.bytes.Bytes.new(), settings: move empty_set })
+        assert cfg_off.plugins.is_empty()
+        for b in cfg_off.keys {
+            assert !(b.action is .Palette) && !(b.action is .ToggleBroadcast) && !(b.action is .SessionMenu) && !(b.action is .AgentMenu)
+        }
+        // Enable built-ins by hand (including aliases)
+        let txt: [u8] = "plugin = session\nplugin = safety\nplugins = agents, palette, broadcast, reactive\n[plugin:reactive]\nintensity = 1.5\n[context:staging]\nmatch-title = staging\nshader = blueprint\nbadge = STG\nborder = #ffaa00\n"
+        std.sys.Fs.make_dir_all("/mem")?
+        std.sys.Fs.write("/mem/config", txt.to_vec())?
+        let empty_set2: Vec<(str, str)> = []
+        let cfg_on = load_config(paths, Start { args: std.bytes.Bytes.new(), settings: move empty_set2 })
+        assert cfg_on.problems.is_empty()
+        assert cfg_on.plugin_enabled("workspace") && cfg_on.plugin_enabled("context") && cfg_on.plugin_enabled("agent-monitor")
+        assert cfg_on.plugin_enabled("palette") && cfg_on.plugin_enabled("broadcast") && cfg_on.plugin_enabled("reactive")
+        assert cfg_on.plugin_opt("reactive", "intensity", "1.0") == "1.5"
+        assert cfg_on.context_rules.len() == 1 && cfg_on.context_rules[0].badge == "STG" && cfg_on.context_rules[0].border == 0xffaa00
+        let has_pal = false
+        let has_bc = false
+        let has_sess = false
+        let has_ag = false
+        for b in cfg_on.keys {
+            if b.action is .Palette { has_pal = true }
+            if b.action is .ToggleBroadcast { has_bc = true }
+            if b.action is .SessionMenu { has_sess = true }
+            if b.action is .AgentMenu { has_ag = true }
+        }
+        assert has_pal && has_bc && has_sess && has_ag
+    }
+}
+
+test "community plugin pack discovery, opt-in gating, and user overrides" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/mem/plugins/ocean/shaders")?
+        std.sys.Fs.make_dir_all("/mem/plugins/ocean/layouts")?
+        std.sys.Fs.make_dir_all("/mem/shaders")?
+        let manifest: [u8] = "name = ocean\ndescription = Ocean pack\nversion = 0.2.0\n[hooks]\nbell = ./bell.sh\n[commands]\nping = ./ping.sh\n[regex:ticket]\nregex = JIRA-[0-9]+\nlaunch = echo $${match}\n"
+        let sh_code: [u8] = "// @kaiju note: Ocean Pack Shader\nvec4 look(vec2 at) { return scene(at / iResolution); }\n"
+        let lay_code: [u8] = "note = Ocean 3-pane\nsplits = cols(*60, 40: rows(50, 50))\n"
+        std.sys.Fs.write("/mem/plugins/ocean/plugin.conf", manifest.to_vec())?
+        std.sys.Fs.write("/mem/plugins/ocean/shaders/deep.glsl", sh_code.to_vec())?
+        std.sys.Fs.write("/mem/plugins/ocean/layouts/reef.conf", lay_code.to_vec())?
+        let paths = Paths { config: "/mem/config", config_dir: "/mem", omarchy: "/mem/no-omarchy", home: "/mem", system_configs: [] }
+
+        // Disabled by default: assets must NOT load until enabled.
+        let e1: Vec<(str, str)> = []
+        let c_dis = load_config(paths, Start { args: std.bytes.Bytes.new(), settings: move e1 })
+        assert c_dis.preset("reef") is .None
+        let l_dis = load_looks(paths, c_dis)
+        let deep_dis = false
+        for l in l_dis { if l.name == "deep" { deep_dis = true } }
+        assert !deep_dis
+
+        // Enable `ocean` by hand: assets load cleanly.
+        let cfg_text = with_plugin_enabled("[layout:custom]\nsizes = 50 50\n", "ocean")
+        assert cfg_text.contains("plugin = ocean")
+        let cfg_bytes: [u8] = cfg_text
+        std.sys.Fs.write("/mem/config", cfg_bytes.to_vec())?
+        let e2: Vec<(str, str)> = []
+        let c_en = load_config(paths, Start { args: std.bytes.Bytes.new(), settings: move e2 })
+        assert c_en.preset("reef") is .Some(_)
+        assert c_en.regexes.len() == 1 && c_en.regexes[0].name == "ticket"
+        let l_en = load_looks(paths, c_en)
+        let deep_note = ""
+        for l in l_en { if l.name == "deep" { deep_note = l.note.clone() } }
+        assert deep_note == "Ocean Pack Shader"
+
+        // User override in ~/.config/kaiju/shaders/ takes priority over community pack.
+        let user_sh: [u8] = "// @kaiju note: User Override\nvec4 look(vec2 at) { return scene(at / iResolution); }\n"
+        std.sys.Fs.write("/mem/shaders/deep.glsl", user_sh.to_vec())?
+        let l_ov = load_looks(paths, c_en)
+        let deep_ov = ""
+        for l in l_ov { if l.name == "deep" { deep_ov = l.note.clone() } }
+        assert deep_ov == "User Override"
+
+        // Disable helper cleanly removes plugin line.
+        let dis_text = with_plugin_disabled(cfg_text, "ocean")
+        assert !dis_text.contains("plugin = ocean") && dis_text.contains("[layout:custom]")
+    }
+}
+
+test "plugin helpers: agent monitor, reactive proc parsers, session json, osc 133 events, plugin action" {
+    // AI agent detection and waiting screen heuristics
+    let names = ["claude", "codex", "aider"]
+    assert detect_agent_name(names, "claude", "") == "claude"
+    assert detect_agent_name(names, "/usr/bin/codex", "") == "codex"
+    assert detect_agent_name(names, "node", "Claude Code - terminal") == "claude"
+    assert detect_agent_name(names, "vim", "README.md") == ""
+    assert screen_looks_waiting("Allow Edit on src/app.blood? (y/n)")
+    assert screen_looks_waiting("❯ ")
+    assert !screen_looks_waiting("Compiling crate kaiju v0.6.2...")
+
+    // Reactive /proc/stat and /proc/meminfo parsers
+    let .Some((tot, idle)) = parse_proc_stat("cpu  100 20 30 800 50 0 0 0\ncpu0 50 10 15 400 25\n") else { assert false; return }
+    assert tot == 1000 && idle == 850
+    let .Some(mem) = parse_proc_meminfo("MemTotal:       16000000 kB\nMemFree:         2000000 kB\nMemAvailable:    4000000 kB\n") else { assert false; return }
+    assert std.f32.abs(mem - 0.75) < 0.01
+
+    // Session snapshot JSON roundtrip
+    let snap = SessionSnap {
+        name: "work", shader: "cyber", saved_at: 12345
+        tabs: [SessionTabSnap { layout: "main", title: "code", active: true, panes: [SessionPaneSnap { cwd: "/tmp", title: "sh", fg: "zsh" }] }]
+    }
+    let encoded = std.json.encode(snap)
+    let decoded = try { std.json.decode<SessionSnap>(encoded)? } catch { std.json.Bad { .. } => { assert false; return } }
+    assert decoded.name == "work" && decoded.shader == "cyber" && decoded.tabs.len() == 1 && decoded.tabs[0].panes[0].cwd == "/tmp"
+
+    // Plugin command action parsing
+    if parse_action("plugin:ocean:ping") is .Some(.PluginCmd(p, c)) { assert p == "ocean" && c == "ping" } else { assert false }
+
+    // OSC 133;C and 133;D;exit_code TermEvent emission
+    let t = Term.new(80, 24, 100)
+    t.feed_str("\x1b]133;C\x1b\\hello\r\n\x1b]133;D;42\x1b\\")
+    let saw_start = false
+    let saw_end: i32 = -99
+    for ev in t.events {
+        if ev is .CommandStart { saw_start = true }
+        if ev is .CommandEnd(c) { saw_end = c }
+    }
+    assert saw_start && saw_end == 42
+}

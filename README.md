@@ -7,7 +7,7 @@
   </a>
 </h1>
 
-Kaiju is a fast Linux Wayland terminal written in Blood, with 19 shaders, transparent glass, split panes, tabs with kanji numbers, a shared server/client daemon, keyboard-driven URL and regex hints, modal scrollback search, client-side decorations, full `OSC 99` desktop notifications, and Omarchy theme integration.
+Kaiju is a fast Linux Wayland terminal written in Blood, with 19 shaders, an opt-in plugin system & community packs, transparent glass, split panes, tabs with kanji numbers, a shared server/client daemon, keyboard-driven URL and regex hints, modal scrollback search, client-side decorations, full `OSC 99` desktop notifications, and Omarchy theme integration.
 
 **Linux only.** Kaiju needs a Wayland desktop. It does not run on macOS, Windows or X11.
 
@@ -52,6 +52,8 @@ Kaiju starts without a shader. To choose one, press `ctrl+shift+s`. You can also
 kaiju shader kaiju
 kaiju shader new wave      # create ~/.config/kaiju/shaders/wave.glsl
 kaiju layout new ide       # create ~/.config/kaiju/layouts/ide.conf
+kaiju plugin list          # list opt-in built-in plugins & community packs
+kaiju plugin enable palette
 kaiju background next
 kaiju opacity 0.8
 ```

@@ -24,12 +24,14 @@ typedef struct {
     char *out;
     size_t out_len, out_at;
     bool dispatched;
+    bool subscribed;
 } CtlClient;
 
 static int listen_fd = -1;
 static char ctl_path[108];
 static CtlClient *clients[CTL_MAX_CLIENTS];
 static uint32_t next_req_id = 1;
+static uint32_t sub_count = 0;
 
 static uint8_t *call_resp;
 static size_t call_resp_len;
@@ -48,6 +50,7 @@ size_t kj_ctl_dir(uint8_t *to, size_t room) {
 
 static void drop_client(CtlClient *c) {
     if (!c) return;
+    if (c->subscribed && sub_count > 0) sub_count--;
     if (c->fd >= 0) {
         kj_unwatch_fd(c->fd);
         close(c->fd);
@@ -56,6 +59,13 @@ static void drop_client(CtlClient *c) {
     free(c->in);
     free(c->out);
     free(c);
+}
+
+static void on_sub_read(int fd, void *data) {
+    CtlClient *c = data;
+    char tmp[256];
+    ssize_t n = read(fd, tmp, sizeof tmp);
+    if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) drop_client(c);
 }
 
 static void on_client_write(int fd, void *data) {
@@ -215,6 +225,90 @@ void kj_ctl_reply(uint32_t req_id, const uint8_t *data, size_t len) {
     drop_client(c);
 }
 
+// Keep an open client connection in streaming event subscriber mode.
+void kj_ctl_subscribe(uint32_t req_id) {
+    CtlClient *c = NULL;
+    for (int i = 0; i < CTL_MAX_CLIENTS; i++) {
+        if (clients[i] && clients[i]->req_id == req_id) { c = clients[i]; break; }
+    }
+    if (!c) return;
+    const char *ack = "{\"ok\":true,\"subscribed\":true}\n";
+    ssize_t n = send(c->fd, ack, strlen(ack), MSG_NOSIGNAL | MSG_DONTWAIT);
+    if (n < 0 && errno != EAGAIN && errno != EINTR) { drop_client(c); return; }
+    c->subscribed = true;
+    sub_count++;
+    kj_watch_fd(c->fd, on_sub_read, c);
+}
+
+uint32_t kj_ctl_subscribers(void) { return sub_count; }
+
+// Non-blockingly push one JSON event line to every subscribed client. Never stalls the terminal.
+void kj_ctl_emit(const uint8_t *data, size_t len) {
+    if (sub_count == 0 || !data || len == 0) return;
+    char stack_buf[2048];
+    char *line = len + 1 <= sizeof stack_buf ? stack_buf : malloc(len + 1);
+    if (!line) return;
+    memcpy(line, data, len);
+    line[len] = '\n';
+    size_t total = len + 1;
+    for (int i = 0; i < CTL_MAX_CLIENTS; i++) {
+        CtlClient *c = clients[i];
+        if (!c || !c->subscribed) continue;
+        size_t sent = 0;
+        bool failed = false;
+        while (sent < total) {
+            ssize_t n = send(c->fd, line + sent, total - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
+            if (n > 0) { sent += (size_t)n; continue; }
+            if (n < 0 && errno == EINTR) continue;
+            failed = true;
+            break;
+        }
+        if (failed) drop_client(c);
+    }
+    if (line != stack_buf) free(line);
+}
+
+// Client side: subscribe and stream newline-delimited JSON events to stdout until closed.
+int32_t kj_ctl_stream(const uint8_t *path, size_t path_len, const uint8_t *req, size_t req_len) {
+    struct sockaddr_un addr = {0};
+    addr.sun_family = AF_UNIX;
+    if (path_len == 0 || path_len >= sizeof addr.sun_path) return -1;
+    memcpy(addr.sun_path, path, path_len);
+    addr.sun_path[path_len] = 0;
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    if (connect(fd, (struct sockaddr *)&addr, sizeof addr) < 0) { close(fd); return -1; }
+    size_t sent = 0;
+    while (sent < req_len) {
+        ssize_t n = send(fd, req + sent, req_len - sent, MSG_NOSIGNAL);
+        if (n > 0) { sent += (size_t)n; continue; }
+        if (n < 0 && errno == EINTR) continue;
+        close(fd);
+        return -1;
+    }
+    char nl = '\n';
+    if (send(fd, &nl, 1, MSG_NOSIGNAL) < 0) { close(fd); return -1; }
+    char buf[4096];
+    while (true) {
+        ssize_t n = read(fd, buf, sizeof buf);
+        if (n > 0) {
+            size_t off = 0;
+            while (off < (size_t)n) {
+                ssize_t w = write(STDOUT_FILENO, buf + off, (size_t)n - off);
+                if (w > 0) { off += (size_t)w; continue; }
+                if (w < 0 && errno == EINTR) continue;
+                close(fd);
+                return 0;
+            }
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        break;
+    }
+    close(fd);
+    return 0;
+}
+
 void kj_ctl_stop(void) {
     for (int i = 0; i < CTL_MAX_CLIENTS; i++) if (clients[i]) drop_client(clients[i]);
     if (listen_fd >= 0) {
@@ -241,9 +335,10 @@ int64_t kj_ctl_call(const uint8_t *path, size_t path_len, const uint8_t *req, si
 
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
-    struct timeval tv = {.tv_sec = 5, .tv_usec = 0};
+    struct timeval tv = {.tv_sec = 60, .tv_usec = 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    struct timeval stv = {.tv_sec = 5, .tv_usec = 0};
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof stv);
     if (connect(fd, (struct sockaddr *)&addr, sizeof addr) < 0) {
         close(fd);
         return -1;
