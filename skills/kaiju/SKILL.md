@@ -1,55 +1,46 @@
 ---
 name: kaiju
 description: >-
-  Control running Kaiju Wayland terminal windows, tabs, split panes, layouts,
-  shaders, backgrounds, and text via `kaiju ctl`, or script workspaces in Blood
-  or shell, or edit Kaiju configuration and custom shaders. Use when the user
-  asks to open or split Kaiju panes, apply a layout, send commands to a pane,
-  read terminal output from Kaiju, switch shaders/backgrounds/opacity, write a
-  Kaiju workspace script, or configure `~/.config/kaiju/config`.
+  Control the Kaiju terminal with `kaiju ctl`: open tabs and split panes, use
+  layouts, send commands, read output, wait for events, show menus, badges and
+  status text, save sessions, and change shaders, backgrounds and opacity. Also
+  use this skill to turn on or write Kaiju plugins, to write shaders and
+  layouts, and to change `~/.config/kaiju/config`.
 ---
 
-# Kaiju Terminal Control & Scripting
+# Kaiju
 
-Kaiju is a Linux Wayland terminal emulator written in Blood. Every running
-window exposes a local owner-only (`0600`) Unix domain socket at
-`$XDG_RUNTIME_DIR/kaiju/kaiju-<pid>.sock` and exports `KAIJU_SOCKET` and
-`KAIJU_PANE` to every program it launches.
+Kaiju is a terminal for Linux with Wayland. This skill describes version 0.7.
 
-## Targeting a Window
+Each window listens on a private Unix socket. Kaiju sets `KAIJU_SOCKET` and `KAIJU_PANE` for each program that it starts. `kaiju ctl` uses the first of these windows:
 
-`kaiju ctl` resolves the target socket in this order:
+1. The window of `--socket=PATH`
+2. The window of `$KAIJU_SOCKET`
+3. The newest window in `$XDG_RUNTIME_DIR/kaiju/`
 
-1. Explicit `--socket=PATH`
-2. `$KAIJU_SOCKET` (automatically set inside any Kaiju pane)
-3. The most recent live socket in `$XDG_RUNTIME_DIR/kaiju/`
-
-When operating from **outside** Kaiju, list running windows first so you target
-the right window explicitly:
+If you work outside Kaiju, list the windows first and name the socket:
 
 ```sh
 kaiju ctl --json windows
 kaiju ctl --socket=/run/user/1000/kaiju/kaiju-12345.sock --json ls
 ```
 
-Always pass `--json` when parsing results programmatically.
+- `--json` gives the answer as JSON. Use it when you parse the answer.
+- The exit code is 0, or 2 with a message when the command fails.
 
-## Command Reference
-
-### Inspect State & Read Output
+## Read
 
 ```sh
-kaiju ctl --json windows                         # List all live Kaiju windows
-kaiju ctl --json status                          # Active shader, opacity, layout, tab, pane, socket
-kaiju ctl --json ls                              # All tabs and panes (id, cwd, title, foreground, cols/rows)
-kaiju ctl get-text                               # Visible screen text of focused pane
-kaiju ctl get-text --pane=2 --lines=80           # Last 80 lines of pane 2
-kaiju ctl get-text --pane=2 --all                # Full scrollback + screen of pane 2
+kaiju ctl --json status                   # shader, opacity, layout, tab, pane, title
+kaiju ctl --json ls                       # all tabs and panes: id, cwd, title, foreground, cols, rows, ended, status
+kaiju ctl get-text --pane=2               # the screen of pane 2
+kaiju ctl get-text --pane=2 --lines=80    # the last 80 lines
+kaiju ctl get-text --pane=2 --all         # the screen and the scrollback
 ```
 
-### Manage Tabs, Panes & Layouts
+`foreground` is empty while the first program of the pane is in front. For a shell, this means that the shell waits for a command.
 
-`new-tab` and `split` return the new pane ID (`{"ok":true,"pane":2,"tab":1,"value":"2"}` with `--json`, or just the ID without `--json`).
+## Tabs and panes
 
 ```sh
 kaiju ctl new-tab [--cwd=DIR] [--layout=NAME] [--title=TEXT] [-- CMD...]
@@ -63,116 +54,171 @@ kaiju ctl zoom
 kaiju ctl even
 ```
 
-Built-in layout names: `even`, `main`, `main-right`, `golden`, `focus`,
-`wide-centre`, `thirds`, `stacked`, `grid`.
+- `new-tab` and `split` print the ID of the new pane. With `--json`, the ID is in `pane`.
+- `new-tab` and `split` move the focus to the new pane. To give the focus back to the user, run `kaiju ctl focus --pane=$KAIJU_PANE`.
+- A split ends the layout of the tab. To keep a layout, use `kaiju ctl layout NAME --fill`.
+- The layouts are `even`, `main`, `main-right`, `golden`, `focus`, `wide-centre`, `thirds`, `stacked`, `grid`, and the layouts of the user. `kaiju layout list` shows all of them.
 
-### Send Input & Trigger Actions
-
-```sh
-kaiju ctl send --pane=2 --enter "make test"      # Type text and press Enter
-kaiju ctl send --pane=2 "\x03"                   # Send Ctrl+C (unescapes \n, \r, \t, \xNN)
-kaiju ctl send --pane=2 --raw "literal \n text"  # Send bytes without unescaping
-printf 'echo hi\n' | kaiju ctl send --pane=2     # Read payload from stdin when no text args
-kaiju ctl action <NAME>                          # Trigger any keybinding action (clear, fullscreen, copy, ...)
-```
-
-### Per-Window vs. Global Appearance
-
-- **Per-window (live, does not edit `~/.config/kaiju/config`, persists across config reloads):**
-  ```sh
-  kaiju ctl shader <NAME|none|toggle|next|previous>
-  kaiju ctl background <none|omarchy|FILE|next|previous>
-  kaiju ctl opacity <0.0..1.0|toggle>
-  kaiju ctl title [--pane=ID] "My Window"
-  kaiju ctl toast "Build finished"
-  kaiju ctl reload
-  ```
-- **Global (updates `~/.config/kaiju/config`; all open windows follow):**
-  ```sh
-  kaiju shader <list|next|previous|NAME>
-  kaiju background <list|next|none|omarchy|FILE>
-  kaiju opacity <0.0..1.0>
-  kaiju set <KEY> <VALUE>
-  ```
-
-Built-in shaders: `kaiju`, `phosphor`, `matrix`, `trinitron`, `plasma`, `vhs`,
-`hologram`, `neon`, `aurora`, `rain`, `paper`, `ember`, `snow`, `starfield`,
-`water`, `amber`, `gameboy`, `blueprint`, `cyber`, `none`.
-
-## Common Agent Workflows
-
-### 1. Run a Command in a Side Pane and Read Its Output
+## Send keys
 
 ```sh
-PANE=$(kaiju ctl split --direction=right --cwd="$PWD" -- sh)
-kaiju ctl send --pane="$PANE" --enter "make test"
-# Poll until finished, then inspect output:
-kaiju ctl get-text --pane="$PANE" --lines=60
+kaiju ctl send --pane=2 --enter "make test"      # type the text and press Enter
+kaiju ctl send --pane=2 '\x03'                   # ctrl+c
+kaiju ctl send --pane=2 --raw 'literal \n text'  # do not change \n, \r, \t and \xNN
+printf 'echo hi\n' | kaiju ctl send --pane=2     # read standard input
+kaiju ctl action fullscreen                      # run an action of the settings
 ```
 
-### 2. Script a Workspace in Blood (`blood run`)
+## Run a command in a side pane and read its output
 
-Scripts can invoke `kaiju ctl --json` using Blood's `std.sys.Process` and
-`std.json.Cursor` (or speak newline-delimited JSON directly over
-`$KAIJU_SOCKET`):
-
-```blood
-namespace workspace
-
-fn ctl(args: [str]) -> str needs { std.sys.Process } fails { std.sys.IoError } {
-    let cmd = std.sys.command("kaiju")
-    std.sys.arg(mut cmd, "ctl")
-    std.sys.arg(mut cmd, "--json")
-    for a in args { std.sys.arg(mut cmd, a) }
-    let out = std.sys.Process.run_status(cmd)?
-    std.text.from_utf8_lossy(out.stdout)
-}
-
-pub fn main() -> u8 needs { std.sys.Host } {
-    try {
-        let tab = ctl(["new-tab", "--layout=main", "--title=dev", "--", "nvim"])?
-        let pane = std.json.Cursor.new(tab).u64_or("pane", 0)?
-        let _ = ctl(["split", "--pane=$pane", "--direction=right"])?
-        let _ = ctl(["toast", "Workspace ready"])?
-        0
-    } catch {
-        std.sys.IoError { .. } => 1,
-        std.json.Bad { .. } => 2,
-    }
-}
+```sh
+pane=$(kaiju ctl split --direction=right --cwd="$PWD")
+kaiju ctl focus --pane="$KAIJU_PANE"
+kaiju ctl send --pane="$pane" --enter "make test; echo finished-\$?"
+until kaiju ctl get-text --pane="$pane" --lines=20 | grep -q '^finished-[0-9]'; do sleep 1; done
+kaiju ctl get-text --pane="$pane" --lines=60
 ```
 
-### 3. Direct Unix Socket Protocol
+## Events
 
-Any language can connect to `$KAIJU_SOCKET` and exchange one newline-terminated
-JSON object per connection:
+`kaiju ctl subscribe` stays open and prints one line of JSON for each event:
 
-- Request fields: `op` (required), plus optional `pane`, `tab`, `lines`, `all`,
-  `fill`, `enter`, `raw`, `direction`, `cwd`, `layout`, `title`, `value`,
-  `text`, `cmd` (`[string]`).
-- Response always includes `"ok": true|false` (and `"error"` on failure).
+```json
+{"event":"bell","pane":2,"tab":1,"value":"~/site","code":0,"duration_ms":0}
+```
 
-## Configuration, Server Mode & Custom Shaders
+The events are `command-start`, `command-end`, `title-changed`, `cwd-changed`, `bell`, `focus-changed`, `pane-close`, `shader-changed` and `broadcast-changed`. `command-end` has the exit code in `code` and the time in `duration_ms`. `command-start` and `command-end` need a shell that sends `OSC 133`.
 
-- Config file: `~/.config/kaiju/config` (flat `key = value` or INI `[sections]` like `[colors-dark]`, `[colors-light]`, `[csd]`, `[url]`, `[bell]`, `[desktop-notifications]`, `[regex:<name>]`, `[key-bindings]`, `[search-bindings]`, `[mouse-bindings]`, `[environment]`; supports `include = PATH` / `-OPTIONAL_PATH` and live-reloads on save).
-- Validate config without launching a window: `kaiju -C` (or `kaiju --check-config`, exits `0` on valid config or `230` on errors).
-- One-off setting overrides: `kaiju -o bell.visual=yes -o opacity=0.9` (supports `section.key=value`).
-- Server / client daemon mode: start one shared process with `kaiju --server[=PATH|FD]` and spawn instant windows with `kaiju client` (or `kaijuclient`, supporting `-N`/`--no-wait`, `-E`/`--client-environment`, `-D`, `-T`, `-a`, `-o`).
-- Custom layouts: define `[layout:<name>]` in `~/.config/kaiju/config` or create `~/.config/kaiju/layouts/<name>.conf` (or run `kaiju layout new <name>`). Supports both nested `splits = cols(*65, 35: rows(60, 40))` trees and proportional `direction`/`sizes`/`order`/`overflow`/`panes`. Hot-reloads on save and works in `ctrl+shift+l`, `kaiju layout <name>`, `kaiju --layout=<name>`, and `kaiju ctl layout <name>`.
-- Custom shaders: drop `.glsl` or `.frag` files into `~/.config/kaiju/shaders/` (or run `kaiju shader new <name> [--shadertoy]`). Supports both Ghostty/Shadertoy `mainImage(out vec4, in vec2)` and native Kaiju `vec4 look(vec2 at)`, optional `// @kaiju note/fps/curve/tube/glow/wide/fade/glyphs` header directives, `iPlugin[2]` reactive uniforms, built-in overrides, and live hot-reload on save.
-- Plugins & community packs: opt-in by hand via `kaiju plugin list|enable|disable|new|install|remove` or `plugin = <name>` in config. Built-in opt-in plugins: `workspace`, `context`, `agent-monitor`, `palette`, `broadcast`, `reactive`. Community packs live in `~/.config/kaiju/plugins/<name>/` with `plugin.conf`, `shaders/`, `layouts/`, `themes/`, `[hooks]`, and `[commands]`. Extended `ctl` primitives: `subscribe`, `picker`, `status-item`, `badge`, `shader-var`, `session`, `agents`, `broadcast`, `plugins`.
-- Headless rendering/verification (no Wayland compositor needed):
-  ```sh
-  kaiju --config=/dev/null --shader=neon --shot=out.png --shot-size=720x450 -e sh -c 'echo hi'
-  ```
+The command does not end by itself. Use a time limit:
 
-## Safety Rules
+```sh
+timeout 60 kaiju ctl subscribe | grep -m1 '"event":"pane-close"'
+```
 
-- **Prefer per-window `kaiju ctl`** (`shader`, `background`, `opacity`) unless
-  the user explicitly asks to change their saved global config.
-- **Do not close existing user panes or tabs** (`kaiju ctl close`) unless the
-  user asked or you created the pane yourself for a temporary task.
-- **Do not send destructive commands** to panes running an unknown foreground
-  process; inspect `kaiju ctl --json ls` (`foreground`, `cwd`, `title`) first.
-- **Respect clipboard privacy**: Kaiju defaults to `osc52 = copy-enabled`; OSC 52
-  reads require `osc52 = enabled` (or `paste-enabled` / `clipboard-read = true`).
+## Show something to the user
+
+```sh
+kaiju ctl toast "The build is done"
+kaiju ctl badge --pane=2 --color=#e5484d "FAILED"             # no text removes the badge
+kaiju ctl status-item --id=ci --bg=#e5484d "CI failed"        # no text removes it
+kaiju ctl picker --title="Branch" "main|stable|main" "dev|new|dev"
+```
+
+`picker` opens a menu and waits for the user. An item is `label|note|value`, as an argument or as a line on standard input. The command prints the value. If the user cancels, the exit code is 2.
+
+## Look
+
+These commands change one window. They do not change the settings file:
+
+```sh
+kaiju ctl shader <NAME|none|toggle|next|previous>
+kaiju ctl background <none|omarchy|FILE|next|previous>
+kaiju ctl opacity <0.0..1.0|toggle>
+kaiju ctl title [--pane=ID] "Text"
+kaiju ctl shader-var <0..7> <NUMBER>      # send a number to iPlugin[2] in the shader
+```
+
+These commands change the settings file, and all windows follow:
+
+```sh
+kaiju shader <NAME|list|next|previous>
+kaiju background <none|omarchy|FILE|list|next>
+kaiju layout <NAME|none|list>
+kaiju opacity <0.0..1.0>
+kaiju set <KEY> <VALUE>
+```
+
+The shaders are `kaiju`, `phosphor`, `matrix`, `trinitron`, `plasma`, `vhs`, `hologram`, `neon`, `aurora`, `rain`, `paper`, `ember`, `snow`, `starfield`, `water`, `amber`, `gameboy`, `blueprint`, `cyber` and `none`. The default is `none`.
+
+## Sessions, broadcast and agents
+
+```sh
+kaiju ctl session save NAME       # tabs, layouts, titles, folders and the shader
+kaiju ctl session restore NAME    # add the tabs of the session to the window
+kaiju ctl session list
+kaiju ctl session delete NAME
+kaiju ctl broadcast               # print on or off
+kaiju ctl --json agents           # the coding agents in the panes: pane, agent, status, cwd, summary
+```
+
+- `session restore` starts a shell in each pane. It does not start the old programs again.
+- `agents` needs the plugin `agent-monitor`. The states are `working`, `waiting`, `idle` and `done`.
+
+## Plugins
+
+All plugins are off at the start:
+
+```sh
+kaiju plugin list
+kaiju plugin enable NAME
+kaiju plugin disable NAME
+```
+
+| Plugin | Effect |
+|---|---|
+| `palette` | A menu for actions, tabs, shaders and layouts on `ctrl+shift+p` |
+| `workspace` | Keys and a menu for sessions and projects |
+| `broadcast` | `ctrl+shift+i` sends the keys to all panes of the tab |
+| `context` | A border, a badge and a shader on production servers, as root and over SSH |
+| `agent-monitor` | Shows the coding agents, and goes to the one that waits |
+| `reactive` | The shader reacts to the load and to typing |
+
+A pack is a folder in `~/.config/kaiju/plugins/NAME/` with `plugin.conf`, `shaders/`, `layouts/`, `themes/` and scripts. Make one with `kaiju plugin new NAME`, and then turn it on:
+
+```ini
+name = tide
+description = Tools for the sea
+version = 0.1.0
+
+[commands]
+hello = ./hook.sh
+
+[key-bindings]
+plugin:tide:hello = ctrl+shift+h
+
+[hooks]
+command-end = ./hook.sh
+```
+
+A script gets `KAIJU_SOCKET`, `KAIJU_PLUGIN` and `KAIJU_PLUGIN_DIR`. A hook also gets the event as JSON on standard input. `exec = ./worker.sh` starts a program that runs as long as the window is open.
+
+## Settings
+
+- The file is `~/.config/kaiju/config`. It has lines such as `key = value`, and sections such as `[bell]`, `[url]`, `[key-bindings]`, `[plugin:NAME]` and `[context:NAME]`.
+- A comment needs its own line. A comment after a value is an error or a part of the value.
+- Open windows follow when the file changes.
+- After each change, run `kaiju -C`. The exit code is 0, or 230 with the number of the wrong line.
+- For one window, use options such as `kaiju -o bell.visual=yes --shader=neon`.
+
+## Your own shaders and layouts
+
+- `kaiju shader new NAME` makes `~/.config/kaiju/shaders/NAME.glsl`. With `--shadertoy`, the file uses `mainImage`.
+- `kaiju layout new NAME` makes `~/.config/kaiju/layouts/NAME.conf`, with a line such as `splits = cols(*65, 35: rows(60, 40))`.
+- Open windows load both again when the file changes.
+
+To look at a shader without a window on the screen, draw a picture:
+
+```sh
+kaiju --config=/dev/null --shader=neon --shot=out.png --shot-size=720x450 -e sh -c 'echo hi; sleep 5'
+```
+
+## The socket
+
+Send one JSON object and a line feed. The answer is one JSON object with `"ok": true`, or `"ok": false` and `error`.
+
+```sh
+printf '{"op":"split","direction":"right"}\n' | socat - UNIX-CONNECT:"$KAIJU_SOCKET"
+```
+
+`op` is the name of the command. The other fields are `pane`, `tab`, `lines`, `all`, `fill`, `enter`, `raw`, `direction`, `cwd`, `layout`, `title`, `value`, `text`, `id`, `color`, `bg`, `index`, `float_val`, `cmd` and `items`.
+
+## Rules
+
+- Change one window with `kaiju ctl`. Change the settings file only when the user asks for a permanent change.
+- Do not close a tab or a pane that you did not open.
+- Before you send keys to a pane, look at it with `kaiju ctl --json ls` and `kaiju ctl get-text`. A program in the pane receives the keys.
+- Do not turn on the broadcast mode unless the user asks for it. If it is on, your keys go to all panes of the tab.
+- Do not install or turn on a plugin pack from the internet unless the user asks for it. A pack runs programs with the rights of the user.
+- Do not set `osc52` to `paste-enabled` or `enabled` unless the user asks for it. A program can then read the clipboard.
+
+The complete documentation is at https://github.com/bjarneo/kaiju/tree/main/docs.
