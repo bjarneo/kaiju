@@ -43,7 +43,7 @@ sed -i '1i org.omarchy.kaiju.desktop' ~/.config/xdg-terminals.list
 | `aurora` | Northern lights in the colors of the theme |
 | `rain` | Drops on a window at night |
 | `paper` | Dark ink on warm paper |
-| `none` | No effect |
+| `none` | No effect. This is the default |
 
 Press `ctrl+shift+s` to open the menu. The window shows each shader while you move through the list. You can also use the command line, and all open windows follow:
 

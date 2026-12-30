@@ -46,8 +46,10 @@ Download a build for x86_64 or arm64 from the [latest release](https://github.co
 
 ## Use
 
+Kaiju starts without a shader. To choose one, press `ctrl+shift+s`. You can also change the look from the command line:
+
 ```sh
-kaiju shader matrix
+kaiju shader kaiju
 kaiju background next
 kaiju opacity 0.8
 ```

@@ -1556,7 +1556,7 @@ pub fn App.reload(mut a: App) needs { Host, std.sys.Fs } {
     a.r.looks = load_looks(a.paths, a.cfg)
     let name = a.cfg.shader.clone()
     let same = a.r.look < a.r.looks.len() && a.r.looks[a.r.look].name == name
-    if !same || old.trail != a.cfg.trail || !is_built_in(name) { if !a.use_shader(name) { if a.r.look >= a.r.looks.len() { let _ = a.use_shader("kaiju") } } }
+    if !same || old.trail != a.cfg.trail || !is_built_in(name) { if !a.use_shader(name) { if a.r.look >= a.r.looks.len() { let _ = a.use_shader("none") } } }
     if a.cfg.opacity != old.opacity { a.see_through = false }
     let background = a.cfg.background.clone()
     a.use_background(background)
@@ -1727,7 +1727,7 @@ priv fn App.finish_gl(mut a: App) needs { Host, std.sys.Fs } {
     }
     a.gl_ready = true
     let name = a.cfg.shader.clone()
-    if !a.use_shader(name) { let _ = a.use_shader("kaiju") }
+    if !a.use_shader(name) { let _ = a.use_shader("none") }
     let background = a.cfg.background.clone()
     a.use_background(background)
     a.show_opacity()
@@ -1911,7 +1911,7 @@ pub fn start_app(move start: Start, shot: Option<Shot>) -> Result<u8, str> needs
     if !a.cfg.problems.is_empty() { a.say(a.cfg.problems[0]); a.toast_until += 4.0 }
     if shot is .Some(s) {
         let name = a.cfg.shader.clone()
-        if !a.use_shader(name) { let _ = a.use_shader("kaiju") }
+        if !a.use_shader(name) { let _ = a.use_shader("none") }
         let background = a.cfg.background.clone()
         a.use_background(background)
         a.show_opacity()

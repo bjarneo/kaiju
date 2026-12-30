@@ -64,7 +64,7 @@ pub struct Config {
     pub balance: bool = true
     pub scrollback: u64 = 10000
     pub theme: str = "omarchy"
-    pub shader: str = "kaiju"
+    pub shader: str = "none"
     pub glow: f32 = 1.0
     pub curve: f32 = 1.0
     pub lines: f32 = 1.0
@@ -177,9 +177,9 @@ pub const EXAMPLE: str = "# Settings of Kaiju. Remove the # in front of a line t
 # padding-balance = true
 
 # ---- Shader ----
-# kaiju, phosphor, matrix, trinitron, plasma, vhs, hologram, neon, aurora, rain, paper or none.
+# none, kaiju, phosphor, matrix, trinitron, plasma, vhs, hologram, neon, aurora, rain or paper.
 # A file from ~/.config/kaiju/shaders also works. Use its name without the extension.
-# shader = kaiju
+# shader = none
 # shader-glow = 1
 # shader-curve = 1
 # shader-lines = 1
@@ -515,7 +515,7 @@ test "the example file has the default values" {
     assert count > 25 && c.problems.is_empty()
     assert c.font == d.font && c.size == d.size && c.line_height == d.line_height && c.ligatures == d.ligatures
     assert c.padding == d.padding && c.margin == d.margin && c.balance == d.balance
-    assert c.shader == d.shader && c.glow == d.glow && c.curve == d.curve && c.lines == d.lines && c.noise == d.noise && c.fps == d.fps
+    assert d.shader == "none" && c.shader == d.shader && c.glow == d.glow && c.curve == d.curve && c.lines == d.lines && c.noise == d.noise && c.fps == d.fps
     assert c.theme == d.theme && c.opacity == d.opacity && c.transparent == d.transparent && c.background == d.background && c.dim == d.dim && c.blur == d.blur
     assert c.layout == d.layout && c.gap == d.gap
     assert c.tabs_bottom == d.tabs_bottom && c.kanji == d.kanji && c.blink == d.blink && c.trail == d.trail
