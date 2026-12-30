@@ -13,7 +13,7 @@ Kaiju is a fast Linux Wayland terminal written in Blood, with 19 shaders, an opt
 
 **[Try it in your browser](https://bjarneo.github.io/kaiju/).** The page runs the same shader code as the terminal, and you can split its panes.
 
-[![Kaiju arranges its panes in different layouts, and then it changes its shader](assets/kaiju.webp)](https://bjarneo.github.io/kaiju/#film)
+[![Kaiju puts a red border around a production server, becomes a blueprint with 4 agents, and then plays 9 games on a handheld screen](assets/kaiju.webp)](https://bjarneo.github.io/kaiju/#film)
 
 Click the picture to see the film with sound.
 
@@ -106,4 +106,4 @@ npx skills add bjarneo/kaiju
 
 ## License
 
-Kaiju has the [MIT license](LICENSE). The Wayland protocols in `native/protocol` and the fonts in `site/src/assets/fonts` keep their own licenses. The music of the film is a public domain recording from [Musopen](https://musopen.org/music/777-peer-gynt-suite-no-1-op-46/).
+Kaiju has the [MIT license](LICENSE). The Wayland protocols in `native/protocol` and the fonts in `site/src/assets/fonts` keep their own licenses. The music of the film is ["Level 3" by HoliznaCC0](https://freemusicarchive.org/music/holiznacc0/chiptunes), in the public domain.
