@@ -45,11 +45,13 @@ sed -i '1i org.omarchy.kaiju.desktop' ~/.config/xdg-terminals.list
 | `paper` | Dark ink on warm paper |
 | `none` | No effect. This is the default |
 
-Press `ctrl+shift+s` to open the menu. The window shows each shader while you move through the list. You can also use the command line, and all open windows follow:
+Press `ctrl+shift+s` to open the menu. The window shows each shader while you move through the list: press `Enter` to apply and sync across all windows, or **`Shift+Enter`** (`Alt+Enter`) to set the shader for **this window only**. Press **`ctrl+shift+x`** (`toggle-shader`) at any time to toggle the shader off/on for just the current window without affecting other windows (stays off even when other windows change the global shader). You can also use the command line:
 
 ```sh
-kaiju shader matrix
+kaiju shader matrix        # set globally; all windows without a local override follow
 kaiju shader next
+kaiju ctl shader none      # turn off shader for this window only
+kaiju ctl shader toggle    # toggle shader off/on for this window only
 ```
 
 ### Writing your own shaders
@@ -173,7 +175,8 @@ kaiju layout ide         # sets default layout = ide
 | `ctrl+tab`, `ctrl+1` to `ctrl+9` | Go to a tab |
 | `ctrl+shift+page_up`, `ctrl+shift+page_down` | Move a tab |
 | `ctrl+shift+n` | Open a window in the same folder |
-| `ctrl+shift+s` | Choose a shader |
+| `ctrl+shift+s` | Choose a shader (`Enter` all windows, `Shift+Enter` this window only) |
+| `ctrl+shift+x` | Toggle shader off/on for this window only |
 | `ctrl+shift+period`, `ctrl+shift+comma` | Next and previous shader |
 | `ctrl+shift+b`, `ctrl+shift+g` | Choose a background, or go to the next one |
 | `ctrl+shift+o` | Turn the transparent mode on or off |

@@ -60,6 +60,7 @@ pub enum Action {
     Search
     Shaders
     NextShader(i64)
+    ToggleShader
     Backgrounds
     NextBackground(i64)
     Transparent
@@ -380,6 +381,7 @@ ctrl+shift+f=search
 ctrl+shift+y=show-urls-launch
 ctrl+shift+u=unicode-input
 ctrl+shift+s=shaders
+ctrl+shift+x=toggle-shader
 ctrl+shift+period=next-shader
 ctrl+shift+comma=previous-shader
 ctrl+shift+b=backgrounds
@@ -581,6 +583,7 @@ priv fn default_keys() -> Vec<Binding> {
         Binding { mods: cs, sym: 'y', action: .ShowUrlsLaunch, name: "show-urls-launch" }
         Binding { mods: cs, sym: 'u', action: .UnicodeInput, name: "unicode-input" }
         Binding { mods: cs, sym: 's', action: .Shaders, name: "shaders" }
+        Binding { mods: cs, sym: 'x', action: .ToggleShader, name: "toggle-shader" }
         Binding { mods: cs, sym: 46, action: .NextShader(1), name: "next-shader" }
         Binding { mods: cs, sym: 44, action: .NextShader(-1), name: "previous-shader" }
         Binding { mods: cs, sym: 'b', action: .Backgrounds, name: "backgrounds" }
@@ -723,7 +726,7 @@ pub fn parse_action(name: str) -> Option<Action> {
         "swap-left" => .SwapPane(.Left), "swap-right" => .SwapPane(.Right), "swap-up" => .SwapPane(.Up), "swap-down" => .SwapPane(.Down)
         "zoom-pane" => .ZoomPane, "even-panes" => .EvenPanes
         "layouts" => .Layouts, "next-layout" => .NextLayout(1), "previous-layout" => .NextLayout(-1)
-        "search" | "search-start" => .Search, "shaders" => .Shaders, "next-shader" => .NextShader(1), "previous-shader" => .NextShader(-1)
+        "search" | "search-start" => .Search, "shaders" => .Shaders, "next-shader" => .NextShader(1), "previous-shader" => .NextShader(-1), "toggle-shader" => .ToggleShader
         "backgrounds" => .Backgrounds, "next-background" => .NextBackground(1), "previous-background" => .NextBackground(-1)
         "transparent" => .Transparent, "more-opaque" => .Opacity(0.05), "less-opaque" => .Opacity(-0.05)
         "font-larger" | "font-increase" => .Zoom(1.0), "font-smaller" | "font-decrease" => .Zoom(-1.0), "font-reset" => .ZoomReset

@@ -80,7 +80,8 @@ kaijuclient            # or: kaiju client --working-directory="$PWD"
 
 | Key | Action |
 |---|---|
-| `ctrl+shift+s` | Choose a shader |
+| `ctrl+shift+s` | Choose a shader (`Shift+Enter` for this window only) |
+| `ctrl+shift+x` | Toggle shader off/on for this window only |
 | `ctrl+shift+b` | Choose a background |
 | `ctrl+shift+o` | Turn the transparent mode on or off |
 | `ctrl+shift+t` | Open a tab |

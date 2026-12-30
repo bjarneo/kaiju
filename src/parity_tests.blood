@@ -548,3 +548,13 @@ test "custom shaders: @kaiju metadata directives, preamble stripping, built-in o
     }
     assert rain_checked
 }
+
+test "per-window shader toggle binding and action parsing" {
+    assert parse_action("toggle-shader") is .Some(.ToggleShader)
+    let cfg = Config.new()
+    let has_toggle = false
+    for b in cfg.keys {
+        if b.action is .ToggleShader && b.sym == 'x' && b.mods == (CTRL | SHIFT) { has_toggle = true }
+    }
+    assert has_toggle
+}

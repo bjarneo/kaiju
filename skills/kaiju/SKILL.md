@@ -78,9 +78,9 @@ kaiju ctl action <NAME>                          # Trigger any keybinding action
 
 ### Per-Window vs. Global Appearance
 
-- **Per-window (live, does not edit `~/.config/kaiju/config`):**
+- **Per-window (live, does not edit `~/.config/kaiju/config`, persists across config reloads):**
   ```sh
-  kaiju ctl shader <NAME|next|previous>
+  kaiju ctl shader <NAME|none|toggle|next|previous>
   kaiju ctl background <none|omarchy|FILE|next|previous>
   kaiju ctl opacity <0.0..1.0|toggle>
   kaiju ctl title [--pane=ID] "My Window"

@@ -175,6 +175,10 @@ pub struct App {
     hint_show_uri: bool = false
     picked: u64 = 0
     before: str = ""
+    /// Per-window shader override (empty means follow global `cfg.shader`). Not saved or synced to other windows.
+    pub shader_local: str = ""
+    /// Last non-"none" shader active in this window before toggling off.
+    pub shader_saved: str = ""
     saved: Option<Tab> = .None
     toast: str = ""
     toast_until: f64 = 0.0
@@ -992,8 +996,9 @@ pub fn App.act(mut a: App, action: Action) needs { Host, std.sys.Fs } {
             let n = a.r.looks.len().to_i64()
             let next = ((a.r.look.to_i64() + by + n) % n).to_u64()
             let name = a.r.looks[next].name.clone()
-            if a.use_shader(name) { a.save("shader", name); a.say(name) }
+            if a.use_shader(name) { a.shader_local = ""; a.save("shader", name); a.say(name) }
         }
+        .ToggleShader => a.toggle_shader()
         .NextBackground(by) => {
             let list = a.backgrounds()
             let now: u64 = 0
@@ -1090,6 +1095,37 @@ priv fn App.new_font(mut a: App, fresh: bool) needs { Host } {
 }
 
 pub fn font_pixels(points: f32, scale: f32) -> f32 { points * 96.0 / 72.0 * scale }
+
+pub fn App.active_shader_name(a: App) -> str {
+    if !a.shader_local.is_empty() { a.shader_local.clone() } else { a.cfg.shader.clone() }
+}
+
+/// Toggle the shader off or back on for this window only (does not save to config or affect other windows).
+pub fn App.toggle_shader(mut a: App) needs { Host } {
+    let cur = if a.gl_ready && a.r.look < a.r.looks.len() { a.r.looks[a.r.look].name.clone() } else { a.active_shader_name() }
+    if cur != "none" {
+        a.shader_saved = cur
+        a.shader_local = "none"
+        if a.gl_ready { let _ = a.use_shader("none") }
+        a.say("shader off (this window)")
+        return
+    }
+    let target = if a.cfg.shader != "none" && !a.cfg.shader.is_empty() {
+        a.shader_local = ""
+        a.cfg.shader.clone()
+    } else if !a.shader_saved.is_empty() && a.shader_saved != "none" {
+        a.shader_local = a.shader_saved.clone()
+        a.shader_saved.clone()
+    } else {
+        a.say("no shader active (ctrl+shift+s to pick)")
+        return
+    }
+    if a.gl_ready {
+        if a.use_shader(target) { a.say("shader: $target") }
+    } else {
+        a.say("shader: $target")
+    }
+}
 
 pub fn App.use_shader(mut a: App, name: str) -> bool needs { Host } {
     for i in 0..a.r.looks.len() {
@@ -1371,7 +1407,9 @@ priv fn App.preview(mut a: App) needs { Host, std.sys.Fs } {
 
 priv fn App.restore_tab(mut a: App) { if a.saved is .Some(tab) { a.tabs[a.tab] = tab.clone() } }
 
-priv fn App.close_menu(mut a: App, keep: bool) needs { Host, std.sys.Fs } {
+priv fn App.close_menu(mut a: App, keep: bool) needs { Host, std.sys.Fs } { a.close_menu_ex(keep, false) }
+
+priv fn App.close_menu_ex(mut a: App, keep: bool, local_only: bool) needs { Host, std.sys.Fs } {
     let menu = a.menu
     let before = a.before.clone()
     let value = if a.picked < a.items.len() { a.items[a.picked].value.clone() } else { before.clone() }
@@ -1384,7 +1422,20 @@ priv fn App.close_menu(mut a: App, keep: bool) needs { Host, std.sys.Fs } {
             a.panes[a.at].select.on = false
         }
     }
-    if menu == .Shaders { if keep { a.save("shader", value) } else if a.r.looks[a.r.look].name != before { let _ = a.use_shader(before) } }
+    if menu == .Shaders {
+        if keep {
+            if local_only {
+                if value != "none" { a.shader_saved = value.clone() }
+                a.shader_local = value.clone()
+                a.say("$value (this window)")
+            } else {
+                a.shader_local = ""
+                a.save("shader", value)
+            }
+        } else if a.r.looks[a.r.look].name != before {
+            let _ = a.use_shader(before)
+        }
+    }
     if menu == .Backgrounds { if keep { a.save("background-image", value) } else { a.use_background(before) } }
     a.menu = .None
     a.dirty = true
@@ -1505,7 +1556,11 @@ priv fn App.menu_key(mut a: App, k: Key) needs { Host, std.sys.Fs } {
     let ctrl = k.mods & CTRL != 0
     let c = latin(k)
     if k.sym == 0xff1b || (ctrl && (c == 'c' || c == 'g')) { a.close_menu(false); return }
-    if k.sym == 0xff0d || k.sym == 0xff8d { a.close_menu(true); return }
+    if k.sym == 0xff0d || k.sym == 0xff8d {
+        let local_only = a.menu == .Shaders && (k.mods & (SHIFT | ALT) != 0)
+        a.close_menu_ex(true, local_only)
+        return
+    }
     let list = a.matches()
     let by: i64 = if k.sym == 0xff52 || (ctrl && (c == 'p' || c == 'k')) || k.sym == 0xfe20 { -1 } else if k.sym == 0xff54 || (ctrl && (c == 'n' || c == 'j')) || k.sym == 0xff09 { 1 } else { 0 }
     if by != 0 && !list.is_empty() {
@@ -1791,7 +1846,7 @@ priv fn App.draw_list(mut a: App, colors: Colors) needs { Host } {
     a.panel(l, col, row, width, shown + 2, colors)
     let at = a.panel_at(l, col, row)
     let muted = mix_rgb(colors.bg, colors.fg, 0.50)
-    let title = match a.menu { .Shaders => "Shader", .Backgrounds => "Background", .Layouts => "Layout", _ => "Keys" }
+    let title = match a.menu { .Shaders => "Shader (shift+enter: this window)", .Backgrounds => "Background", .Layouts => "Layout", _ => "Keys" }
     let head = if a.query.is_empty() { title.clone() } else { a.query.clone() }
     let _ = a.r.label(at.0, at.1, head, if a.query.is_empty() { colors.accent } else { colors.fg }, true, width - 2)
     if !a.query.is_empty() { a.r.box(at.0 + (text_cells(head) * c.w).to_i64(), at.1, std.num.max(c.w / 6, 1), c.h, colors.accent, 255) }
@@ -2402,7 +2457,7 @@ pub fn App.reload(mut a: App) needs { Host, std.sys.Fs } {
     let prev_code = if a.r.look < a.r.looks.len() { a.r.looks[a.r.look].code.clone() } else { "" }
     let prev_fps = if a.r.look < a.r.looks.len() { a.r.looks[a.r.look].fps } else { -1.0 }
     a.r.looks = load_looks(a.paths, a.cfg)
-    let name = a.cfg.shader.clone()
+    let name = a.active_shader_name()
     let same = a.r.look < a.r.looks.len() && a.r.looks[a.r.look].name == name
     let changed = !same || a.r.looks[a.r.look].code != prev_code || a.r.looks[a.r.look].fps != prev_fps
     if changed || old.trail != a.cfg.trail { if !a.use_shader(name) { if a.r.look >= a.r.looks.len() { let _ = a.use_shader("none") } } }
@@ -2741,7 +2796,7 @@ priv fn App.finish_gl(mut a: App) needs { Host, std.sys.Fs } {
         }
     }
     a.gl_ready = true
-    let name = a.cfg.shader.clone()
+    let name = a.active_shader_name()
     if !a.use_shader(name) { let _ = a.use_shader("none") }
     let background = a.cfg.background.clone()
     a.use_background(background)

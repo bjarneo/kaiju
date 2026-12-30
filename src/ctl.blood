@@ -33,7 +33,7 @@ Input and actions:
   action <NAME>                                  Run any keybinding action
 
 Per-window appearance (does not overwrite global config):
-  shader <NAME|next|previous>
+  shader <NAME|none|toggle|next|previous>
   background <none|omarchy|FILE|next>
   opacity <NUMBER|toggle>
   title [--pane=ID] <TEXT>
@@ -296,7 +296,7 @@ priv fn App.ctl_run(mut a: App, req: CtlRequest) -> str needs { Host, std.sys.Fs
 }
 
 priv fn App.ctl_status(a: App) -> str {
-    let shader = if a.gl_ready && a.r.look < a.r.looks.len() { a.r.looks[a.r.look].name.clone() } else { a.cfg.shader.clone() }
+    let shader = if a.gl_ready && a.r.look < a.r.looks.len() { a.r.looks[a.r.look].name.clone() } else { a.active_shader_name() }
     let layout = if a.tab < a.tabs.len() {
         if a.tabs[a.tab].plan is .Some(p) { p.name.clone() } else { "none" }
     } else { "none" }
@@ -465,11 +465,17 @@ priv fn App.ctl_send(mut a: App, req: CtlRequest) -> str needs { Host } {
 }
 
 priv fn App.ctl_shader(mut a: App, value: str) -> str needs { Host, std.sys.Fs } {
+    if value == "toggle" {
+        a.toggle_shader()
+        let active = if a.gl_ready && a.r.look < a.r.looks.len() { a.r.looks[a.r.look].name.clone() } else { a.active_shader_name() }
+        return ctl_ok(a.panes[a.at].id, a.tab + 1, active)
+    }
     let name = value.clone()
     if name == "next" || name == "previous" {
         let cur_idx = a.r.look
         if !a.gl_ready {
-            for k in 0..a.r.looks.len() { if a.r.looks[k].name == a.cfg.shader { cur_idx = k } }
+            let cur_name = a.active_shader_name()
+            for k in 0..a.r.looks.len() { if a.r.looks[k].name == cur_name { cur_idx = k } }
         }
         let n = a.r.looks.len().to_i64()
         let by: i64 = if name == "next" { 1 } else { -1 }
@@ -489,7 +495,8 @@ priv fn App.ctl_shader(mut a: App, value: str) -> str needs { Host, std.sys.Fs }
         for look in a.r.looks { if look.name == name { known = true } }
         if !known { return ctl_err("There is no shader `$name`") }
     }
-    a.cfg.shader = name.clone()
+    if name != "none" { a.shader_saved = name.clone() }
+    a.shader_local = name.clone()
     if a.gl_ready && !a.use_shader(name) { return ctl_err("The graphics driver rejected shader `$name`") }
     ctl_ok(a.panes[a.at].id, a.tab + 1, name)
 }
