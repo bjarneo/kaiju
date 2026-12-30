@@ -1,0 +1,58 @@
+@import "tailwindcss";
+
+@font-face { font-family: "Kaiju Mono"; src: url(../assets/fonts/mono-400.woff2) format("woff2"); font-weight: 400; font-display: swap }
+@font-face { font-family: "Kaiju Mono"; src: url(../assets/fonts/mono-700.woff2) format("woff2"); font-weight: 700; font-display: swap }
+@font-face { font-family: "Kaiju Sans"; src: url(../assets/fonts/sans-400.woff2) format("woff2"); font-weight: 400; font-display: swap }
+@font-face { font-family: "Kaiju Sans"; src: url(../assets/fonts/sans-700.woff2) format("woff2"); font-weight: 700; font-display: swap }
+@font-face { font-family: "Kaiju Serif"; src: url(../assets/fonts/serif-900.woff2) format("woff2"); font-weight: 900; font-display: swap }
+
+/* The colors come from the theme of the terminal, and from the paint of the picture. There are no other colors. */
+@theme {
+  --color-*: initial;
+  --color-paper: #191917;
+  --color-ink: #121111;
+  --color-bone: #fff4ea;
+  --color-ash: #ddd6ca;
+  --color-smoke: #a9a198;
+  --color-sun: #b1241b;
+  --color-ember: #e5484d;
+
+  --font-*: initial;
+  --font-mono: "Kaiju Mono", "Kaiju Sans", ui-monospace, monospace;
+  --font-serif: "Kaiju Serif", serif;
+  --default-font-family: var(--font-mono);
+
+  --spacing-side: clamp(1.25rem, 5vw, 5.5rem);
+}
+
+/* The shape of the window decides the place of the painting, because many people tile their windows.
+   In a tall window, the painting is below the title. */
+@custom-variant tall (@media (max-aspect-ratio: 6/5));
+
+/* All sections share this column, so they have the same left edge. */
+@utility w-column { width: min(100% - 2 * var(--spacing-side), 81rem) }
+
+/* The terminal and its commands fit into one screen. */
+@utility w-window { width: min(100%, max(40rem, (100svh - 13rem) * 104 / 66)) }
+
+@utility slider {
+  appearance: none;
+  background: none;
+  cursor: pointer;
+  &::-webkit-slider-runnable-track { height: 2px; background: --alpha(var(--color-smoke) / 45%) }
+  &::-moz-range-track { height: 2px; background: --alpha(var(--color-smoke) / 45%) }
+  &::-webkit-slider-thumb { appearance: none; width: .875rem; height: .875rem; margin-top: calc(1px - .4375rem); border-radius: 50%; background: var(--color-bone) }
+  &::-moz-range-thumb { width: .875rem; height: .875rem; border: 0; border-radius: 50%; background: var(--color-bone) }
+}
+
+@layer base {
+  html { color-scheme: dark; scroll-behavior: smooth; scrollbar-color: #5b5250 var(--color-paper) }
+  body { @apply overflow-x-clip bg-paper bg-[url(../assets/paper-dark.webp)] bg-size-[560px] leading-[1.7] text-ash caret-bone }
+  h2 { @apply text-3xl leading-tight font-bold tracking-[-.01em] text-balance text-bone md:text-4xl }
+  a { @apply text-bone underline decoration-bone/30 decoration-1 underline-offset-[.3em] transition-colors hover:decoration-bone }
+  button:not(:disabled) { cursor: pointer }
+  code { font-variant-ligatures: none }
+  ::selection { background: #3a2a2b; color: var(--color-bone) }
+  :focus-visible { outline: 2px solid var(--color-bone); outline-offset: 4px }
+  @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto } }
+}

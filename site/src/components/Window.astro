@@ -1,0 +1,32 @@
+---
+// The terminal. The canvas shows everything, and the other elements lie over it for the mouse, the keyboard and screen readers.
+const tabs = ['panes', 'cliamp', 'nvim', 'shell']
+---
+
+<div class="relative mx-auto w-column">
+  <h2 class="sr-only">Try the terminal</h2>
+  <div class="relative aspect-59/77 bg-ink group-data-[live=on]:bg-transparent max-md:-mx-3 md:aspect-104/66 md:w-window">
+    <canvas
+      class="absolute inset-0 size-full group-data-[tab=shell]:cursor-text"
+      id="screen"
+      role="img"
+      aria-label="The Kaiju terminal. It runs in this page with the shader and the layout that you choose below it."></canvas>
+    <div class="group-data-[live=off]:hidden" role="tablist" aria-label="Tabs of the terminal">
+      {tabs.map((name) => <button class="absolute text-[0px] after:absolute after:inset-x-0 after:-inset-y-3 focus-visible:-outline-offset-2 aria-[selected=false]:hover:bg-ash/7" type="button" role="tab" aria-controls="screen">{name}</button>)}
+    </div>
+    <input
+      class="pointer-events-none absolute bottom-1/5 left-0 h-6 w-full opacity-0"
+      id="keys"
+      type="text"
+      aria-label="Command line of the shell"
+      autocomplete="off"
+      autocapitalize="off"
+      autocorrect="off"
+      spellcheck="false"
+      enterkeyhint="go"
+      disabled
+    />
+    <p class="sr-only" id="log" role="log"></p>
+    <noscript><img class="absolute inset-0 size-full" src={`${import.meta.env.BASE_URL}media/still.webp`} alt="The Kaiju terminal with six panes" /></noscript>
+  </div>
+</div>

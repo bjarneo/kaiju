@@ -1,0 +1,37 @@
+---
+// The commands that change the terminal. A name and a choice make the real command.
+import { LOOKS } from 'virtual:kaiju'
+import { LAYOUTS } from '../live/panes.js'
+import Choice from './Choice.astro'
+import Command from './Command.astro'
+
+const pictures = ['none', 'film', 'abyss', 'pixel']
+const action = 'py-2 pl-6 text-smoke hover:text-bone active:text-ember disabled:opacity-45 disabled:hover:text-smoke md:py-0.5'
+---
+
+<div class="mx-auto w-column pt-4 text-sm group-data-[live=off]:hidden">
+  <p class="flex justify-between gap-8 text-smoke md:w-window">
+    <span id="note">No effect.</span>
+    <button class="relative self-start text-bone underline decoration-bone/30 underline-offset-[.3em] after:absolute after:-inset-3 hover:decoration-bone" id="play" type="button">Pause</button>
+  </p>
+  <div class="mt-5 grid gap-y-3 md:mt-3 md:grid-cols-[9rem_1fr] md:gap-y-1">
+    <Command name="kaiju shader" role="radiogroup">
+      {LOOKS.map(({ name }) => <Choice name="look" value={name} checked={name === 'none'} />)}
+    </Command>
+    <Command name="kaiju ctl layout" role="radiogroup">
+      {LAYOUTS.map(({ name }) => <Choice name="layout" value={name} checked={name === 'main'} />)}
+    </Command>
+    <Command name="kaiju ctl" role="group">
+      <button class={action} type="button" data-split="right">split right</button>
+      <button class={action} type="button" data-split="down">split down</button>
+      <button class={action} type="button" id="close">close</button>
+    </Command>
+    <Command name="kaiju background" role="radiogroup">
+      {pictures.map((name) => <Choice name="picture" value={name} checked={name === 'none'} />)}
+    </Command>
+    <Command name="kaiju opacity">
+      <input class="slider ml-6 h-7 w-52" id="opacity" type="range" min="0.2" max="1" step="0.05" value="1" aria-labelledby="kaiju-opacity" />
+      <output class="ml-4 w-[4ch] text-bone" id="opacity-value" for="opacity">1</output>
+    </Command>
+  </div>
+</div>

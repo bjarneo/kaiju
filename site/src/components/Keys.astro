@@ -1,0 +1,27 @@
+---
+import Fact from './Fact.astro'
+import Section from './Section.astro'
+
+const keys = {
+  'ctrl+shift+s': 'Choose a shader',
+  'ctrl+shift+b': 'Choose a background',
+  'ctrl+shift+o': 'Turn the transparent mode on or off',
+  'ctrl+shift+t': 'Open a tab',
+  'ctrl+shift+r': 'Split to the right',
+  'ctrl+shift+d': 'Split down',
+  'ctrl+shift+l': 'Choose a layout for the panes',
+  'ctrl+shift+enter': 'Open a pane in the next place of the layout',
+  'ctrl+alt+arrows': 'Go to the pane in that direction',
+  'ctrl+shift+z': 'Show only this pane, or show all panes again',
+  'ctrl+shift+f': 'Search the scrollback',
+  'ctrl+shift+y': 'Show a label on each link, and open one with its label',
+  'ctrl+shift+u': 'Write a character with its Unicode number',
+  'ctrl+shift+f1': 'Show all keys',
+}
+---
+
+<Section title="Keys">
+  <dl class="space-y-3 max-sm:space-y-5">
+    {Object.entries(keys).map(([key, text]) => <Fact name={key}>{text}</Fact>)}
+  </dl>
+</Section>

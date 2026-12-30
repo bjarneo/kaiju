@@ -129,7 +129,7 @@ let king = null
 /** Load the picture of the monster, 240 x 135 points. */
 export async function load_king() {
   const image = new Image()
-  image.src = 'media/king.webp'
+  image.src = `${import.meta.env.BASE_URL}media/king.webp`
   await image.decode()
   const ctx = Object.assign(document.createElement('canvas'), { width: 240, height: 135 }).getContext('2d')
   ctx.drawImage(image, 0, 0)
@@ -285,7 +285,7 @@ const TEXT = {
     }
   },
 }
-export const PROGRAMS = ['king', 'eye', 'code', 'fire', 'rain', 'ridge', 'torus', 'waves', 'radar', 'bars']
+export const PROGRAMS = ['king', 'code', 'rain', 'torus', 'eye', 'ridge', 'fire', 'waves', 'radar', 'bars']
 
 // ---- Panes ----
 

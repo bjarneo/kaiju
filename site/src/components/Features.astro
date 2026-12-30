@@ -1,0 +1,20 @@
+---
+import { LOOKS } from 'virtual:kaiju'
+import { LAYOUTS } from '../live/panes.js'
+import Fact from './Fact.astro'
+import Section from './Section.astro'
+---
+
+<Section title="Features">
+  <dl class="space-y-7">
+    <Fact name="Panes">Split the window to the right or down, or use one of {LAYOUTS.length} layouts. Drag a gap to change the sizes.</Fact>
+    <Fact name="Tabs">Each tab has a kanji number and its own panes.</Fact>
+    <Fact name="Shaders">{LOOKS.length - 1} looks run on the graphics card. Kaiju starts without one. Press <code>ctrl+shift+s</code> to choose, or add your own.</Fact>
+    <Fact name="Window">Make it transparent, let the compositor blur the desktop behind it, or put a picture behind the text. Kaiju can also draw its own title bar.</Fact>
+    <Fact name="Colors">Kaiju uses the 16 colors of your Omarchy theme, and open windows follow when the theme changes. You can also set your own dark and light pair.</Fact>
+    <Fact name="Links and search">Press <code>ctrl+shift+y</code> and type a label to open a link. Press <code>ctrl+shift+f</code> to search the scrollback. A key can send the output to any command.</Fact>
+    <Fact name="Server mode">Run <code>kaiju --server</code>, and open windows with <code>kaijuclient</code>. They share one process and one set of fonts.</Fact>
+    <Fact name="Text and images">Ligatures, emoji, OpenType features and fallback fonts work. Programs show pictures with the Kitty protocol or with Sixel.</Fact>
+    <Fact name="Programs">The Kitty keyboard protocol, <code>OSC 99</code> notifications, <code>OSC 66</code> text sizes and <code>OSC 133</code> shell marks work. Touch screens and input methods work too.</Fact>
+  </dl>
+</Section>

@@ -404,16 +404,22 @@ build/kaiju --config=/dev/null --shader=neon --shot=neon.png --shot-size=720x450
 | `native/` | C bindings for Wayland, EGL, PTY, server/ctl sockets, Fontconfig/FreeType/HarfBuzz, and images |
 | `assets/kaiju.terminfo` | Terminfo definitions for `kaiju` and `kaiju-direct` |
 | `skills/kaiju/` | The agent skill for controlling and scripting Kaiju |
-| `tools/` | Generators for the width table, Wayland protocols, and website shaders |
-| `docs/` | The page at https://bjarneo.github.io/kaiju/ |
+| `tools/` | Generators for the width table and Wayland protocols |
+| `site/` | The page at https://bjarneo.github.io/kaiju/, built with Astro and Tailwind CSS |
 
-The page runs the shaders of the terminal in WebGL 2. After you change a shader, write `docs/shaders.js` again:
+### Page
+
+The page runs the shaders of the terminal in WebGL 2. The build reads the shaders, the version and the help text from `src/`, so the page needs no change when you change them. You need Node.js 22.23.4 or newer.
+
+To see the page on your computer, run these commands. Then open `http://localhost:4321/kaiju/`.
 
 ```sh
-python3 tools/site.py
+cd site
+npm install
+npm run dev
 ```
 
-To see the page on your computer, run `python3 -m http.server -d docs` and open `http://localhost:8000`.
+After a push to `main`, the workflow `.github/workflows/site.yml` builds the page and publishes it.
 
 ### Release
 

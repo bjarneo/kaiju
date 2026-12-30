@@ -1,0 +1,26 @@
+---
+const media = `${import.meta.env.BASE_URL}media`
+---
+
+<figure class="mx-auto mt-16 w-column scroll-mt-8 md:mt-24" id="film">
+  <h2 class="sr-only">The film</h2>
+  <video
+    class="aspect-video w-full bg-ink"
+    controls
+    preload="none"
+    playsinline
+    poster={`${media}/film.webp`}
+    width="1920"
+    height="1080"
+    aria-label="A film of 62 seconds: Kaiju opens panes, and changes its layouts and shaders to the beat of the music"
+  >
+    <source src={`${media}/film.mp4`} type="video/mp4" />
+  </video>
+  <figcaption class="mt-5 grid gap-x-12 gap-y-3 text-sm text-smoke lg:grid-cols-[1fr_2fr]">
+    <p>62 seconds, with sound.</p>
+    <div class="max-w-[50rem] space-y-3">
+      <p class="text-ash">If flashing light is dangerous for you, do not play the film. It has fast flashes near the end.</p>
+      <p>Music: Edvard Grieg, “In the Hall of the Mountain King”, by the Czech National Symphony Orchestra. The <a href="https://musopen.org/music/777-peer-gynt-suite-no-1-op-46/">Musopen recording</a> is in the <a href="https://commons.wikimedia.org/wiki/File:Musopen_-_In_the_Hall_Of_The_Mountain_King.ogg">public domain</a>.</p>
+    </div>
+  </figcaption>
+</figure>

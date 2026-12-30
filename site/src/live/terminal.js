@@ -1,6 +1,6 @@
 // The terminal of the page. It draws text into a texture, and then it runs the shaders of Kaiju on that texture.
 // The passes and their order are the same as in src/render.blood.
-import { VERTEX, PRELUDE, GLOW, BLUR, FADE, BACK, LOOKS } from './shaders.js'
+import { VERTEX, PRELUDE, GLOW, BLUR, FADE, BACK, LOOKS } from 'virtual:kaiju'
 
 const hex = (s) => parseInt(s.slice(1), 16)
 const ANSI = ['#121111', '#e5484d', '#a3b18a', '#dcb878', '#8fa3b8', '#c98a9b', '#9fb8b5', '#ddd6ca', '#7d7671', '#ff6b6b', '#bccaa2', '#f0d29a', '#adc0d3', '#e0a9b8', '#bcd2cf', '#f7f2e8'].map(hex)
@@ -436,12 +436,12 @@ export class Terminal {
     }
   }
 
-  /** Draw the panes of a tab. Each one has a frame, and a screen or a picture of large points. */
+  /** Draw the panes of a tab. Each one has a screen, or a picture of large points. A single pane has no frame, as in the terminal. */
   split(s, line) {
     const gl = this.gl
     let at = 0
     s.panes.forEach((pane, i) => {
-      this.frame(...pane.box, line, i === s.focus ? ACCENT : mix(BG, FG, 0.24))
+      if (s.panes.length > 1) this.frame(...pane.box, line, i === s.focus ? ACCENT : mix(BG, FG, 0.24))
       if (pane.screen) return this.grid(pane.screen, pane.left, pane.top)
       const { w, h, bytes } = pane.points
       gl.activeTexture(gl.TEXTURE0 + 7)

@@ -1,5 +1,5 @@
 // The page: the tabs, the panes, the recorded screens, the shell, and the controls beside the window.
-import { VERSION, HELP, LOOKS } from './shaders.js'
+import { VERSION, HELP, LOOKS } from 'virtual:kaiju'
 import { Terminal, Screen, cells } from './terminal.js'
 import { LAYOUTS, PROGRAMS, tree, divide, split, remove, move_gap, even_gap, make_pane, draw_pane, load_king } from './panes.js'
 
@@ -7,10 +7,12 @@ const $ = (q) => document.querySelector(q)
 const $$ = (q) => [...document.querySelectorAll(q)]
 const still = matchMedia('(prefers-reduced-motion: reduce)')
 const NONE = LOOKS.length - 1
-const TOUR = 6.8                       // seconds for each shader, the length of one recording
+const BASE = import.meta.env.BASE_URL
+const TOUR = 15                        // seconds for each shader
+const PACE = 0.7                       // the speed of the animations in the panes
 const PICTURES = { none: 'No picture', film: 'The city at night', abyss: 'Under the sea', pixel: 'Small pixels' }
 
-const live = $('.live'), canvas = $('#screen'), keys = $('#keys'), log = $('#log'), note = $('#note'), play = $('#play')
+const live = $('[data-live]'), canvas = $('#screen'), keys = $('#keys'), log = $('#log'), note = $('#note'), play = $('#play'), tabs = $$('[role=tab]')
 let term, playing = !still.matches, touring = !still.matches, awake = false
 let clock = 0, before = 0, last = -1, opened_look = 0, visible = false, slow = 0, quality = 1
 const reels = new Map()
@@ -20,7 +22,7 @@ let reel = null, reel_frame = 0, reel_time = 0
 
 const size = () => term.cols > 70 ? 'wide' : 'narrow'
 function fetch_reel(name) {
-  const path = `reel/${size()}-${name}.json`
+  const path = `${BASE}reel/${size()}-${name}.json`
   if (!reels.has(path)) reels.set(path, fetch(path).then((r) => r.ok ? r.json() : Promise.reject(new Error(path))).catch((e) => { reels.delete(path); throw e }))
   return reels.get(path)
 }
@@ -59,7 +61,7 @@ const programs = [desk, player, editor, shell]
 const on = (program) => programs[term.at] === program
 
 async function open_screens() {
-  const small = canvas.clientWidth < 620
+  const small = canvas.clientWidth < canvas.clientHeight
   const [cols, rows] = small ? [56, 32] : [100, 26]
   if (term.cols !== cols) {
     for (const p of [player, editor, shell]) p.screen = Object.assign(new Screen(cols, rows), { title: p.title })
@@ -79,7 +81,7 @@ async function open_screens() {
   }
   term.size(cols, rows, quality)
   arrange()
-  $$('.tab').forEach((tab, i) => {
+  tabs.forEach((tab, i) => {
     const b = term.tab_box(i)
     tab.style.cssText = `left:${b.left * 100}%;top:${b.top * 100}%;width:${b.width * 100}%;height:${b.height * 100}%`
   })
@@ -89,7 +91,7 @@ function go(i, focus) {
   term.at = i
   term.cursor = [0, 0, 0, 0]
   term.dirty = true
-  $$('.tab').forEach((tab, k) => { tab.setAttribute('aria-selected', k === i); tab.tabIndex = k === i ? 0 : -1 })
+  tabs.forEach((tab, k) => { tab.setAttribute('aria-selected', k === i); tab.tabIndex = k === i ? 0 : -1 })
   keys.disabled = !on(shell)
   live.dataset.tab = programs[i].title
   canvas.style.cursor = ''
@@ -116,7 +118,7 @@ function arrange() {
 }
 function draw_panes() {
   drawn = clock
-  for (const pane of desk.screen.panes) draw_pane(pane, term.time + 4.3, editor.screen)
+  for (const pane of desk.screen.panes) draw_pane(pane, term.time * PACE + 4.3, editor.screen)
   if (on(desk)) term.dirty = true
 }
 
@@ -199,14 +201,11 @@ function switch_look() {
 
 // ---- The tour ----
 
-// The panes and the music player come in turn. While the panes are on the screen, the terminal opens panes and changes the layout:
-// the seconds, the side of a new pane or the name of a layout, and the number of panes.
-const MOVES = [
-  [[1.7, 'right'], [2.3, 'down'], [2.9, 'right'], [3.9, 'grid', 6], [5.4, 'focus', 6]],
-  [[0.8, 'stacked', 5], [2.8, 'main-right', 4], [4.8, 'grid', 9]],
-  [[0.8, 'golden', 4], [2.8, 'thirds', 6], [4.8, 'main', 5]],
-]
-let moves = [...MOVES[0]], turn = 0
+// The panes and the music player come in turn. The tour changes one thing at a time, and it waits at least 5 seconds between two changes.
+// It opens two panes first. After that, each turn of the panes shows one more layout: the seconds, the layout and the number of panes.
+const FIRST = [[5, 'right'], [10, 'down']]
+const LATER = [[5, 'grid', 4], [5, 'focus', 3], [5, 'golden', 4], [5, 'main-right', 3]]
+let moves = FIRST, turn = 0
 
 function stop_tour() { touring = false }
 /** The tour also shows the glass: the hologram is transparent, and the rain falls in front of a city. */
@@ -214,14 +213,15 @@ function tour_to(i) {
   const { name } = LOOKS[i]
   set_opacity(name === 'hologram' ? 0.6 : 1)
   set_picture(name === 'rain' ? 'film' : 'none').catch(() => {})
-  if (i % 2) go(1); else { go(0); moves = [...MOVES[++turn % MOVES.length]]; fetch_reel(LOOKS[i + 1].name).catch(() => {}) }
+  if (i % 2) go(1); else { go(0); moves = [LATER[turn++ % LATER.length]]; fetch_reel(LOOKS[i + 1].name).catch(() => {}) }
   show(i)
 }
 function step_tour() {
   const t = clock - opened_look
   if (t > TOUR) { if (wanted === term.look) tour_to((term.look + 1) % NONE); return }
   if (!on(desk) || !moves.length || t < moves[0][0]) return
-  const [, what, count] = moves.shift()
+  const [[, what, count], ...rest] = moves
+  moves = rest
   if (!count) return open_pane(what)
   use_count(count)
   use_layout(LAYOUTS.find((l) => l.name === what))
@@ -254,7 +254,7 @@ async function set_picture(name) {
   $(`input[name=picture][value=${name}]`).checked = true
   if (name === 'none') return term.set_picture(null)
   const image = new Image()
-  image.src = `media/bg-${name}.webp`
+  image.src = `${BASE}media/bg-${name}.webp`
   await image.decode()
   if (picture === name) term.set_picture(image)
 }
@@ -423,13 +423,12 @@ function wake() {
 }
 
 async function main() {
-  $('#version').textContent = VERSION
   term = new Terminal(canvas)
   const fonts = [400, 700].flatMap((w) => [document.fonts.load(`${w} 16px "Kaiju Mono"`), document.fonts.load(`${w} 16px "Kaiju Sans"`, '一ｱ')])
   await Promise.race([Promise.all(fonts), new Promise((done) => setTimeout(done, 2500))])
   term.look_program(NONE); term.look_program(0)
   await open_screens()
-  if (still.matches) { awake = true; show(0); use_count(6); use_layout(LAYOUTS.at(-1)); desk.screen.toast = '' }
+  if (still.matches) { awake = true; show(0); use_count(4); use_layout(LAYOUTS.at(-1)); desk.screen.toast = '' }
   go(0)
   set_playing(playing)
   load_king().then(draw_panes).catch(() => {})
@@ -437,7 +436,7 @@ async function main() {
   new ResizeObserver(() => { open_screens() }).observe(canvas)
   new IntersectionObserver(([e]) => { visible = e.isIntersecting }, { rootMargin: '60px' }).observe(canvas)
   new IntersectionObserver(([e]) => { if (e.isIntersecting) wake() }, { threshold: 0.45 }).observe(canvas)
-  requestAnimationFrame((now) => { before = now; frame(now); live.classList.add('on') })
+  requestAnimationFrame((now) => { before = now; frame(now); live.dataset.live = 'on' })
   // Make the other shaders while the page has nothing to do.
   let next = 1
   const idle = window.requestIdleCallback || ((f) => setTimeout(f, 200))
@@ -455,7 +454,6 @@ $('#close').addEventListener('click', () => by_hand(() => close_pane()))
 $$('input[name=picture]').forEach((input) => input.addEventListener('change', () => { stop_tour(); set_picture(input.value).catch(() => {}) }))
 $('#opacity').addEventListener('input', (e) => { stop_tour(); set_opacity(Number(e.target.value)) })
 play.addEventListener('click', () => { set_playing(!playing) })
-const tabs = $$('.tab')
 tabs.forEach((tab, i) => {
   // On a phone, a tap on the text opens the keyboard. The tab does not, because the keyboard covers the window.
   tab.addEventListener('click', (e) => { stop_tour(); go(i, e.pointerType !== 'touch') })
@@ -503,11 +501,9 @@ keys.addEventListener('keydown', (e) => {
   } else if (e.key === 'Enter') { e.preventDefault(); run(keys.value) }
   else if (e.ctrlKey && e.key === 'l') { e.preventDefault(); shell.screen.clear(); const text = keys.value; prompt(); keys.value = text; draw_line() }
 })
-$$('[data-copy]').forEach((button) => button.addEventListener('click', async () => {
-  try { await navigator.clipboard.writeText(document.getElementById(button.dataset.copy).textContent.trim()); button.textContent = 'Copied' }
-  catch { button.textContent = 'Select the text' }
-  setTimeout(() => { button.textContent = 'Copy' }, 1600)
-}))
 
-main().catch((e) => { console.warn(`The live terminal does not run: ${e.message}`); live.classList.add('off')
-  $('.window').append(Object.assign(new Image(), { src: 'media/still.webp', alt: 'The Kaiju terminal with six panes' })) })
+main().catch((e) => {
+  console.warn(`The live terminal does not run: ${e.message}`)
+  live.dataset.live = 'off'
+  canvas.replaceWith(Object.assign(new Image(), { src: `${BASE}media/still.webp`, alt: 'The Kaiju terminal with six panes', className: 'absolute inset-0 size-full' }))
+})

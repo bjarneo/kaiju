@@ -1,0 +1,30 @@
+---
+import { VERSION } from 'virtual:kaiju'
+import license from '../assets/fonts/OFL-JetBrainsMono.txt?url'
+
+const base = import.meta.env.BASE_URL
+const repo = 'https://github.com/bjarneo/kaiju'
+---
+
+<footer class="relative mt-28 overflow-clip px-side pb-10 md:mt-36">
+  <picture>
+    <source type="image/avif" srcset={`${base}media/ground.avif`} />
+    <img
+      class="-mb-8 -ml-side w-full max-w-[88rem] [mask-composite:intersect] [mask-image:linear-gradient(transparent,#000_30%,#000_80%,transparent),linear-gradient(90deg,#000_70%,transparent)] max-md:mb-2"
+      src={`${base}media/ground.webp`}
+      width="2000"
+      height="674"
+      alt=""
+      loading="lazy"
+    />
+  </picture>
+  <nav class="relative flex flex-wrap gap-x-9 gap-y-4 text-lg" aria-label="Links">
+    <a href={repo}>Source</a>
+    <a href={`${repo}/blob/main/MANUAL.md`}>Manual</a>
+    <a href={`${repo}/blob/main/skills/kaiju/SKILL.md`}>Agent skill</a>
+    <a href={`${repo}/issues`}>Issues</a>
+    <a href="https://github.com/bjarneo/omarchy-kaiju-theme">Theme for Omarchy</a>
+    <a href="https://x.com/iamdothash" rel="me">@iamdothash on X</a>
+  </nav>
+  <small class="mt-10 block max-w-[86ch] text-[.8125rem] text-smoke [&_a]:text-ash">Version {VERSION}, under the <a href={`${repo}/blob/main/LICENSE`}>MIT license</a>. The terminal on this page runs the shader code of Kaiju in WebGL 2. The panes show small animations of this page, and the next tab replays a recording of <a href="https://github.com/bjarneo/cliamp">cliamp</a>. The type is JetBrains Mono, Noto Sans CJK and Noto Serif CJK, under the <a href={license}>SIL Open Font License</a>.</small>
+</footer>

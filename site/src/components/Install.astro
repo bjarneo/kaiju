@@ -1,0 +1,60 @@
+---
+// One stroke of the red paint.
+const steps = [
+  {
+    title: 'Install the packages. These names are for Arch.',
+    code: 'sudo pacman -S --needed git make clang wayland libxkbcommon mesa freetype2 harfbuzz fontconfig libpng libjpeg-turbo libwebp',
+  },
+  {
+    title: 'Install Blood.',
+    code: `curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+sh install.sh --version 0.0.22
+export PATH="$HOME/.blood/bin:$PATH"`,
+  },
+  {
+    title: 'Build Kaiju and start it.',
+    code: `git clone https://github.com/bjarneo/kaiju
+cd kaiju
+make install
+~/.local/bin/kaiju`,
+  },
+]
+---
+
+<section class="relative isolate mt-28 pt-20 pb-76 text-bone selection:bg-ink md:mt-36 md:py-28" id="install" aria-labelledby="install-title">
+  <div class="absolute inset-0 -left-[2.5vw] -z-1 bg-[url(../assets/stroke-tall.webp)] bg-size-[100%_100%] bg-no-repeat md:bg-[url(../assets/stroke.webp)]"></div>
+  <div class="mx-auto w-column">
+    <div class="max-md:pr-3 md:max-w-[min(66%,52rem)]">
+      <h2 id="install-title">Install</h2>
+      <p class="mt-4 text-balance">Kaiju is for Linux only. It needs a Wayland desktop. <a class="decoration-bone/70" href="https://github.com/bjarneo/kaiju/releases/latest">Download a build</a>, or build Kaiju in {steps.length} steps.</p>
+      <ol class="mt-10 space-y-9">
+        {steps.map(({ title, code }, i) => (
+          <li data-step>
+            <p class="flex items-baseline gap-3 font-bold">
+              <span aria-hidden="true">{i + 1}</span>
+              <span class="text-balance">{title}</span>
+              <button class="relative ml-auto shrink-0 font-normal underline decoration-bone/70 underline-offset-[.3em] after:absolute after:-inset-3 hover:decoration-bone" type="button">Copy</button>
+            </p>
+            <pre class="mt-2 text-[.9375rem] wrap-anywhere whitespace-pre-wrap"><code>{code}</code></pre>
+          </li>
+        ))}
+      </ol>
+    </div>
+  </div>
+  <span class="pointer-events-none absolute right-[calc(var(--spacing-side)*.8)] bottom-6 font-serif text-[7rem] leading-[1.02] font-black whitespace-nowrap select-none md:top-1/2 md:bottom-auto md:-translate-y-1/2 md:text-[clamp(5rem,13vw,13rem)] md:[writing-mode:vertical-rl]" lang="ja" aria-hidden="true">導入</span>
+</section>
+
+<script>
+  for (const step of document.querySelectorAll('[data-step]')) {
+    const button = step.querySelector('button')
+    button.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(step.querySelector('code').textContent)
+        button.textContent = 'Copied'
+      } catch {
+        button.textContent = 'Select the text'
+      }
+      setTimeout(() => { button.textContent = 'Copy' }, 1600)
+    })
+  }
+</script>

@@ -1,0 +1,20 @@
+---
+// A block of code. The colors are the colors of the terminal.
+import { Code } from 'astro:components'
+
+const { code, lang = 'sh', label } = Astro.props
+const color = (foreground, ...scope) => ({ scope, settings: { foreground } })
+const theme = {
+  name: 'kaiju',
+  type: 'dark',
+  colors: { 'editor.background': '#121111', 'editor.foreground': '#ddd6ca' },
+  tokenColors: [
+    color('#948b84', 'comment'),
+    color('#e0a9b8', 'entity.name.command', 'entity.name.tag', 'storage', 'support.type'),
+    color('#dcb878', 'constant.numeric'),
+    color('#9fb8b5', 'variable.other.normal.shell', 'punctuation.definition.variable.shell', 'support.variable'),
+  ],
+}
+---
+
+<Code class="mt-5 overflow-x-auto px-5 py-4 text-sm" code={code} lang={lang} theme={theme} aria-label={label} />

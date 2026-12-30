@@ -1,0 +1,26 @@
+---
+import Example from './Example.astro'
+import Section from './Section.astro'
+
+const shader = `void mainImage(out vec4 color, in vec2 at) {
+    vec2 uv = at / iResolution.xy;
+    uv.x += sin(uv.y * 20.0 + iTime * 2.0) * 0.002;
+    color = texture(iChannel0, uv);
+}`
+const settings = `shader = phosphor
+opacity = 0.9
+background-image = omarchy
+layout = main
+key = alt+shift+enter=split-right
+key = alt+enter=split-down`
+---
+
+<Section title="Settings">
+  <p>The first start writes <code class="text-bone">~/.config/kaiju/config</code> with all settings. Open windows follow when you save the file.</p>
+  <Example code={settings} lang="systemd" label="Example of the settings file" />
+</Section>
+
+<Section title="Your own shader">
+  <p>Save this as <code class="text-bone">~/.config/kaiju/shaders/wave.glsl</code>. Then run <code class="text-bone">kaiju shader wave</code>. All open windows follow at once.</p>
+  <Example code={shader} lang="glsl" label="Code of the shader" />
+</Section>

@@ -1,0 +1,9 @@
+---
+// A part of the page: the name at the left, and the content at the right.
+const { title } = Astro.props
+---
+
+<section class="mx-auto mt-28 grid w-column gap-x-12 gap-y-8 md:mt-36 lg:grid-cols-[1fr_2fr]">
+  <h2>{title}</h2>
+  <div class="min-w-0 max-w-[50rem] lg:pt-2"><slot /></div>
+</section>

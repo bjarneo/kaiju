@@ -101,4 +101,4 @@ npx skills add bjarneo/kaiju
 
 ## License
 
-Kaiju has the [MIT license](LICENSE). The Wayland protocols in `native/protocol` and the fonts in `docs/fonts` keep their own licenses. The music of the film is a public domain recording from [Musopen](https://musopen.org/music/777-peer-gynt-suite-no-1-op-46/).
+Kaiju has the [MIT license](LICENSE). The Wayland protocols in `native/protocol` and the fonts in `site/src/assets/fonts` keep their own licenses. The music of the film is a public domain recording from [Musopen](https://musopen.org/music/777-peer-gynt-suite-no-1-op-46/).

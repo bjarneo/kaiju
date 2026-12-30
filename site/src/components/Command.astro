@@ -1,0 +1,8 @@
+---
+// One command: its name, and the choices that it takes.
+const { name, role } = Astro.props
+const id = name.replaceAll(' ', '-')
+---
+
+<b class="font-normal text-ash md:py-0.5" id={id}>{name}</b>
+<div class="flex flex-wrap items-center max-md:-ml-6" role={role} aria-labelledby={role && id}><slot /></div>
