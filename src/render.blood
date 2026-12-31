@@ -422,11 +422,81 @@ priv fn Renderer.build(mut r: Renderer, k: u64, t: Term, v: View, cfg: Config, o
         r.now.under[row].clear()
         r.now.over[row].clear()
         let y = (l.y + row * c.h).to_i64()
-        let cells = t.grid.row(slot)
+        let rinfo = t.grid.info[slot]
+        let row_cols = if some_selected || some_hover { cols } else { std.num.min(cols, rinfo.used.to_u64()) }
+        if is_compact_ascii(rinfo.wide) {
+            // Ultra-fast compact ASCII / RLE-styled ASCII row path: no links, no wide chars, no clusters!
+            let bytes = t.grid.ascii_row(slot)
+            let is_styled = rinfo.wide != NO_WIDE
+            let sbase = if is_styled { span_block_of(rinfo.wide) * SPAN_STRIDE } else { 0 }
+            let sn = if is_styled { span_count_of(rinfo.wide) } else { 0 }
+            let sk: u64 = 0
+            let sp_end: u64 = if sk < sn { (t.grid.spans[sbase + sk] >> 16).to_u64() } else { 0 }
+            let cur_sid: u64 = if sk < sn { (t.grid.spans[sbase + sk] & 0xffff).to_u64() } else { 0 }
+            let last_style: u64 = 0
+            let paint = plain
+            let skip: u64 = 0
+            for x in 0..row_cols {
+                if is_styled {
+                    while sk < sn && x >= sp_end {
+                        sk += 1
+                        if sk < sn {
+                            sp_end = (t.grid.spans[sbase + sk] >> 16).to_u64()
+                            cur_sid = (t.grid.spans[sbase + sk] & 0xffff).to_u64()
+                        } else {
+                            cur_sid = 0
+                        }
+                    }
+                }
+                let b = bytes[x]
+                if b == 0 && !some_selected { continue }
+                let id = if b == 0 { 0u64 } else { cur_sid }
+                if id != last_style { paint = paint_of(t, t.styles.list[id], base_fg, base_bg, cfg, opacity); last_style = id }
+                let p = paint
+                if some_selected {
+                    if s.select is .Some(range) { if range.has(abs, x) { p = chosen; p.attr = paint.attr } }
+                }
+                let px = (l.x + x * c.w).to_i64()
+                if p.filled {
+                    let joined = false
+                    let un = r.now.under[row].len()
+                    if un > 0 {
+                        let q = r.now.under[row][un - 1]
+                        if q.color == p.bg && q.y.to_i64() == y && q.x.to_i64() + q.w.to_i64() == px && q.h.to_u64() == c.h {
+                            r.now.under[row][un - 1].w += c.w.to_u16()
+                            joined = true
+                        }
+                    }
+                    if !joined { r.now.under[row].push(box_quad(px, y, c.w, c.h, p.bg)) }
+                }
+                if p.attr & (UNDERLINE_MASK | STRIKE | OVERLINE) != 0 { r.lines_into(row, p, px, y, c.w) }
+                if some_hover { if s.hover is .Some(range) { if range.has(abs, x) { r.now.over[row].push(box_quad(px, y + c.under.to_i64(), c.w, c.thick, p.fg)) } } }
+                if x < skip || b == 0 || b == 32 { continue }
+                let cp = b.to_u32()
+                let face = ((p.attr & BOLD) | ((p.attr & ITALIC) >> 1)).to_u64()
+                if ligatures && joins(cp) && x + 1 < row_cols && joins(bytes[x + 1].to_u32()) && !some_selected && (!is_styled || x + 1 < sp_end) {
+                    r.run_buf.clear()
+                    let end = x
+                    let max_end = if is_styled && sp_end < row_cols { sp_end } else { row_cols }
+                    while end < max_end && end < x + 24 && joins(bytes[end].to_u32()) {
+                        r.run_buf.push_byte(bytes[end])
+                        end += 1
+                    }
+                    for g in r.fonts.shape(face, r.run_buf, 1) { r.now.over[row].push(glyph_quad(r.fonts.list[g.glyph], px + g.x.to_i64(), y, p.fg)) }
+                    skip = end
+                    continue
+                }
+                let g = r.fonts.list[r.fonts.get(face, cp, 1, false)]
+                if g.w > 0 { r.now.over[row].push(glyph_quad(g, px, y, p.fg)) }
+            }
+            r.now.gen[row] = if some_selected || some_hover { 0 } else { gen }
+            r.now.slot[row] = slot
+            continue
+        }
+        let cells = t.grid.wide_row(rinfo.wide.to_u64())
         let last_style: u64 = 0
         let paint = plain
         let skip: u64 = 0
-        let row_cols = if some_selected || some_hover { cols } else { std.num.min(cols, t.grid.info[slot].used.to_u64()) }
         for x in 0..row_cols {
             let cell = cells[x]
             if cell == 0 && !some_selected { continue }
@@ -591,10 +661,10 @@ priv fn Renderer.add_cursor(mut r: Renderer, t: Term, s: Scene, l: Layout, cfg: 
     let c = r.fonts.cell
     let row = t.cur.y + t.view
     if row >= std.num.min(t.rows, l.rows) || t.cur.x >= l.cols { return out }
-    let cells = t.grid.row(t.shown(row))
+    let slot = t.shown(row)
     let col = t.cur.x
-    if cells[col] & TAIL != 0 && col > 0 { col -= 1 }
-    let cell = cells[col]
+    if t.grid.cell(slot, col) & TAIL != 0 && col > 0 { col -= 1 }
+    let cell = t.grid.cell(slot, col)
     let wide: u64 = if cell & WIDE != 0 { 2 } else { 1 }
     let x = (l.x + col * c.w).to_i64()
     let y = (l.y + row * c.h).to_i64()

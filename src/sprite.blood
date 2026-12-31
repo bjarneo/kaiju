@@ -6,20 +6,42 @@ pub struct Canvas { pub w: u64, pub h: u64, pub a: Vec<u8> }
 
 pub fn Canvas.new(w: u64, h: u64) -> Canvas { Canvas { w, h, a: Vec.filled(w * h, 0u8) } }
 
+@inline(always)
+@overflow(wrap)
+priv fn fill_u8_inline(mut dst: [u8], v: u8) {
+    for k in 0..dst.len() { dst[k] = v }
+}
+
 /// Fill an exact integer pixel box with alpha 255.
-@inline
+/// Uses bulk `fill` for full-width spans and matched-length inline loop for narrow rects (zero `memset` PLT overhead).
+@inline(always)
 @overflow(wrap)
 priv fn Canvas.rect_solid(mut c: Canvas, ix0: u64, iy0: u64, ix1: u64, iy1: u64) {
     if ix1 <= ix0 || iy1 <= iy0 { return }
     let w = c.w
-    for y in iy0..iy1 {
-        let base = y * w
-        std.slice.fill(mut c.a.slice_mut(base + ix0, base + ix1), 255u8)
+    if ix0 == 0 && ix1 == w {
+        std.slice.fill(mut c.a.slice_mut(iy0 * w, iy1 * w), 255u8)
+        return
+    }
+    let span = ix1 - ix0
+    let a = c.a.slice_mut(0, w * c.h)
+    let base = iy0 * w + ix0
+    if span >= 32 {
+        for _ in iy0..iy1 {
+            std.slice.fill(mut a[base..base + span], 255u8)
+            base += w
+        }
+        return
+    }
+    for _ in iy0..iy1 {
+        fill_u8_inline(mut a[base..base + span], 255u8)
+        base += w
     }
 }
 
 /// Fill a box. The edges can be parts of a pixel.
 @inline
+@overflow(wrap)
 priv fn Canvas.rect(mut c: Canvas, x0: f32, y0: f32, x1: f32, y1: f32, alpha: f32) {
     let w = c.w.to_f32()
     let h = c.h.to_f32()
@@ -36,14 +58,13 @@ priv fn Canvas.rect(mut c: Canvas, x0: f32, y0: f32, x1: f32, y1: f32, alpha: f3
         let iy1 = ay1.to_u64()
         let v = (std.f32.clamp(alpha, 0.0, 1.0) * 255.0 + 0.5).to_u8()
         if v == 255 {
-            for y in iy0..iy1 {
-                let base = y * c.w
-                std.slice.fill(mut c.a.slice_mut(base + ix0, base + ix1), 255u8)
-            }
+            c.rect_solid(ix0, iy0, ix1, iy1)
         } else {
+            let cw = c.w
+            let a = c.a.slice_mut(0, cw * c.h)
             for y in iy0..iy1 {
-                let base = y * c.w
-                for x in ix0..ix1 { if v > c.a[base + x] { c.a[base + x] = v } }
+                let base = y * cw
+                for x in ix0..ix1 { if v > a[base + x] { a[base + x] = v } }
             }
         }
         return
@@ -192,21 +213,21 @@ priv const OCTANT_BITS: [u8; 230] = [
     0xf7, 0xf8, 0xf9, 0xfb, 0xfd, 0xfe
 ]
 
+@overflow(wrap)
 priv fn Canvas.octant(mut c: Canvas, idx: u32) {
     if idx >= 230 { return }
     let w = c.w
-    let fw = w.to_f32()
-    let fh = c.h.to_f32()
+    let h = c.h
     let bits = OCTANT_BITS[idx.to_u64()].to_u32()
-    let mx = std.f32.round(fw * 0.5).to_u64()
-    let ys: [u64; 5] = [0, std.f32.round(fh * 0.25).to_u64(), std.f32.round(fh * 0.5).to_u64(), std.f32.round(fh * 0.75).to_u64(), c.h]
+    let mx = (w + 1) >> 1
+    let ys: [u64; 5] = [0, (h + 2) >> 2, (h + 1) >> 1, (h * 3 + 2) >> 2, h]
     for row in 0..4u64 {
         let pair = (bits >> (row * 2).to_u32()) & 3
         if pair == 0 { continue }
         let y0 = ys[row]
         let y1 = ys[row + 1]
         if pair == 3 {
-            if y1 > y0 { std.slice.fill(mut c.a.slice_mut(y0 * w, y1 * w), 255u8) }
+            c.rect_solid(0, y0, w, y1)
         } else if pair == 1 {
             c.rect_solid(0, y0, mx, y1)
         } else {
@@ -216,24 +237,26 @@ priv fn Canvas.octant(mut c: Canvas, idx: u32) {
 }
 
 /// Draw Symbols for Legacy Computing U+1FB00..U+1FB9B.
+@overflow(wrap)
 priv fn Canvas.legacy(mut c: Canvas, i: u32, solid_shades: bool) {
     let w = c.w
+    let h = c.h
     let fw = w.to_f32()
-    let fh = c.h.to_f32()
+    let fh = h.to_f32()
     // Sextants: U+1FB00..U+1FB3B
     if i <= 0x3b {
         let bits = i + 1
         if bits >= 21 { bits += 1 }
         if bits >= 42 { bits += 1 }
-        let mx = std.f32.round(fw * 0.5).to_u64()
-        let ys: [u64; 4] = [0, std.f32.round(fh / 3.0).to_u64(), std.f32.round(fh * 2.0 / 3.0).to_u64(), c.h]
+        let mx = (w + 1) >> 1
+        let ys: [u64; 4] = [0, (h * 2 + 3) / 6, (h * 4 + 3) / 6, h]
         for row in 0..3u64 {
             let pair = (bits >> (row * 2).to_u32()) & 3
             if pair == 0 { continue }
             let y0 = ys[row]
             let y1 = ys[row + 1]
             if pair == 3 {
-                if y1 > y0 { std.slice.fill(mut c.a.slice_mut(y0 * w, y1 * w), 255u8) }
+                c.rect_solid(0, y0, w, y1)
             } else if pair == 1 {
                 c.rect_solid(0, y0, mx, y1)
             } else {
@@ -326,73 +349,128 @@ priv fn Canvas.legacy(mut c: Canvas, i: u32, solid_shades: bool) {
         0x94 => { c.shade(0, 0, c.w / 2, c.h, 2, solid_shades); c.rect(std.f32.round(fw / 2.0), 0.0, fw, fh, 1.0) }
         0x95 | 0x96 => {
             let inv = i == 0x96
-            let ch_max = std.num.max(c.h, 1)
-            let cw_max = std.num.max(c.w, 1)
-            for y in 0..c.h {
-                let row = y * 4 / ch_max
-                let base = y * c.w
-                for x in 0..c.w {
-                    let col = x * 4 / cw_max
-                    if ((row + col) & 1 == 0) != inv { c.a[base + x] = 255 }
+            let xs: [u64; 5] = [0, (c.w + 3) / 4, (c.w + 1) / 2, (c.w * 3 + 3) / 4, c.w]
+            let ys: [u64; 5] = [0, (c.h + 3) / 4, (c.h + 1) / 2, (c.h * 3 + 3) / 4, c.h]
+            for r in 0..4u64 {
+                for col in 0..4u64 {
+                    if (((r + col) & 1) == 0) != inv { c.rect_solid(xs[col], ys[r], xs[col + 1], ys[r + 1]) }
                 }
             }
         }
         0x97 => {
-            let ch_max = std.num.max(c.h, 1)
-            for y in 0..c.h {
-                if (y * 4 / ch_max) & 1 == 1 {
-                    let base = y * c.w
-                    std.slice.fill(mut c.a.slice_mut(base, base + c.w), 255u8)
-                }
-            }
+            let ys: [u64; 5] = [0, (c.h + 3) / 4, (c.h + 1) / 2, (c.h * 3 + 3) / 4, c.h]
+            if ys[2] > ys[1] { std.slice.fill(mut c.a.slice_mut(ys[1] * w, ys[2] * w), 255u8) }
+            if ys[4] > ys[3] { std.slice.fill(mut c.a.slice_mut(ys[3] * w, ys[4] * w), 255u8) }
         }
         0x98 => {
-            let sw = 4.0 / fw; let sh = 4.0 / fh
-            let w = c.w
-            for y in 0..c.h {
-                let fy = y.to_f32() * sh
-                let base = y * w
-                for x in 0..w {
-                    let t0 = x.to_f32() * sw + fy
-                    let b0 = t0.to_i64()
-                    let b1 = (t0 + sw + sh).to_i64()
-                    if b0 == b1 {
-                        if (b0 & 1) == 0 { c.a[base + x] = 255 }
-                        continue
-                    }
-                    let n: u32 = 0
-                    for sy in 0..4u32 {
-                        let ty = fy + (sy.to_f32() + 0.5) * 0.25 * sh
-                        for sx in 0..4u32 {
-                            if (((x.to_f32() + (sx.to_f32() + 0.5) * 0.25) * sw + ty).to_i64() & 1) == 0 { n += 1 }
+            // Division-free integer diagonal bands: band = floor(4*(x*h + y*w) / (w*h)).
+            let wh = w * h
+            let wh2 = wh * 2
+            let span4 = 4 * (w + h)
+            let h4 = 4 * h
+            let h2 = 2 * h
+            let w2 = 2 * w
+            let a = c.a.slice_mut(0, wh)
+            if span4 < wh {
+                for y in 0..h {
+                    let sum = y * w * 4
+                    let b0: u64 = 0
+                    let next_band = wh
+                    while sum >= next_band { b0 += 1; next_band += wh }
+                    let base = y * w
+                    for x in 0..w {
+                        while sum >= next_band { b0 += 1; next_band += wh }
+                        if sum + span4 < next_band {
+                            if (b0 & 1) == 0 { a[base + x] = 255 }
+                        } else {
+                            let thresh = next_band * 2
+                            let base_sub = (8 * x + 1) * h + (8 * y + 1) * w
+                            let n: u32 = 0
+                            for sy in 0..4u64 {
+                                let s = base_sub + sy * w2
+                                if s < thresh { n += 1 }
+                                if s + h2 < thresh { n += 1 }
+                                if s + h4 < thresh { n += 1 }
+                                if s + h4 + h2 < thresh { n += 1 }
+                            }
+                            let cnt = if (b0 & 1) == 0 { n } else { 16 - n }
+                            if cnt > 0 { a[base + x] = ((cnt * 255 + 8) >> 4).to_u8() }
                         }
+                        sum += h4
                     }
-                    if n > 0 { c.a[base + x] = ((n * 255 + 8) >> 4).to_u8() }
+                }
+            } else {
+                let sw = 4.0 / fw; let sh = 4.0 / fh
+                for y in 0..h {
+                    let fy = y.to_f32() * sh
+                    let base = y * w
+                    for x in 0..w {
+                        let n: u32 = 0
+                        for sy in 0..4u32 {
+                            let ty = fy + (sy.to_f32() + 0.5) * 0.25 * sh
+                            for sx in 0..4u32 {
+                                if (((x.to_f32() + (sx.to_f32() + 0.5) * 0.25) * sw + ty).to_i64() & 1) == 0 { n += 1 }
+                            }
+                        }
+                        if n > 0 { a[base + x] = ((n * 255 + 8) >> 4).to_u8() }
+                    }
                 }
             }
         }
         0x99 => {
-            let sw = 4.0 / fw; let sh = 4.0 / fh
-            let w = c.w
-            for y in 0..c.h {
-                let fy = 4.0 + y.to_f32() * sh
-                let base = y * w
-                for x in 0..w {
-                    let fx0 = x.to_f32() * sw
-                    let lo = (fy - (fx0 + sw)).to_i64()
-                    let hi = (fy + sh - fx0).to_i64()
-                    if lo == hi {
-                        if (lo & 1) == 0 { c.a[base + x] = 255 }
-                        continue
-                    }
-                    let n: u32 = 0
-                    for sy in 0..4u32 {
-                        let ty = fy + (sy.to_f32() + 0.5) * 0.25 * sh
-                        for sx in 0..4u32 {
-                            if ((ty - (x.to_f32() + (sx.to_f32() + 0.5) * 0.25) * sw).to_i64() & 1) == 0 { n += 1 }
+            // Division-free integer anti-diagonal bands: band = floor((4*w*h + 4*y*w - 4*x*h) / (w*h)).
+            let wh = w * h
+            let span4 = 4 * (w + h)
+            let h4 = 4 * h
+            let w4 = 4 * w
+            let h2 = 2 * h
+            let w2 = 2 * w
+            let a = c.a.slice_mut(0, wh)
+            if span4 < wh {
+                for y in 0..h {
+                    let hi_sum = 4 * wh + 4 * y * w + w4
+                    let lo_sum = 4 * wh + 4 * y * w - h4
+                    let b_lo: u64 = 0
+                    let lo_next = wh
+                    while lo_sum >= lo_next { b_lo += 1; lo_next += wh }
+                    let base = y * w
+                    for x in 0..w {
+                        while lo_sum < lo_next - wh { b_lo -= 1; lo_next -= wh }
+                        if hi_sum < lo_next {
+                            if (b_lo & 1) == 0 { a[base + x] = 255 }
+                        } else {
+                            let thresh = lo_next * 2
+                            let base_sub = 8 * wh + (8 * y + 1) * w - (8 * x + 1) * h
+                            let n: u32 = 0
+                            for sy in 0..4u64 {
+                                let s = base_sub + sy * w2
+                                if s < thresh { n += 1 }
+                                if s - h2 < thresh { n += 1 }
+                                if s - h4 < thresh { n += 1 }
+                                if s - h4 - h2 < thresh { n += 1 }
+                            }
+                            let cnt = if (b_lo & 1) == 0 { n } else { 16 - n }
+                            if cnt > 0 { a[base + x] = ((cnt * 255 + 8) >> 4).to_u8() }
                         }
+                        lo_sum -= h4
+                        hi_sum -= h4
                     }
-                    if n > 0 { c.a[base + x] = ((n * 255 + 8) >> 4).to_u8() }
+                }
+            } else {
+                let sw = 4.0 / fw; let sh = 4.0 / fh
+                for y in 0..h {
+                    let fy = 4.0 + y.to_f32() * sh
+                    let base = y * w
+                    for x in 0..w {
+                        let n: u32 = 0
+                        for sy in 0..4u32 {
+                            let ty = fy + (sy.to_f32() + 0.5) * 0.25 * sh
+                            for sx in 0..4u32 {
+                                if ((ty - (x.to_f32() + (sx.to_f32() + 0.5) * 0.25) * sw).to_i64() & 1) == 0 { n += 1 }
+                            }
+                        }
+                        if n > 0 { a[base + x] = ((n * 255 + 8) >> 4).to_u8() }
+                    }
                 }
             }
         }
@@ -473,37 +551,42 @@ priv fn Canvas.hourglass(mut c: Canvas, top_bot: bool) {
     }
 }
 
+@overflow(wrap)
 priv fn Canvas.shade(mut c: Canvas, x0: u64, y0: u64, x1: u64, y1: u64, level: u32, solid: bool) {
     if solid {
         c.rect(x0.to_f32(), y0.to_f32(), x1.to_f32(), y1.to_f32(), level.to_f32() * 0.25)
         return
     }
+    let w = c.w
+    let a = c.a.slice_mut(0, w * c.h)
     if level == 1 {
         let y = y0 + (y0 & 1)
         while y < y1 {
-            let base = y * c.w
+            let base = y * w
             let x = x0 + (x0 & 1)
-            while x < x1 { c.a[base + x] = 255; x += 2 }
+            while x < x1 { a[base + x] = 255; x += 2 }
             y += 2
         }
     } else if level == 2 {
         for y in y0..y1 {
-            let base = y * c.w
+            let base = y * w
             let x = x0 + ((x0 + y) & 1)
-            while x < x1 { c.a[base + x] = 255; x += 2 }
+            while x < x1 { a[base + x] = 255; x += 2 }
         }
     } else {
         for y in y0..y1 {
-            let base = y * c.w
+            let base = y * w
             if y & 1 == 0 {
-                std.slice.fill(mut c.a.slice_mut(base + x0, base + x1), 255u8)
+                std.slice.fill(mut a[base + x0..base + x1], 255u8)
             } else {
-                for x in x0..x1 { if x & 1 == 0 { c.a[base + x] = 255 } }
+                let x = x0 + (x0 & 1)
+                while x < x1 { a[base + x] = 255; x += 2 }
             }
         }
     }
 }
 
+@overflow(wrap)
 priv fn Canvas.line_art(mut c: Canvas, i: u32, t: f32) {
     let w = c.w.to_f32()
     let h = c.h.to_f32()
@@ -554,6 +637,8 @@ priv fn Canvas.line_art(mut c: Canvas, i: u32, t: f32) {
     c.arm(false, true, d, u, l, r, cy, cx, hy, t)
 }
 
+@inline
+@overflow(wrap)
 priv fn Canvas.arm(mut c: Canvas, flat: bool, far: bool, kind: u32, back: u32, side1: u32, side2: u32, mid: f32, line: f32, over: f32, t: f32) {
     if kind == 0 { return }
     let end = if far { if flat { c.w.to_f32() } else { c.h.to_f32() } } else { 0.0 }
@@ -572,6 +657,8 @@ priv fn Canvas.arm(mut c: Canvas, flat: bool, far: bool, kind: u32, back: u32, s
     c.bar(flat, start, end, line, if kind == 2 { t * 2.0 } else { t })
 }
 
+@inline
+@overflow(wrap)
 priv fn Canvas.bar(mut c: Canvas, flat: bool, a: f32, b: f32, line: f32, t: f32) {
     let from = std.f32.min(a, b)
     let to = std.f32.max(a, b)

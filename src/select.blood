@@ -37,7 +37,7 @@ pub fn Term.slot_of(t: Term, row: u64) -> Option<u64> {
 priv fn Term.cell_at(t: Term, p: Point) -> u64 {
     let .Some(slot) = t.slot_of(p.row) else { return 0 }
     if p.col >= t.cols { return 0 }
-    t.grid.cells[slot * t.cols + p.col]
+    t.grid.cell(slot, p.col)
 }
 
 priv fn Term.wraps(t: Term, row: u64) -> bool {
@@ -102,12 +102,22 @@ priv fn Term.quote_at(t: Term, p: Point) -> Option<Range> {
     let target_idx: u64 = 0
     for row in r0..r1 + 1 {
         let .Some(slot) = t.slot_of(row) else { continue }
-        let cells = t.grid.row(slot)
-        for x in 0..t.cols {
-            let c = cells[x]
-            if row == p.row && x == p.col { target_idx = pts.len() }
-            pts.push(Point { row, col: x })
-            cps.push(if c & (TAIL | CLUSTER) != 0 { 0 } else { cell_cp(c) })
+        let w = t.grid.info[slot].wide
+        if is_compact_ascii(w) {
+            let bytes = t.grid.ascii_row(slot)
+            for x in 0..t.cols {
+                if row == p.row && x == p.col { target_idx = pts.len() }
+                pts.push(Point { row, col: x })
+                cps.push(bytes[x].to_u32())
+            }
+        } else {
+            let cells = t.grid.wide_row(w.to_u64())
+            for x in 0..t.cols {
+                let c = cells[x]
+                if row == p.row && x == p.col { target_idx = pts.len() }
+                pts.push(Point { row, col: x })
+                cps.push(if c & (TAIL | CLUSTER) != 0 { 0 } else { cell_cp(c) })
+            }
         }
     }
     // Scan left-to-right maintaining a stack of open quotes to find the innermost enclosing pair.
@@ -252,27 +262,78 @@ pub fn Term.step_line(t: Term, p: Point, delta: i64) -> Point {
 @overflow(wrap)
 pub fn Term.text_of(t: Term, r: Range) -> str {
     let n_rows = if r.to.row >= r.from.row { r.to.row - r.from.row + 1 } else { 0 }
+    if n_rows == 1 {
+        let .Some(slot) = t.slot_of(r.from.row) else { return "" }
+        let from = r.from.col
+        let to = r.to.col + 1
+        let rinfo = t.grid.info[slot]
+        let wraps = rinfo.flags & WRAPPED != 0 && !r.is_box && to == t.cols
+        let end = if wraps { to } else { std.num.min(to, std.num.max(from, rinfo.used.to_u64())) }
+        if is_compact_ascii(rinfo.wide) {
+            let bytes = t.grid.ascii_row(slot)
+            if !wraps { while end > from && (bytes[end - 1] == 0 || bytes[end - 1] == 32) { end -= 1 } }
+            let len = end - from
+            if len == 0 { return "" }
+            if len <= 256 {
+                let buf: [u8; 256] = [0u8; 256]
+                for k in 0..len {
+                    let b = bytes[from + k]
+                    buf[k] = if b == 0 { 32u8 } else { b }
+                }
+                return std.text.from_utf8_lossy(buf[0..len])
+            }
+        } else if (rinfo.flags & HAS_COMPLEX) == 0 {
+            let cells = t.grid.wide_row(rinfo.wide.to_u64())
+            if !wraps { while end > from && (cells[end - 1] & CP_MASK == 0 || cells[end - 1] & CP_MASK == 32) && cells[end - 1] & TAIL == 0 { end -= 1 } }
+            let len = end - from
+            if len == 0 { return "" }
+            if len <= 256 {
+                let buf: [u8; 256] = [0u8; 256]
+                let all_ascii = true
+                for k in 0..len {
+                    let c = cells[from + k]
+                    if (c & (CLUSTER | TAIL | FILLER)) != 0 { all_ascii = false; break }
+                    let cp = (c & CP_MASK).to_u32()
+                    if cp >= 128 { all_ascii = false; break }
+                    buf[k] = if cp == 0 { 32u8 } else { cp.to_u8() }
+                }
+                if all_ascii { return std.text.from_utf8_lossy(buf[0..len]) }
+            }
+        }
+    }
     let out = std.text.with_capacity(std.num.min(n_rows * t.cols, 1 << 20))
     for row in r.from.row..r.to.row + 1 {
         let .Some(slot) = t.slot_of(row) else { continue }
         let from = if row == r.from.row || r.is_box { r.from.col } else { 0 }
         let to = if row == r.to.row || r.is_box { r.to.col + 1 } else { t.cols }
-        let cells = t.grid.row(slot)
-        let wraps = t.grid.info[slot].flags & WRAPPED != 0 && !r.is_box && to == t.cols
-        let end = if wraps { to } else { std.num.min(to, std.num.max(from, t.grid.info[slot].used.to_u64())) }
-        if !wraps { while end > from && (cells[end - 1] & CP_MASK == 0 || cells[end - 1] & CP_MASK == 32) && cells[end - 1] & TAIL == 0 { end -= 1 } }
-        let x = from
-        while x < end {
-            let c = cells[x]
-            if (c & (CLUSTER | TAIL | FILLER)) == 0 {
-                let cp = (c & CP_MASK).to_u32()
-                if cp == 0 { out.push_byte(32) }
-                else if cp < 128 { out.push_byte(cp.to_u8()) }
-                else { out.push_scalar(cp) }
-            } else if c & (TAIL | FILLER) == 0 {
-                out.push(t.clusters.list[c & CP_MASK])
+        let rinfo = t.grid.info[slot]
+        let wraps = rinfo.flags & WRAPPED != 0 && !r.is_box && to == t.cols
+        let end = if wraps { to } else { std.num.min(to, std.num.max(from, rinfo.used.to_u64())) }
+        if is_compact_ascii(rinfo.wide) {
+            let bytes = t.grid.ascii_row(slot)
+            if !wraps { while end > from && (bytes[end - 1] == 0 || bytes[end - 1] == 32) { end -= 1 } }
+            let x = from
+            while x < end {
+                let b = bytes[x]
+                out.push_byte(if b == 0 { 32u8 } else { b })
+                x += 1
             }
-            x += 1
+        } else {
+            let cells = t.grid.wide_row(rinfo.wide.to_u64())
+            if !wraps { while end > from && (cells[end - 1] & CP_MASK == 0 || cells[end - 1] & CP_MASK == 32) && cells[end - 1] & TAIL == 0 { end -= 1 } }
+            let x = from
+            while x < end {
+                let c = cells[x]
+                if (c & (CLUSTER | TAIL | FILLER)) == 0 {
+                    let cp = (c & CP_MASK).to_u32()
+                    if cp == 0 { out.push_byte(32) }
+                    else if cp < 128 { out.push_byte(cp.to_u8()) }
+                    else { out.push_scalar(cp) }
+                } else if c & (TAIL | FILLER) == 0 {
+                    out.push(t.clusters.list[c & CP_MASK])
+                }
+                x += 1
+            }
         }
         if row < r.to.row && !wraps { out.push_byte(10) }
     }
@@ -317,20 +378,29 @@ pub fn Term.last_command_output(t: Term) -> Option<str> {
     if t.grid.count == 0 { return .None }
     let first = t.grid.dropped
     let last = first + t.grid.count - 1
+    let head = t.grid.head
+    let cap = t.grid.cap
+    let order = t.grid.order.view_of()
+    let info = t.grid.info.view_of()
     // Find the most recent OUTPUT row.
     let start: Option<u64> = .None
     let r = last + 1
     while r > first {
         r -= 1
-        let .Some(slot) = t.slot_of(r) else { continue }
-        if t.grid.info[slot].flags & OUTPUT != 0 { start = .Some(r); break }
+        let idx = head + (r - first)
+        if idx >= cap { idx -= cap }
+        let slot = order_slot(order, idx)
+        if info[slot].flags & OUTPUT != 0 { start = .Some(r); break }
     }
     let .Some(from_row) = start else { return .None }
     // Find matching OUTPUT_END or next PROMPT after from_row.
     let end_row = last
-    for y in from_row..last + 1 {
-        let .Some(slot) = t.slot_of(y) else { continue }
-        let f = t.grid.info[slot].flags
+    let y = from_row
+    while y <= last {
+        let idx = head + (y - first)
+        if idx >= cap { idx -= cap }
+        let slot = order_slot(order, idx)
+        let f = info[slot].flags
         if y > from_row && f & (OUTPUT_END | PROMPT) != 0 {
             end_row = if f & OUTPUT_END != 0 && f & PROMPT == 0 { y } else { y - 1 }
             break
@@ -339,9 +409,14 @@ pub fn Term.last_command_output(t: Term) -> Option<str> {
             end_row = y
             break
         }
+        y += 1
     }
     if end_row < from_row { return .Some("") }
-    .Some(t.text_of(Range { from: Point { row: from_row, col: 0 }, to: Point { row: end_row, col: t.cols - 1 } }).trim_end())
+    let raw = t.text_of(Range { from: Point { row: from_row, col: 0 }, to: Point { row: end_row, col: t.cols - 1 } })
+    let rb: [u8] = raw
+    let rlen = rb.len()
+    if rlen == 0 || (rb[rlen - 1] > 32) { return .Some(move raw) }
+    .Some(raw.trim_end())
 }
 
 // ---- Links & Hints ----
@@ -372,30 +447,21 @@ pub fn generate_labels(count: u64, alphabet: str) -> Vec<str> {
         }
         if count <= base {
             let out = Vec.with_capacity<str>(count)
-            for i in 0..count {
-                let s = std.text.with_capacity(1)
-                s.push_byte(ab[i])
-                out.push(move s)
-            }
+            for i in 0..count { out.push(std.text.from_utf8_lossy(ab[i..i + 1])) }
             return out
         }
         if count <= base * base {
             let exp = (count - base + base - 2) / (base - 1)
             let out = Vec.with_capacity<str>(count)
-            for i in exp..base {
-                let s = std.text.with_capacity(1)
-                s.push_byte(ab[i])
-                out.push(move s)
-            }
+            for i in exp..base { out.push(std.text.from_utf8_lossy(ab[i..i + 1])) }
+            let pair: [u8; 2] = [0u8; 2]
             let p: u64 = 0
             while p < exp && out.len() < count {
-                let b0 = ab[p]
+                pair[0] = ab[p]
                 let j: u64 = 0
                 while j < base && out.len() < count {
-                    let s = std.text.with_capacity(2)
-                    s.push_byte(b0)
-                    s.push_byte(ab[j])
-                    out.push(move s)
+                    pair[1] = ab[j]
+                    out.push(std.text.from_utf8_lossy(pair[0..2]))
                     j += 1
                 }
                 p += 1
@@ -441,26 +507,70 @@ priv fn is_url_char(c: u32) -> bool {
 
 /// The link at a cell: an OSC 8 link, or text that looks like a URL (pure, no regex FFI).
 pub fn Term.link_at(t: Term, p: Point) -> Option<Hit> {
-    let c = t.cell_at(p)
+    let .Some(slot) = t.slot_of(p.row) else { return .None }
+    if p.col >= t.cols { return .None }
+    let rinfo = t.grid.info[slot]
+    let c = t.grid.cell(slot, p.col)
     if cell_link(c) != 0 {
         let id = cell_link(c)
         let r = Range { from: p, to: p }
-        while r.from.col > 0 && cell_link(t.cell_at(Point { row: p.row, col: r.from.col - 1 })) == id { r.from.col -= 1 }
-        while r.to.col + 1 < t.cols && cell_link(t.cell_at(Point { row: p.row, col: r.to.col + 1 })) == id { r.to.col += 1 }
+        let cells = t.grid.wide_row(rinfo.wide.to_u64())
+        while r.from.col > 0 && cell_link(cells[r.from.col - 1]) == id { r.from.col -= 1 }
+        while r.to.col + 1 < t.cols && cell_link(cells[r.to.col + 1]) == id { r.to.col += 1 }
         return .Some(Hit { uri: t.links.list[id].uri.clone(), range: r })
     }
     if !is_url_char(cell_cp(c)) { return .None }
     let from = p
     let to = p
-    for _ in 0..4096u64 {
-        let .Some(q) = t.prev(from) else { break }
-        if !is_url_char(cell_cp(t.cell_at(q))) { break }
-        from = q
-    }
-    for _ in 0..4096u64 {
-        let .Some(q) = t.next(to) else { break }
-        if !is_url_char(cell_cp(t.cell_at(q))) { break }
-        to = q
+    // Fast single-row scan directly in the row slice (avoids 40+ `slot_of` + `cell_at` calls).
+    let wraps_here = (rinfo.flags & WRAPPED) != 0
+    let wraps_prev = p.row > t.grid.dropped && t.wraps(p.row - 1)
+    if is_compact_ascii(rinfo.wide) {
+        let bytes = t.grid.ascii_row(slot)
+        let used = std.num.min(t.cols, rinfo.used.to_u64())
+        let lx = p.col
+        while lx > 0 && is_url_char(bytes[lx - 1].to_u32()) { lx -= 1 }
+        let rx = p.col
+        while rx + 1 < used && is_url_char(bytes[rx + 1].to_u32()) { rx += 1 }
+        from = Point { row: p.row, col: lx }
+        to = Point { row: p.row, col: rx }
+        if lx == 0 && wraps_prev {
+            for _ in 0..4096u64 {
+                let .Some(q) = t.prev(from) else { break }
+                if !is_url_char(cell_cp(t.cell_at(q))) { break }
+                from = q
+            }
+        }
+        if rx + 1 == t.cols && wraps_here {
+            for _ in 0..4096u64 {
+                let .Some(q) = t.next(to) else { break }
+                if !is_url_char(cell_cp(t.cell_at(q))) { break }
+                to = q
+            }
+        }
+    } else {
+        let cells = t.grid.wide_row(rinfo.wide.to_u64())
+        let used = std.num.min(t.cols, rinfo.used.to_u64())
+        let lx = p.col
+        while lx > 0 && is_url_char(cell_cp(cells[lx - 1])) { lx -= 1 }
+        let rx = p.col
+        while rx + 1 < used && is_url_char(cell_cp(cells[rx + 1])) { rx += 1 }
+        from = Point { row: p.row, col: lx }
+        to = Point { row: p.row, col: rx }
+        if lx == 0 && wraps_prev {
+            for _ in 0..4096u64 {
+                let .Some(q) = t.prev(from) else { break }
+                if !is_url_char(cell_cp(t.cell_at(q))) { break }
+                from = q
+            }
+        }
+        if rx + 1 == t.cols && wraps_here {
+            for _ in 0..4096u64 {
+                let .Some(q) = t.next(to) else { break }
+                if !is_url_char(cell_cp(t.cell_at(q))) { break }
+                to = q
+            }
+        }
     }
     let text = t.text_of(Range { from, to })
     let tb: [u8] = text
@@ -490,18 +600,30 @@ pub fn Term.link_at(t: Term, p: Point) -> Option<Hit> {
         scan = colon + 1
     }
     if start == std.u64.MAX { return .None }
-    let end = text.len()
+    let end = tlen
     while end > start {
-        let b = text.byte(end - 1)
-        let loose = b == '.' || b == ',' || b == ';' || b == ':' || b == '!' || b == '?' || b == '\'' || b == '*'
-        let url: view str = text[start..end]
-        let open = (b == ')' && url.count(")") > url.count("(")) || (b == ']' && url.count("]") > url.count("["))
-        if !loose && !open { break }
-        end -= 1
+        let b = tb[end - 1]
+        if b == '.' || b == ',' || b == ';' || b == ':' || b == '!' || b == '?' || b == '\'' || b == '*' {
+            end -= 1
+            continue
+        }
+        if b == ')' {
+            let url: view str = text[start..end]
+            if url.count(")") > url.count("(") { end -= 1; continue }
+        } else if b == ']' {
+            let url: view str = text[start..end]
+            if url.count("]") > url.count("[") { end -= 1; continue }
+        }
+        break
     }
-    let r = Range { from: t.step(from, cells_in(text, start)), to: t.step(from, cells_in(text, end).saturating_sub(1)) }
+    let r = if start == 0 && end == tlen && from.row == to.row && to.col - from.col + 1 == tlen {
+        Range { from, to }
+    } else {
+        Range { from: t.step(from, cells_in(text, start)), to: t.step(from, cells_in(text, end).saturating_sub(1)) }
+    }
     if p.before(r.from) || r.to.before(p) { return .None }
-    .Some(Hit { uri: text[start..end].clone(), range: r })
+    let uri = if start == 0 && end == tlen { move text } else { text[start..end].clone() }
+    .Some(Hit { uri: move uri, range: r })
 }
 
 /// Scan the visible viewport for OSC 8 hyperlinks and/or POSIX ERE regex matches, and assign jump labels.
@@ -525,7 +647,18 @@ pub fn Term.visible_hints(t: Term, pattern: str, include_osc8: bool, alphabet: s
             let cur_to = Point {}
             for r in r0..r1 + 1 {
                 let .Some(slot) = t.slot_of(r) else { continue }
-                let cells = t.grid.row(slot)
+                let w = t.grid.info[slot].wide
+                if is_compact_ascii(w) {
+                    if cur_id != 0 && cur_id < t.links.list.len() {
+                        let uri = t.links.list[cur_id].uri.clone()
+                        if !uri.is_empty() {
+                            raw.push(Hint { label: "", text: uri, range: Range { from: cur_from, to: cur_to }, is_osc8: true })
+                        }
+                    }
+                    cur_id = 0
+                    continue
+                }
+                let cells = t.grid.wide_row(w.to_u64())
                 for x in 0..t.cols {
                     let lid = cell_link(cells[x])
                     if lid != cur_id {
@@ -557,19 +690,31 @@ pub fn Term.visible_hints(t: Term, pattern: str, include_osc8: bool, alphabet: s
         let byte_pts: Vec<Point> = []
         for r in r0..r1 + 1 {
             let .Some(slot) = t.slot_of(r) else { continue }
-            let cells = t.grid.row(slot)
             let wraps = r < r1 && t.wraps(r)
-            let limit = t.cols
-            if !wraps { while limit > 0 && (cells[limit - 1] & CP_MASK == 0 || cells[limit - 1] & CP_MASK == 32) && cells[limit - 1] & TAIL == 0 { limit -= 1 } }
-            for x in 0..limit {
-                let c = cells[x]
-                if c & (TAIL | FILLER) != 0 { continue }
-                let before = line_text.len()
-                if c & CLUSTER != 0 { line_text.push(t.clusters.list[c & CP_MASK]) }
-                else if c & CP_MASK == 0 { line_text.push(" ") }
-                else { line_text.push_scalar(cell_cp(c)) }
-                let pt = Point { row: r, col: x }
-                for _ in before..line_text.len() { byte_pts.push(pt) }
+            let w = t.grid.info[slot].wide
+            if is_compact_ascii(w) {
+                let bytes = t.grid.ascii_row(slot)
+                let limit = if wraps { t.cols } else { std.num.min(t.cols, t.grid.info[slot].used.to_u64()) }
+                if !wraps { while limit > 0 && (bytes[limit - 1] == 0 || bytes[limit - 1] == 32) { limit -= 1 } }
+                for x in 0..limit {
+                    let b = bytes[x]
+                    line_text.push_byte(if b == 0 { 32u8 } else { b })
+                    byte_pts.push(Point { row: r, col: x })
+                }
+            } else {
+                let cells = t.grid.wide_row(w.to_u64())
+                let limit = t.cols
+                if !wraps { while limit > 0 && (cells[limit - 1] & CP_MASK == 0 || cells[limit - 1] & CP_MASK == 32) && cells[limit - 1] & TAIL == 0 { limit -= 1 } }
+                for x in 0..limit {
+                    let c = cells[x]
+                    if c & (TAIL | FILLER) != 0 { continue }
+                    let before = line_text.len()
+                    if c & CLUSTER != 0 { line_text.push(t.clusters.list[c & CP_MASK]) }
+                    else if c & CP_MASK == 0 { line_text.push(" ") }
+                    else { line_text.push_scalar(cell_cp(c)) }
+                    let pt = Point { row: r, col: x }
+                    for _ in before..line_text.len() { byte_pts.push(pt) }
+                }
             }
         }
         if line_text.is_empty() { continue }
@@ -612,19 +757,31 @@ pub fn Term.link_at_regex(t: Term, p: Point, pattern: str) -> Option<Hit> needs 
     let byte_pts: Vec<Point> = []
     for r in r0..r1 + 1 {
         let .Some(slot) = t.slot_of(r) else { continue }
-        let cells = t.grid.row(slot)
         let wraps = r < r1 && t.wraps(r)
-        let limit = t.cols
-        if !wraps { while limit > 0 && (cells[limit - 1] & CP_MASK == 0 || cells[limit - 1] & CP_MASK == 32) && cells[limit - 1] & TAIL == 0 { limit -= 1 } }
-        for x in 0..limit {
-            let cell = cells[x]
-            if cell & (TAIL | FILLER) != 0 { continue }
-            let before = line_text.len()
-            if cell & CLUSTER != 0 { line_text.push(t.clusters.list[cell & CP_MASK]) }
-            else if cell & CP_MASK == 0 { line_text.push(" ") }
-            else { line_text.push_scalar(cell_cp(cell)) }
-            let pt = Point { row: r, col: x }
-            for _ in before..line_text.len() { byte_pts.push(pt) }
+        let w = t.grid.info[slot].wide
+        if is_compact_ascii(w) {
+            let bytes = t.grid.ascii_row(slot)
+            let limit = if wraps { t.cols } else { std.num.min(t.cols, t.grid.info[slot].used.to_u64()) }
+            if !wraps { while limit > 0 && (bytes[limit - 1] == 0 || bytes[limit - 1] == 32) { limit -= 1 } }
+            for x in 0..limit {
+                let b = bytes[x]
+                line_text.push_byte(if b == 0 { 32u8 } else { b })
+                byte_pts.push(Point { row: r, col: x })
+            }
+        } else {
+            let cells = t.grid.wide_row(w.to_u64())
+            let limit = t.cols
+            if !wraps { while limit > 0 && (cells[limit - 1] & CP_MASK == 0 || cells[limit - 1] & CP_MASK == 32) && cells[limit - 1] & TAIL == 0 { limit -= 1 } }
+            for x in 0..limit {
+                let cell = cells[x]
+                if cell & (TAIL | FILLER) != 0 { continue }
+                let before = line_text.len()
+                if cell & CLUSTER != 0 { line_text.push(t.clusters.list[cell & CP_MASK]) }
+                else if cell & CP_MASK == 0 { line_text.push(" ") }
+                else { line_text.push_scalar(cell_cp(cell)) }
+                let pt = Point { row: r, col: x }
+                for _ in before..line_text.len() { byte_pts.push(pt) }
+            }
         }
     }
     if line_text.is_empty() { return .None }
@@ -670,23 +827,35 @@ priv fn Term.logical_line(t: Term, r0: u64, r1: u64, mut cps: Vec<u32>, mut pts:
     pts.clear()
     for r in r0..r1 + 1 {
         let .Some(slot) = t.slot_of(r) else { continue }
-        let cells = t.grid.row(slot)
         let wraps = r < r1 && t.wraps(r)
-        let limit = t.cols
-        if !wraps { while limit > 0 && cells[limit - 1] == 0 { limit -= 1 } }
-        for x in 0..limit {
-            let c = cells[x]
-            if c & (TAIL | FILLER) != 0 { continue }
-            let pt = Point { row: r, col: x }
-            if c & CLUSTER != 0 {
-                for ch in t.clusters.list[c & CP_MASK].chars() {
-                    cps.push(ch + 0)
+        let w = t.grid.info[slot].wide
+        if is_compact_ascii(w) {
+            let bytes = t.grid.ascii_row(slot)
+            let limit = if wraps { t.cols } else { std.num.min(t.cols, t.grid.info[slot].used.to_u64()) }
+            if !wraps { while limit > 0 && bytes[limit - 1] == 0 { limit -= 1 } }
+            for x in 0..limit {
+                let b = bytes[x].to_u32()
+                cps.push(if b == 0 { 32u32 } else { b })
+                pts.push(Point { row: r, col: x })
+            }
+        } else {
+            let cells = t.grid.wide_row(w.to_u64())
+            let limit = t.cols
+            if !wraps { while limit > 0 && cells[limit - 1] == 0 { limit -= 1 } }
+            for x in 0..limit {
+                let c = cells[x]
+                if c & (TAIL | FILLER) != 0 { continue }
+                let pt = Point { row: r, col: x }
+                if c & CLUSTER != 0 {
+                    for ch in t.clusters.list[c & CP_MASK].chars() {
+                        cps.push(ch + 0)
+                        pts.push(pt)
+                    }
+                } else {
+                    let cp = if c & CP_MASK == 0 { 32u32 } else { cell_cp(c) }
+                    cps.push(cp)
                     pts.push(pt)
                 }
-            } else {
-                let cp = if c & CP_MASK == 0 { 32u32 } else { cell_cp(c) }
-                cps.push(cp)
-                pts.push(pt)
             }
         }
     }
@@ -970,56 +1139,454 @@ priv fn find_row_bmh_fwd(cells: [u64], r: u64, want: [u32], exact: bool, bmh: [u
     .None
 }
 
-/// Tight leaf backward BMH scan across consecutive unwrapped simple rows `[stop_r..=start_r]` (inclusive).
-/// Returns `(status, row, col)` where status: 0 = scanned all rows with no match, 1 = match at `(row, col)`, 2 = complex/wrapped row at `row`.
+/// Single-row BMH backward search on compact 1-byte ASCII slice.
+@inline
+@overflow(wrap)
+priv fn find_ascii_bmh_back(bytes: [u8], r: u64, want: [u32], exact: bool, bmh: [u8], w0_shift: u64, want_space: bool, from: Point, first_pass: bool) -> Option<Range> {
+    let limit = bytes.len()
+    let n = want.len()
+    if want_space {
+        while limit > 0 && bytes[limit - 1] == 0 { limit -= 1 }
+    }
+    if limit < n { return .None }
+    let max_start = limit - n
+    if first_pass && r == from.row {
+        if from.col == 0 { return .None }
+        let cap_start = from.col - 1
+        if cap_start < max_start { max_start = cap_start }
+    }
+    let x = max_start
+    while true {
+        let step = bmh[(bytes[x] & 127).to_u64()].to_u64()
+        if step == 0 {
+            let ok = true
+            let j: u64 = 1
+            while j < n {
+                let c = bytes[x + j].to_u32()
+                let got = if c == 0 { 32u32 } else if exact { c } else { fold(c) }
+                if got != want[j] { ok = false; break }
+                j += 1
+            }
+            if ok { return .Some(Range { from: Point { row: r, col: x }, to: Point { row: r, col: x + n - 1 } }) }
+            step = w0_shift
+        }
+        if x < step { break }
+        x -= step
+    }
+    .None
+}
+
+/// Single-row BMH forward search on compact 1-byte ASCII slice.
+@inline
+@overflow(wrap)
+priv fn find_ascii_bmh_fwd(bytes: [u8], r: u64, want: [u32], exact: bool, bmh: [u8], wlast_shift: u64, want_space: bool, from: Point, first_pass: bool) -> Option<Range> {
+    let limit = bytes.len()
+    let n = want.len()
+    if want_space {
+        while limit > 0 && bytes[limit - 1] == 0 { limit -= 1 }
+    }
+    if limit < n { return .None }
+    let x: u64 = if first_pass && r == from.row { from.col + 1 } else { 0 }
+    let max_start = limit - n
+    let last_off = n - 1
+    while x <= max_start {
+        let step = bmh[(bytes[x + last_off] & 127).to_u64()].to_u64()
+        if step == 0 {
+            let ok = true
+            let j: u64 = 0
+            while j < last_off {
+                let c = bytes[x + j].to_u32()
+                let got = if c == 0 { 32u32 } else if exact { c } else { fold(c) }
+                if got != want[j] { ok = false; break }
+                j += 1
+            }
+            if ok { return .Some(Range { from: Point { row: r, col: x }, to: Point { row: r, col: x + last_off } }) }
+            step = wlast_shift
+        }
+        x += step
+    }
+    .None
+}
+
+/// Single-row direct search on compact 1-byte ASCII slice (1-char queries or non-BMH).
+@overflow(wrap)
+priv fn find_ascii_slice(bytes: [u8], r: u64, want: [u32], exact: bool, w0: u32, fold_bit: u32, from: Point, first_pass: bool, back: bool) -> Option<Range> {
+    let limit = bytes.len()
+    let n = want.len()
+    if limit < n || w0 >= 128 { return .None }
+    if w0 == 32 {
+        while limit > 0 && bytes[limit - 1] == 0 { limit -= 1 }
+        if limit < n { return .None }
+    }
+    if back {
+        let x = if first_pass && r == from.row { std.num.min(limit, from.col) } else { limit }
+        while x > 0 {
+            x -= 1
+            let b = bytes[x].to_u32()
+            let hit = if w0 == 32 { b == 32 || b == 0 } else { (b | fold_bit) == w0 }
+            if !hit || x + n > limit { continue }
+            let ok = true
+            let j: u64 = 1
+            while j < n {
+                let c = bytes[x + j].to_u32()
+                let got = if c == 0 { 32u32 } else if exact { c } else { fold(c) }
+                if got != want[j] { ok = false; break }
+                j += 1
+            }
+            if ok { return .Some(Range { from: Point { row: r, col: x }, to: Point { row: r, col: x + n - 1 } }) }
+        }
+        return .None
+    }
+    let x: u64 = if first_pass && r == from.row { from.col + 1 } else { 0 }
+    while x + n <= limit {
+        let b = bytes[x].to_u32()
+        let hit = if w0 == 32 { b == 32 || b == 0 } else { (b | fold_bit) == w0 }
+        if hit {
+            let ok = true
+            let j: u64 = 1
+            while j < n {
+                let c = bytes[x + j].to_u32()
+                let got = if c == 0 { 32u32 } else if exact { c } else { fold(c) }
+                if got != want[j] { ok = false; break }
+                j += 1
+            }
+            if ok { return .Some(Range { from: Point { row: r, col: x }, to: Point { row: r, col: x + n - 1 } }) }
+        }
+        x += 1
+    }
+    .None
+}
+
+/// Verify `want[2..n]` at `all_ascii[base + x + 2 .. base + x + n]`.
+@inline
+@overflow(wrap)
+priv fn verify_ascii_tail(all_ascii: [u8], base: u64, x: u64, want: [u32], exact: bool) -> bool {
+    let n = want.len()
+    let j: u64 = 2
+    while j < n {
+        let c = all_ascii[base + x + j].to_u32()
+        let got = if c == 0 { 32u32 } else if exact { c } else { fold(c) }
+        if got != want[j] { return false }
+        j += 1
+    }
+    true
+}
+
+/// Heuristic rarity score (lower = rarer) for picking the best AVX2 filter anchor byte in an ASCII needle.
+/// Non-letter punctuation needs no case-folding (`f0 == 0`), and `'Z'`/`'T'` are common in ISO-8601 timestamps.
+@inline
+priv fn ascii_rarity(b: u8, exact: bool) -> u8 {
+    match b {
+        '~' | '`' | '^' | '@' | '$' | '%' | '&' | '|' | '\\' | '?' | '!' | '_' => 1
+        'q' | 'x' | 'j' | 'Q' | 'X' | 'J' => if exact { 1 } else { 2 }
+        'z' | 'Z' => if exact { 1 } else { 3 }
+        '#' | '*' | '+' | '=' | ';' | '<' | '>' | '{' | '}' | '[' | ']' => 2
+        'v' | 'k' | 'w' | 'y' | 'f' | 'b' | 'g' | 'p' | 'V' | 'K' | 'W' | 'Y' | 'F' | 'B' | 'G' | 'P' => 4
+        'm' | 'u' | 'c' | 'd' | 'h' | 'l' | 'M' | 'U' | 'C' | 'D' | 'H' | 'L' => 6
+        '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' | '.' | ',' | ':' | '-' | '/' => 7
+        _ => 10
+    }
+}
+
+/// Whole-buffer 256-byte/iter AVX2 rare-byte + adjacent-byte presence filter for unwrapped compact-ASCII grids.
+/// Proves a full-grid miss when returning `false`; only checks the second byte on blocks where `w0` hits.
+@inline(never)
+@overflow(wrap)
+priv fn ascii_buffer_has_pair(all_ascii: [u8], w0: u8, w1: u8, f0: u8, f1: u8) -> bool {
+    let len = all_ascii.len()
+    if len < 2 { return false }
+    let v_w0 = std.simd.u8x32.splat(w0)
+    let p: u64 = 0
+    if f0 == 0 {
+        while p + 257 <= len {
+            let m0 = std.simd.u8x32.load_slice(all_ascii, p) == v_w0
+            let m1 = std.simd.u8x32.load_slice(all_ascii, p + 32) == v_w0
+            let m2 = std.simd.u8x32.load_slice(all_ascii, p + 64) == v_w0
+            let m3 = std.simd.u8x32.load_slice(all_ascii, p + 96) == v_w0
+            let m4 = std.simd.u8x32.load_slice(all_ascii, p + 128) == v_w0
+            let m5 = std.simd.u8x32.load_slice(all_ascii, p + 160) == v_w0
+            let m6 = std.simd.u8x32.load_slice(all_ascii, p + 192) == v_w0
+            let m7 = std.simd.u8x32.load_slice(all_ascii, p + 224) == v_w0
+            if std.simd.boolx32.any(((m0 | m1) | (m2 | m3)) | ((m4 | m5) | (m6 | m7))) {
+                let v_w1 = std.simd.u8x32.splat(w1)
+                let v_f1 = std.simd.u8x32.splat(f1)
+                let a = (m0 & ((std.simd.u8x32.load_slice(all_ascii, p + 1) | v_f1) == v_w1))
+                    | (m1 & ((std.simd.u8x32.load_slice(all_ascii, p + 33) | v_f1) == v_w1))
+                    | (m2 & ((std.simd.u8x32.load_slice(all_ascii, p + 65) | v_f1) == v_w1))
+                    | (m3 & ((std.simd.u8x32.load_slice(all_ascii, p + 97) | v_f1) == v_w1))
+                let b = (m4 & ((std.simd.u8x32.load_slice(all_ascii, p + 129) | v_f1) == v_w1))
+                    | (m5 & ((std.simd.u8x32.load_slice(all_ascii, p + 161) | v_f1) == v_w1))
+                    | (m6 & ((std.simd.u8x32.load_slice(all_ascii, p + 193) | v_f1) == v_w1))
+                    | (m7 & ((std.simd.u8x32.load_slice(all_ascii, p + 225) | v_f1) == v_w1))
+                if std.simd.boolx32.any(a | b) { return true }
+            }
+            p += 256
+        }
+    } else {
+        let v_f0 = std.simd.u8x32.splat(f0)
+        while p + 129 <= len {
+            let m0 = (std.simd.u8x32.load_slice(all_ascii, p) | v_f0) == v_w0
+            let m1 = (std.simd.u8x32.load_slice(all_ascii, p + 32) | v_f0) == v_w0
+            let m2 = (std.simd.u8x32.load_slice(all_ascii, p + 64) | v_f0) == v_w0
+            let m3 = (std.simd.u8x32.load_slice(all_ascii, p + 96) | v_f0) == v_w0
+            if std.simd.boolx32.any((m0 | m1) | (m2 | m3)) {
+                let v_w1 = std.simd.u8x32.splat(w1)
+                let v_f1 = std.simd.u8x32.splat(f1)
+                let n0 = (std.simd.u8x32.load_slice(all_ascii, p + 1) | v_f1) == v_w1
+                let n1 = (std.simd.u8x32.load_slice(all_ascii, p + 33) | v_f1) == v_w1
+                let n2 = (std.simd.u8x32.load_slice(all_ascii, p + 65) | v_f1) == v_w1
+                let n3 = (std.simd.u8x32.load_slice(all_ascii, p + 97) | v_f1) == v_w1
+                if std.simd.boolx32.any((m0 & n0) | (m1 & n1) | (m2 & n2) | (m3 & n3)) { return true }
+            }
+            p += 128
+        }
+    }
+    let v_w1 = std.simd.u8x32.splat(w1)
+    let v_f0 = std.simd.u8x32.splat(f0)
+    let v_f1 = std.simd.u8x32.splat(f1)
+    while p + 33 <= len {
+        let a0 = (std.simd.u8x32.load_slice(all_ascii, p) | v_f0) == v_w0
+        let a1 = (std.simd.u8x32.load_slice(all_ascii, p + 1) | v_f1) == v_w1
+        if std.simd.boolx32.any(a0 & a1) { return true }
+        p += 32
+    }
+    while p + 1 < len {
+        if (all_ascii[p] | f0) == w0 && (all_ascii[p + 1] | f1) == w1 { return true }
+        p += 1
+    }
+    false
+}
+
+/// Zero-allocation AVX2 search of one compact-ASCII row against a raw ASCII query `qb` (no spaces).
+@inline
+@overflow(wrap)
+priv fn find_ascii_bytes_row(bytes: [u8], r: u64, qb: [u8], exact: bool, from: Point, first_pass: bool, back: bool) -> Option<Range> {
+    let n = qb.len()
+    let len = bytes.len()
+    if len < n { return .None }
+    let max_x = len - n
+    let lo: u64 = 0
+    let hi: u64 = max_x
+    if first_pass {
+        if back {
+            if from.col == 0 { return .None }
+            let cap_x = from.col - 1
+            if cap_x < hi { hi = cap_x }
+        } else {
+            lo = from.col + 1
+            if lo > hi { return .None }
+        }
+    }
+    let w0 = qb[0]
+    let f0: u8 = if !exact && w0 >= 'a' && w0 <= 'z' { 32u8 } else { 0u8 }
+    let v_w0 = std.simd.u8x32.splat(w0)
+    let v_f0 = std.simd.u8x32.splat(f0)
+    if back {
+        // Scan backward in 32-byte AVX2 chunks from `hi` down to `lo`.
+        let cur = hi + 1
+        while cur > lo {
+            let chunk_start = if cur >= lo + 32 { cur - 32 } else { lo }
+            let chunk_len = cur - chunk_start
+            if chunk_start + 32 <= len {
+                let v = std.simd.u8x32.load_slice(bytes, chunk_start)
+                let mask = std.simd.boolx32.bitmask((v | v_f0) == v_w0)
+                if chunk_len < 32 { mask &= (1u32 << chunk_len.to_u32()) - 1 }
+                while mask != 0 {
+                    let bit = 31u64 - mask.leading_zeros().to_u64()
+                    mask ^= 1u32 << bit.to_u32()
+                    let x = chunk_start + bit
+                    let ok = true
+                    let k: u64 = 1
+                    while k < n {
+                        let ch = bytes[x + k]
+                        let qk = qb[k]
+                        let eq = if exact { ch == qk } else if qk >= 'a' && qk <= 'z' { (ch | 32u8) == qk } else { ch == qk }
+                        if !eq { ok = false; break }
+                        k += 1
+                    }
+                    if ok { return .Some(Range { from: Point { row: r, col: x }, to: Point { row: r, col: x + n - 1 } }) }
+                }
+            } else {
+                let x = cur
+                while x > chunk_start {
+                    x -= 1
+                    if (bytes[x] | f0) != w0 { continue }
+                    let ok = true
+                    let k: u64 = 1
+                    while k < n {
+                        let ch = bytes[x + k]
+                        let qk = qb[k]
+                        let eq = if exact { ch == qk } else if qk >= 'a' && qk <= 'z' { (ch | 32u8) == qk } else { ch == qk }
+                        if !eq { ok = false; break }
+                        k += 1
+                    }
+                    if ok { return .Some(Range { from: Point { row: r, col: x }, to: Point { row: r, col: x + n - 1 } }) }
+                }
+            }
+            cur = chunk_start
+        }
+        return .None
+    }
+    let cur = lo
+    while cur <= hi {
+        if cur + 32 <= len {
+            let v = std.simd.u8x32.load_slice(bytes, cur)
+            let mask = std.simd.boolx32.bitmask((v | v_f0) == v_w0)
+            let rem = hi - cur + 1
+            if rem < 32 { mask &= (1u32 << rem.to_u32()) - 1 }
+            while mask != 0 {
+                let bit = mask.trailing_zeros().to_u64()
+                mask &= mask - 1
+                let x = cur + bit
+                let ok = true
+                let k: u64 = 1
+                while k < n {
+                    let ch = bytes[x + k]
+                    let qk = qb[k]
+                    let eq = if exact { ch == qk } else if qk >= 'a' && qk <= 'z' { (ch | 32u8) == qk } else { ch == qk }
+                    if !eq { ok = false; break }
+                    k += 1
+                }
+                if ok { return .Some(Range { from: Point { row: r, col: x }, to: Point { row: r, col: x + n - 1 } }) }
+            }
+            cur += 32
+        } else {
+            let x = cur
+            if (bytes[x] | f0) == w0 {
+                let ok = true
+                let k: u64 = 1
+                while k < n {
+                    let ch = bytes[x + k]
+                    let qk = qb[k]
+                    let eq = if exact { ch == qk } else if qk >= 'a' && qk <= 'z' { (ch | 32u8) == qk } else { ch == qk }
+                    if !eq { ok = false; break }
+                    k += 1
+                }
+                if ok { return .Some(Range { from: Point { row: r, col: x }, to: Point { row: r, col: x + n - 1 } }) }
+            }
+            cur += 1
+        }
+    }
+    .None
+}
+
+/// Tight leaf backward AVX2 2-byte-filter + BMH scan across consecutive unwrapped simple rows `[stop_r..=start_r]`.
+/// Uses 32-byte SIMD `(b0|f0 == w0) & (b1|f1 == w1)` on compact ASCII rows (checks an entire 74-byte row in 2 AVX2 ops).
 @inline(never)
 @overflow(wrap)
 priv fn bmh_scan_back_run(
-    all_cells: [u64], order: [u32], info: [RowInfo],
+    all_ascii: [u8], all_cells: [u64], order: [u32], info: [RowInfo],
     cols: u64, head: u64, cap: u64, first: u64,
     start_r: u64, stop_r: u64,
     want: [u32], exact: bool, bmh: [u8], w0_shift: u64, non_ascii_shift: u64
 ) -> (u8, u64, u64) {
     if bmh.len() < 128 { return (2u8, start_r, 0) }
     let n = want.len()
+    let w0 = want[0]
+    let w1 = want[1]
+    let simd_ok = w0 < 128 && w1 < 128
+    let f0: u8 = if !exact && w0 >= 'a' && w0 <= 'z' { 32u8 } else { 0u8 }
+    let f1: u8 = if !exact && w1 >= 'a' && w1 <= 'z' { 32u8 } else { 0u8 }
+    let v_w0 = std.simd.u8x32.splat(w0.to_u8())
+    let v_w1 = std.simd.u8x32.splat(w1.to_u8())
+    let v_f0 = std.simd.u8x32.splat(f0)
+    let v_f1 = std.simd.u8x32.splat(f1)
+    let ascii_len = all_ascii.len()
     let r = start_r
     let idx = head + (r - first)
     if idx >= cap { idx -= cap }
-    let cur_slot = order[idx].to_u64()
+    let cur_slot = order_slot(order, idx)
     let cur_info = info[cur_slot]
     while true {
         if (cur_info.flags & (WRAPPED | HAS_COMPLEX)) != 0 { return (2u8, r, 0) }
-        // Check previous row's WRAPPED bit AND prefetch its slot+info for the next iteration!
         let prev_idx = if idx == 0 { cap - 1 } else { idx - 1 }
         let prev_slot: u64 = 0
         let prev_info = RowInfo {}
         if r > first {
-            prev_slot = order[prev_idx].to_u64()
+            prev_slot = order_slot(order, prev_idx)
             prev_info = info[prev_slot]
             if (prev_info.flags & WRAPPED) != 0 { return (2u8, r, 0) }
         }
         let used = cur_info.used.to_u64()
         if used > cols { used = cols }
         if used >= n {
-            let base = cur_slot * cols
-            let x = used - n
-            while true {
-                let cp = all_cells[base + x] & CP_MASK
-                let step: u64 = if cp < 128 { bmh[cp].to_u64() } else { non_ascii_shift }
-                if step == 0 {
-                    let ok = true
-                    let j: u64 = 1
-                    while j < n {
-                        let c = (all_cells[base + x + j] & CP_MASK).to_u32()
-                        let got = if c == 0 { 32u32 } else if exact { c } else { fold(c) }
-                        if got != want[j] { ok = false; break }
-                        j += 1
+            if is_compact_ascii(cur_info.wide) {
+                let base = cur_slot * cols
+                let span = used - n + 1
+                if simd_ok && span <= 64 && base + span + 32 <= ascii_len && base + 33 <= ascii_len {
+                    if span <= 32 {
+                        let a0 = std.simd.u8x32.load_slice(all_ascii, base) | v_f0
+                        let a1 = std.simd.u8x32.load_slice(all_ascii, base + 1) | v_f1
+                        let m = std.simd.boolx32.bitmask((a0 == v_w0) & (a1 == v_w1))
+                        if span < 32 { m &= (1u32 << span.to_u32()) - 1 }
+                        while m != 0 {
+                            let bit = 31u32 - m.leading_zeros()
+                            if verify_ascii_tail(all_ascii, base, bit.to_u64(), want, exact) { return (1u8, r, bit.to_u64()) }
+                            m ^= 1u32 << bit
+                        }
+                    } else {
+                        let off1 = span - 32
+                        let b0 = std.simd.u8x32.load_slice(all_ascii, base + off1) | v_f0
+                        let b1 = std.simd.u8x32.load_slice(all_ascii, base + off1 + 1) | v_f1
+                        let m1 = std.simd.boolx32.bitmask((b0 == v_w0) & (b1 == v_w1))
+                        let a0 = std.simd.u8x32.load_slice(all_ascii, base) | v_f0
+                        let a1 = std.simd.u8x32.load_slice(all_ascii, base + 1) | v_f1
+                        let m0 = std.simd.boolx32.bitmask((a0 == v_w0) & (a1 == v_w1))
+                        if (m0 | m1) != 0 {
+                            while m1 != 0 {
+                                let bit = 31u32 - m1.leading_zeros()
+                                let col = off1 + bit.to_u64()
+                                if verify_ascii_tail(all_ascii, base, col, want, exact) { return (1u8, r, col) }
+                                m1 ^= 1u32 << bit
+                            }
+                            while m0 != 0 {
+                                let bit = 31u32 - m0.leading_zeros()
+                                if verify_ascii_tail(all_ascii, base, bit.to_u64(), want, exact) { return (1u8, r, bit.to_u64()) }
+                                m0 ^= 1u32 << bit
+                            }
+                        }
                     }
-                    if ok { return (1u8, r, x) }
-                    step = w0_shift
+                } else {
+                    let x = used - n
+                    while true {
+                        let step = bmh[(all_ascii[base + x] & 127).to_u64()].to_u64()
+                        if step == 0 {
+                            let ok = true
+                            let j: u64 = 1
+                            while j < n {
+                                let c = all_ascii[base + x + j].to_u32()
+                                let got = if c == 0 { 32u32 } else if exact { c } else { fold(c) }
+                                if got != want[j] { ok = false; break }
+                                j += 1
+                            }
+                            if ok { return (1u8, r, x) }
+                            step = w0_shift
+                        }
+                        if x < step { break }
+                        x -= step
+                    }
                 }
-                if x < step { break }
-                x -= step
+            } else {
+                let base = wide_index(cur_info.wide) * cols
+                let x = used - n
+                while true {
+                    let cp = all_cells[base + x] & CP_MASK
+                    let step: u64 = if cp < 128 { bmh[cp].to_u64() } else { non_ascii_shift }
+                    if step == 0 {
+                        let ok = true
+                        let j: u64 = 1
+                        while j < n {
+                            let c = (all_cells[base + x + j] & CP_MASK).to_u32()
+                            let got = if c == 0 { 32u32 } else if exact { c } else { fold(c) }
+                            if got != want[j] { ok = false; break }
+                            j += 1
+                        }
+                        if ok { return (1u8, r, x) }
+                        step = w0_shift
+                    }
+                    if x < step { break }
+                    x -= step
+                }
             }
         }
         if r == stop_r { return (0u8, r, 0) }
@@ -1035,7 +1602,7 @@ priv fn bmh_scan_back_run(
 @inline(never)
 @overflow(wrap)
 priv fn bmh_scan_fwd_run(
-    all_cells: [u64], order: [u32], info: [RowInfo],
+    all_ascii: [u8], all_cells: [u64], order: [u32], info: [RowInfo],
     cols: u64, head: u64, cap: u64, first: u64,
     start_r: u64, stop_r: u64,
     want: [u32], exact: bool, bmh: [u8], wlast_shift: u64, non_ascii_shift: u64
@@ -1047,31 +1614,51 @@ priv fn bmh_scan_fwd_run(
     let idx = head + (r - first)
     if idx >= cap { idx -= cap }
     while true {
-        let slot = order[idx].to_u64()
+        let slot = order_slot(order, idx)
         let rinfo = info[slot]
         if (rinfo.flags & (WRAPPED | HAS_COMPLEX)) != 0 { return (2u8, r, 0) }
         let used = rinfo.used.to_u64()
         if used > cols { used = cols }
         if used >= n {
-            let base = slot * cols
             let max_start = used - n
             let x: u64 = 0
-            while x <= max_start {
-                let cp = all_cells[base + x + last_off] & CP_MASK
-                let step: u64 = if cp < 128 { bmh[cp].to_u64() } else { non_ascii_shift }
-                if step == 0 {
-                    let ok = true
-                    let j: u64 = 0
-                    while j < last_off {
-                        let c = (all_cells[base + x + j] & CP_MASK).to_u32()
-                        let got = if c == 0 { 32u32 } else if exact { c } else { fold(c) }
-                        if got != want[j] { ok = false; break }
-                        j += 1
+            if is_compact_ascii(rinfo.wide) {
+                let base = slot * cols
+                while x <= max_start {
+                    let step = bmh[(all_ascii[base + x + last_off] & 127).to_u64()].to_u64()
+                    if step == 0 {
+                        let ok = true
+                        let j: u64 = 0
+                        while j < last_off {
+                            let c = all_ascii[base + x + j].to_u32()
+                            let got = if c == 0 { 32u32 } else if exact { c } else { fold(c) }
+                            if got != want[j] { ok = false; break }
+                            j += 1
+                        }
+                        if ok { return (1u8, r, x) }
+                        step = wlast_shift
                     }
-                    if ok { return (1u8, r, x) }
-                    step = wlast_shift
+                    x += step
                 }
-                x += step
+            } else {
+                let base = wide_index(rinfo.wide) * cols
+                while x <= max_start {
+                    let cp = all_cells[base + x + last_off] & CP_MASK
+                    let step: u64 = if cp < 128 { bmh[cp].to_u64() } else { non_ascii_shift }
+                    if step == 0 {
+                        let ok = true
+                        let j: u64 = 0
+                        while j < last_off {
+                            let c = (all_cells[base + x + j] & CP_MASK).to_u32()
+                            let got = if c == 0 { 32u32 } else if exact { c } else { fold(c) }
+                            if got != want[j] { ok = false; break }
+                            j += 1
+                        }
+                        if ok { return (1u8, r, x) }
+                        step = wlast_shift
+                    }
+                    x += step
+                }
             }
         }
         if r == stop_r { return (0u8, r, 0) }
@@ -1086,10 +1673,70 @@ priv fn bmh_scan_fwd_run(
 /// Case-insensitive when `query` has no uppercase letter.
 @overflow(wrap)
 pub fn Term.find(t: Term, query: str, from: Point, back: bool) -> Option<Range> {
+    if query.is_empty() || t.grid.count == 0 { return .None }
+    // Zero-allocation fast path for pure-ASCII queries on unwrapped compact-ASCII grids:
+    // checks 8 nearby rows directly via AVX2 and proves full-scrollback misses without allocating `Vec<u32>` or BMH tables.
+    if t.grid.cells.is_empty() && !t.grid.has_wrapped {
+        let qb: [u8] = query
+        let qn = qb.len()
+        let pure_ascii = true
+        let q_exact = false
+        let q_space = false
+        for i in 0..qn {
+            let b = qb[i]
+            if b >= 128 { pure_ascii = false; break }
+            if b >= 'A' && b <= 'Z' { q_exact = true }
+            if b == 32 { q_space = true }
+        }
+        if pure_ascii && !q_space {
+            let first = t.grid.dropped
+            let count = t.grid.count
+            let last = first + count - 1
+            let from_row = std.num.clamp(from.row, first, last)
+            let head = t.grid.head
+            let cap = t.grid.cap
+            let cols = t.cols
+            let order = t.grid.order.view_of()
+            let info = t.grid.info.view_of()
+            let all_ascii = t.grid.ascii.view_of()
+            let r = from_row
+            let steps: u64 = 0
+            let limit_steps = std.num.min(count, 9u64)
+            while steps < limit_steps {
+                let idx = head + (r - first)
+                if idx >= cap { idx -= cap }
+                let slot = order_slot(order, idx)
+                let used = std.num.min(cols, info[slot].used.to_u64())
+                if used >= qn {
+                    let base = slot * cols
+                    if find_ascii_bytes_row(all_ascii[base..base + used], r, qb, q_exact, from, steps == 0, back) is .Some(h) {
+                        return .Some(h)
+                    }
+                }
+                steps += 1
+                if steps >= count { return .None }
+                r = if back { if r == first { last } else { r - 1 } } else { if r == last { first } else { r + 1 } }
+            }
+            if qn >= 2 {
+                // Pick rarest anchor pair `(qb[best], qb[best+1])` for 128B/iter whole-buffer AVX2 miss proof.
+                let best: u64 = 0
+                let best_score = ascii_rarity(qb[0], q_exact)
+                for k in 1..qn - 1 {
+                    let sc = ascii_rarity(qb[k], q_exact)
+                    if sc < best_score { best_score = sc; best = k }
+                }
+                let a0 = qb[best]
+                let a1 = qb[best + 1]
+                let f0: u8 = if !q_exact && a0 >= 'a' && a0 <= 'z' { 32u8 } else { 0u8 }
+                let f1: u8 = if !q_exact && a1 >= 'a' && a1 <= 'z' { 32u8 } else { 0u8 }
+                if !ascii_buffer_has_pair(all_ascii, a0, a1, f0, f1) { return .None }
+            }
+        }
+    }
     let want: Vec<u32> = []
     let exact = false
     for c in query.chars() { let u: u32 = c + 0; if u >= 'A' && u <= 'Z' { exact = true }; want.push(u) }
-    if want.is_empty() || t.grid.count == 0 { return .None }
+    if want.is_empty() { return .None }
     let want_space = false
     if !exact {
         for i in 0..want.len() {
@@ -1162,6 +1809,7 @@ pub fn Term.find(t: Term, query: str, from: Point, back: bool) -> Option<Range> 
     let cols = t.cols
     let order = t.grid.order.view_of()
     let info = t.grid.info.view_of()
+    let all_ascii = t.grid.ascii.view_of()
     let all_cells = t.grid.cells.view_of()
 
     // Find logical line bounds `(start_r0, start_r1)` containing `from_row`.
@@ -1175,11 +1823,46 @@ pub fn Term.find(t: Term, query: str, from: Point, back: bool) -> Option<Range> 
     let r0 = start_r0
     let r1 = start_r1
     let first_pass = true
+    let checked_flat = false
     while true {
+        if !first_pass && !checked_flat && count > 64 && t.grid.cells.is_empty() && !t.grid.has_wrapped && n >= 2 && !want_space && w0 < 128 && want[1] < 128 {
+            // Check 8 rows near `from` first so nearby matches stay O(1); only then run the 64B/iter flat AVX2 filter.
+            let near_steps: u64 = 0
+            while near_steps < 8 && r0 == r1 {
+                let nidx = head + (r0 - first)
+                if nidx >= cap { nidx -= cap }
+                let nslot = order_slot(order, nidx)
+                let nrinfo = info[nslot]
+                let nused = std.num.min(cols, nrinfo.used.to_u64())
+                if nused >= n {
+                    let nbase = nslot * cols
+                    let hit = if back {
+                        find_ascii_bmh_back(all_ascii[nbase..nbase + nused], r0, want, exact, bmh_view, key_shift, want_space, from, false)
+                    } else {
+                        find_ascii_bmh_fwd(all_ascii[nbase..nbase + nused], r0, want, exact, bmh_view, key_shift, want_space, from, false)
+                    }
+                    if hit is .Some(h) { return .Some(h) }
+                }
+                if r0 == start_r0 { return .None }
+                near_steps += 1
+                if back {
+                    r1 = if r0 == first { last } else { r0 - 1 }
+                    r0 = r1
+                } else {
+                    r0 = if r1 == last { first } else { r1 + 1 }
+                    r1 = r0
+                }
+            }
+            checked_flat = true
+            let w1 = want[1]
+            let f0: u8 = if !exact && w0 >= 'a' && w0 <= 'z' { 32u8 } else { 0u8 }
+            let f1: u8 = if !exact && w1 >= 'a' && w1 <= 'z' { 32u8 } else { 0u8 }
+            if !ascii_buffer_has_pair(all_ascii, w0.to_u8(), w1.to_u8(), f0, f1) { return .None }
+        }
         if !first_pass && use_bmh && !want_space && r0 == r1 {
             if back {
                 let stop_r = if r0 >= start_r0 { start_r0 } else { first }
-                let (st, mr, mx) = bmh_scan_back_run(all_cells, order, info, cols, head, cap, first, r0, stop_r, want, exact, bmh_view, key_shift, non_ascii_shift)
+                let (st, mr, mx) = bmh_scan_back_run(all_ascii, all_cells, order, info, cols, head, cap, first, r0, stop_r, want, exact, bmh_view, key_shift, non_ascii_shift)
                 if st == 1 { return .Some(Range { from: Point { row: mr, col: mx }, to: Point { row: mr, col: mx + n - 1 } }) }
                 if st == 0 {
                     if stop_r == start_r0 { break }
@@ -1189,7 +1872,7 @@ pub fn Term.find(t: Term, query: str, from: Point, back: bool) -> Option<Range> 
                     while r0 > first {
                         let pidx = head + (r0 - 1 - first)
                         if pidx >= cap { pidx -= cap }
-                        if (info[order[pidx].to_u64()].flags & WRAPPED) == 0 { break }
+                        if (info[order_slot(order, pidx)].flags & WRAPPED) == 0 { break }
                         r0 -= 1
                     }
                     continue
@@ -1200,12 +1883,12 @@ pub fn Term.find(t: Term, query: str, from: Point, back: bool) -> Option<Range> 
                 while r0 > first {
                     let pidx = head + (r0 - 1 - first)
                     if pidx >= cap { pidx -= cap }
-                    if (info[order[pidx].to_u64()].flags & WRAPPED) == 0 { break }
+                    if (info[order_slot(order, pidx)].flags & WRAPPED) == 0 { break }
                     r0 -= 1
                 }
             } else {
                 let stop_r = if r0 <= start_r0 { start_r0 } else { last }
-                let (st, mr, mx) = bmh_scan_fwd_run(all_cells, order, info, cols, head, cap, first, r0, stop_r, want, exact, bmh_view, key_shift, non_ascii_shift)
+                let (st, mr, mx) = bmh_scan_fwd_run(all_ascii, all_cells, order, info, cols, head, cap, first, r0, stop_r, want, exact, bmh_view, key_shift, non_ascii_shift)
                 if st == 1 { return .Some(Range { from: Point { row: mr, col: mx }, to: Point { row: mr, col: mx + n - 1 } }) }
                 if st == 0 {
                     if stop_r == start_r0 { break }
@@ -1214,7 +1897,7 @@ pub fn Term.find(t: Term, query: str, from: Point, back: bool) -> Option<Range> 
                     while r1 < last {
                         let pidx = head + (r1 - first)
                         if pidx >= cap { pidx -= cap }
-                        if (info[order[pidx].to_u64()].flags & WRAPPED) == 0 { break }
+                        if (info[order_slot(order, pidx)].flags & WRAPPED) == 0 { break }
                         r1 += 1
                     }
                     continue
@@ -1224,7 +1907,7 @@ pub fn Term.find(t: Term, query: str, from: Point, back: bool) -> Option<Range> 
                 while r1 < last {
                     let pidx = head + (r1 - first)
                     if pidx >= cap { pidx -= cap }
-                    if (info[order[pidx].to_u64()].flags & WRAPPED) == 0 { break }
+                    if (info[order_slot(order, pidx)].flags & WRAPPED) == 0 { break }
                     r1 += 1
                 }
             }
@@ -1232,24 +1915,38 @@ pub fn Term.find(t: Term, query: str, from: Point, back: bool) -> Option<Range> 
         if r0 == r1 {
             let idx = head + (r0 - first)
             if idx >= cap { idx -= cap }
-            let slot = order[idx].to_u64()
+            let slot = order_slot(order, idx)
             let rinfo = info[slot]
             let used = std.num.min(cols, rinfo.used.to_u64())
             if used >= n {
-                let base = slot * cols
-                if use_bmh && (rinfo.flags & HAS_COMPLEX) == 0 {
-                    let hit = if back {
-                        find_row_bmh_back(all_cells[base..base + used], r0, want, exact, bmh_view, key_shift, non_ascii_shift, want_space, from, first_pass)
-                    } else {
-                        find_row_bmh_fwd(all_cells[base..base + used], r0, want, exact, bmh_view, key_shift, non_ascii_shift, want_space, from, first_pass)
+                if is_compact_ascii(rinfo.wide) {
+                    let base = slot * cols
+                    if use_bmh {
+                        let hit = if back {
+                            find_ascii_bmh_back(all_ascii[base..base + used], r0, want, exact, bmh_view, key_shift, want_space, from, first_pass)
+                        } else {
+                            find_ascii_bmh_fwd(all_ascii[base..base + used], r0, want, exact, bmh_view, key_shift, want_space, from, first_pass)
+                        }
+                        if hit is .Some(h) { return .Some(h) }
+                    } else if find_ascii_slice(all_ascii[base..base + used], r0, want, exact, w0, fold_bit.to_u32(), from, first_pass, back) is .Some(h) {
+                        return .Some(h)
                     }
-                    if hit is .Some(h) { return .Some(h) }
                 } else {
-                    match find_row_slice(all_cells[base..base + used], cols, r0, want, exact, w0, fold_bit, from, first_pass, back) {
-                        .Some(.Some(hit)) => return .Some(hit)
-                        .Some(.None) => {}
-                        .None => {
-                            if t.find_line_slow(r0, r1, want, exact, from, first_pass, back, mut cps, mut pts) is .Some(hit) { return .Some(hit) }
+                    let base = wide_index(rinfo.wide) * cols
+                    if use_bmh && (rinfo.flags & HAS_COMPLEX) == 0 {
+                        let hit = if back {
+                            find_row_bmh_back(all_cells[base..base + used], r0, want, exact, bmh_view, key_shift, non_ascii_shift, want_space, from, first_pass)
+                        } else {
+                            find_row_bmh_fwd(all_cells[base..base + used], r0, want, exact, bmh_view, key_shift, non_ascii_shift, want_space, from, first_pass)
+                        }
+                        if hit is .Some(h) { return .Some(h) }
+                    } else {
+                        match find_row_slice(all_cells[base..base + used], cols, r0, want, exact, w0, fold_bit, from, first_pass, back) {
+                            .Some(.Some(hit)) => return .Some(hit)
+                            .Some(.None) => {}
+                            .None => {
+                                if t.find_line_slow(r0, r1, want, exact, from, first_pass, back, mut cps, mut pts) is .Some(hit) { return .Some(hit) }
+                            }
                         }
                     }
                 }
@@ -1265,7 +1962,7 @@ pub fn Term.find(t: Term, query: str, from: Point, back: bool) -> Option<Range> 
             while r0 > first {
                 let pidx = head + (r0 - 1 - first)
                 if pidx >= cap { pidx -= cap }
-                if (info[order[pidx].to_u64()].flags & WRAPPED) == 0 { break }
+                if (info[order_slot(order, pidx)].flags & WRAPPED) == 0 { break }
                 r0 -= 1
             }
         } else {
@@ -1274,7 +1971,7 @@ pub fn Term.find(t: Term, query: str, from: Point, back: bool) -> Option<Range> 
             while r1 < last {
                 let pidx = head + (r1 - first)
                 if pidx >= cap { pidx -= cap }
-                if (info[order[pidx].to_u64()].flags & WRAPPED) == 0 { break }
+                if (info[order_slot(order, pidx)].flags & WRAPPED) == 0 { break }
                 r1 += 1
             }
         }

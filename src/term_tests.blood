@@ -116,7 +116,8 @@ test "invalid UTF-8 becomes a replacement character" {
 test "colors and styles" {
     let t = term(20, 1)
     t.feed_str("\x1b[1;31ma\x1b[38;2;1;2;3mb\x1b[38:2::4:5:6mc\x1b[48;5;200md\x1b[4:3;58:2::7:8:9me\x1b[me")
-    let s = [t.styles.list[cell_style(t.grid.cells[i])] for i in 0..6u64]
+    let slot = t.grid.line(0)
+    let s = [t.styles.list[cell_style(t.grid.cell(slot, i))] for i in 0..6u64]
     assert s[0] == Style { fg: INDEXED | 1, attr: BOLD }
     assert s[1].fg == RGB | 0x010203
     assert s[2].fg == RGB | 0x040506
@@ -128,7 +129,7 @@ test "colors and styles" {
 test "an erase uses the background color" {
     let t = term(4, 2)
     t.feed_str("\x1b[44m\x1b[K")
-    assert t.styles.list[cell_style(t.grid.cells[3])].bg == INDEXED | 4
+    assert t.styles.list[cell_style(t.grid.cell(t.grid.line(0), 3))].bg == INDEXED | 4
 }
 
 test "the alternate screen keeps the main screen" {
@@ -223,7 +224,7 @@ test "a cleanup keeps the styles that cells use" {
     assert t.styles.list.len() < 200
     let last = t.cur
     t.feed_str("\x1b[2J\x1b[H\x1b[38;2;9;9;9mq")
-    assert t.styles.list[cell_style(t.grid.cells[t.grid.line(0) * t.cols])].fg == RGB | 0x090909
+    assert t.styles.list[cell_style(t.grid.cell(t.grid.line(0), 0))].fg == RGB | 0x090909
 }
 
 /// Random input must not stop the terminal.

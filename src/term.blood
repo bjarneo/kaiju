@@ -172,6 +172,7 @@ pub struct Term {
     /// The colors of the theme. `colors` goes back to them on a reset.
     pub theme: Colors
     pub color_stack: Vec<Colors>
+    pub color_stack_len: u64 = 0
     pub title: str = ""
     pub titles: Vec<str>
     pub icon_title: str = ""
@@ -222,6 +223,18 @@ pub fn Colors.copy_of(c: Colors) -> Colors {
         select_fg: c.select_fg, select_bg: c.select_bg, accent: c.accent
         dim: c.dim, has_dim: c.has_dim, dim_mask: c.dim_mask, sixel: c.sixel
     }
+}
+
+/// Overwrite `dst` from `src` in place without allocating a new `list` buffer.
+pub fn Colors.copy_into(mut dst: Colors, src: Colors) {
+    if dst.list.len() == src.list.len() {
+        let _ = std.slice.copy_from(mut dst.list.slice_mut(0, dst.list.len()), src.list.view_of())
+    } else {
+        dst.list = src.list.clone()
+    }
+    dst.fg = src.fg; dst.bg = src.bg; dst.cursor = src.cursor; dst.cursor_text = src.cursor_text
+    dst.select_fg = src.select_fg; dst.select_bg = src.select_bg; dst.accent = src.accent
+    dst.dim = src.dim; dst.has_dim = src.has_dim; dst.dim_mask = src.dim_mask; dst.sixel = src.sixel
 }
 
 /// The red, green and blue of a cell color.
@@ -305,12 +318,16 @@ pub fn Term.sweep(mut t: Term) {
     let links: Vec<u32> = Vec.filled(t.links.list.len(), 0u32)
     mark_cells(t.grid.cells, mut styles, mut clusters, mut links)
     mark_cells(t.other.cells, mut styles, mut clusters, mut links)
+    mark_spans(t.grid.spans, t.grid.info, mut styles)
+    mark_spans(t.other.spans, t.other.info, mut styles)
     for link in [t.cur.link, t.saved.link, t.saved_other.link] { links[link] = 1 }
     t.styles.sweep(mut styles)
     t.clusters.sweep(mut clusters)
     t.links.sweep(mut links)
     move_cells(mut t.grid.cells, styles, clusters, links)
     move_cells(mut t.other.cells, styles, clusters, links)
+    move_spans(mut t.grid.spans, t.grid.info, styles)
+    move_spans(mut t.other.spans, t.other.info, styles)
     t.cur.link = links[t.cur.link].to_u64()
     t.saved.link = links[t.saved.link].to_u64()
     t.saved_other.link = links[t.saved_other.link].to_u64()
@@ -328,6 +345,30 @@ priv fn mark_cells(cells: [u64], mut styles: Vec<u32>, mut clusters: Vec<u32>, m
         styles[cell_style(c)] = 1
         if c & CLUSTER != 0 { clusters[c & CP_MASK] = 1 }
         links[cell_link(c)] = 1
+    }
+}
+
+priv fn mark_spans(spans: [u32], info: [RowInfo], mut styles: Vec<u32>) {
+    for r in info {
+        if is_styled_ascii(r.wide) {
+            let sbase = span_block_of(r.wide) * SPAN_STRIDE
+            let sn = span_count_of(r.wide)
+            for k in 0..sn { styles[(spans[sbase + k] & 0xffff).to_u64()] = 1 }
+        }
+    }
+}
+
+priv fn move_spans(mut spans: Vec<u32>, info: [RowInfo], styles: Vec<u32>) {
+    for r in info {
+        if is_styled_ascii(r.wide) {
+            let sbase = span_block_of(r.wide) * SPAN_STRIDE
+            let sn = span_count_of(r.wide)
+            for k in 0..sn {
+                let sp = spans[sbase + k]
+                let nsid = styles[(sp & 0xffff).to_u64()]
+                spans[sbase + k] = (sp & 0xffff0000) | (nsid & 0xffff)
+            }
+        }
     }
 }
 
@@ -484,7 +525,17 @@ priv fn Term.shift_box(mut t: Term, top: u64, bottom: u64, n: u64, up: bool) {
         if i + n < size {
             let from = t.grid.line(if up { y + n } else { y - n })
             t.split(from, t.left, t.right + 1)
-            for x in t.left..t.right + 1 { t.grid.cells[slot * t.cols + x] = t.grid.cells[from * t.cols + x] }
+            if t.grid.info[slot].wide == NO_WIDE && t.grid.info[from].wide == NO_WIDE {
+                let dbase = slot * t.cols
+                let sbase = from * t.cols
+                for x in t.left..t.right + 1 { t.grid.ascii[dbase + x] = t.grid.ascii[sbase + x] }
+            } else {
+                let dw = t.grid.ensure_wide(slot)
+                let sw = t.grid.ensure_wide(from)
+                let dbase = dw * t.cols
+                let sbase = sw * t.cols
+                for x in t.left..t.right + 1 { t.grid.cells[dbase + x] = t.grid.cells[sbase + x] }
+            }
             t.grid.touch(slot)
         } else {
             t.grid.fill(slot, t.left, t.right + 1, t.blank)
@@ -511,7 +562,9 @@ pub fn Term.delete_lines(mut t: Term, n: u64) {
 /// Remove the other half of each wide character that the edges `from` and `to` cut.
 @inline
 pub fn Term.split(mut t: Term, slot: u64, from: u64, to: u64) {
-    let base = slot * t.cols
+    let w = t.grid.info[slot].wide
+    if is_compact_ascii(w) { return }
+    let base = wide_index(w) * t.cols
     if from < t.cols && from > 0 && t.grid.cells[base + from] & TAIL != 0 {
         t.grid.cells[base + from - 1] = t.grid.cells[base + from - 1] & (STYLE_MASK << STYLE_SHIFT)
     }
@@ -523,7 +576,7 @@ pub fn Term.split(mut t: Term, slot: u64, from: u64, to: u64) {
 /// Finish a full row and go to the start of the next one.
 priv fn Term.next_row(mut t: Term) {
     t.cur.wrap = false
-    if t.right + 1 == t.cols || t.cur.x > t.right { let slot = t.grid.line(t.cur.y); t.grid.info[slot].flags |= WRAPPED }
+    if t.right + 1 == t.cols || t.cur.x > t.right { let slot = t.grid.line(t.cur.y); t.grid.info[slot].flags |= WRAPPED; t.grid.has_wrapped = true }
     t.index()
     t.cur.x = if t.cur.x >= t.left && t.cur.x <= t.right { t.left } else { 0 }
 }
@@ -567,33 +620,27 @@ pub fn Term.ascii(mut t: Term, d: [u8]) {
         let clean_tail = x >= prev_used
         if t.modes.insert { t.open_gap(slot, x, end, n) }
         if !clean_tail { t.split(slot, x, x + n) }
-        let base = slot * t.cols + x
         let pen = t.cur.pen
-        let row = t.grid.cells.slice_mut(base, base + n)
         let from = d[i..i + n]
-        if set == 'B' {
-            let k: u64 = 0
-            while k + 8 <= n {
-                row[k] = pen | from[k].to_u64()
-                row[k + 1] = pen | from[k + 1].to_u64()
-                row[k + 2] = pen | from[k + 2].to_u64()
-                row[k + 3] = pen | from[k + 3].to_u64()
-                row[k + 4] = pen | from[k + 4].to_u64()
-                row[k + 5] = pen | from[k + 5].to_u64()
-                row[k + 6] = pen | from[k + 6].to_u64()
-                row[k + 7] = pen | from[k + 7].to_u64()
-                k += 8
-            }
-            while k < n { row[k] = pen | from[k].to_u64(); k += 1 }
+        if set == 'B' && pen == 0 && t.grid.info[slot].wide == NO_WIDE {
+            let abase = slot * t.cols + x
+            let _ = std.slice.copy_from(mut t.grid.ascii.slice_mut(abase, abase + n), from)
         } else {
-            for k in 0..n { row[k] = pen | charset(set, from[k]).to_u64() }
+            let w = t.grid.ensure_wide(slot)
+            let base = w * t.cols + x
+            if set == 'B' {
+                copy_ascii_pen(mut t.grid.cells.slice_mut(base, base + n), from, pen)
+            } else {
+                let row = t.grid.cells.slice_mut(base, base + n)
+                for k in 0..n { row[k] = pen | charset(set, from[k]).to_u64() }
+            }
         }
         t.grid.clock += 1
         t.grid.info[slot].gen = t.grid.clock
         if t.modes.insert {
-            t.grid.info[slot].used = t.cols.to_u32()
+            t.grid.info[slot].used = t.cols.to_u16()
         } else if x + n > prev_used {
-            t.grid.info[slot].used = (x + n).to_u32()
+            t.grid.info[slot].used = (x + n).to_u16()
         }
         i += n
         if x + n == end {
@@ -601,7 +648,13 @@ pub fn Term.ascii(mut t: Term, d: [u8]) {
             t.cur.wrap = true
             if !t.modes.wrap && i < total {
                 // Without wrap, all other characters go into the last column.
-                t.grid.cells[slot * t.cols + end - 1] = pen | charset(set, d[total - 1]).to_u64()
+                let ch = charset(set, d[total - 1])
+                if pen == 0 && ch < 128 && t.grid.info[slot].wide == NO_WIDE {
+                    t.grid.ascii[slot * t.cols + end - 1] = ch.to_u8()
+                } else {
+                    let w = t.grid.ensure_wide(slot)
+                    t.grid.cells[w * t.cols + end - 1] = pen | ch.to_u64()
+                }
                 break
             }
         } else {
@@ -621,8 +674,16 @@ priv fn charset(set: u8, b: u8) -> u32 {
 /// Move the cells right of `x` to the right by `n`.
 priv fn Term.open_gap(mut t: Term, slot: u64, x: u64, end: u64, n: u64) {
     t.split(slot, x, end)
-    let base = slot * t.cols
     let n = std.num.min(n, end - x)
+    if t.grid.info[slot].wide == NO_WIDE && t.blank == 0 {
+        let base = slot * t.cols
+        t.grid.ascii.copy_within(base + x + n, base + x, end - x - n)
+        std.slice.fill(mut t.grid.ascii.slice_mut(base + x, base + x + n), 0u8)
+        t.grid.touch(slot)
+        return
+    }
+    let w = t.grid.ensure_wide(slot)
+    let base = w * t.cols
     let blank_style = STYLE_MASK << STYLE_SHIFT
     if t.grid.cells[base + x] & TAIL != 0 { t.grid.cells[base + x] &= blank_style }
     t.grid.cells.copy_within(base + x + n, base + x, end - x - n)
@@ -630,17 +691,18 @@ priv fn Term.open_gap(mut t: Term, slot: u64, x: u64, end: u64, n: u64) {
     if t.grid.cells[base + end - 1] & WIDE != 0 { t.grid.cells[base + end - 1] = t.blank }
 }
 
-/// The place of the last character before the cursor, or `.None` at the start of a row.
-priv fn Term.before(t: Term) -> Option<u64> {
+/// The `(slot, col)` of the last character before the cursor, or `.None` at the start of a row.
+priv fn Term.before(t: Term) -> Option<(u64, u64)> {
     let x = t.cur.x
     if !t.cur.wrap {
         if x == 0 { return .None }
         x -= 1
     }
-    let at = t.grid.line(t.cur.y) * t.cols + x
-    if t.grid.cells[at] & TAIL != 0 && x > 0 { at -= 1 }
-    if t.grid.cells[at] & CP_MASK == 0 { return .None }
-    .Some(at)
+    let slot = t.grid.line(t.cur.y)
+    let c = t.grid.cell(slot, x)
+    if c & TAIL != 0 && x > 0 { x -= 1; c = t.grid.cell(slot, x) }
+    if c & CP_MASK == 0 { return .None }
+    .Some((slot, x))
 }
 
 pub fn Term.cell_text(t: Term, c: u64) -> str {
@@ -652,7 +714,9 @@ pub fn Term.cell_text(t: Term, c: u64) -> str {
 
 /// Add a code point to the character before the cursor. Return false if there is none.
 priv fn Term.attach(mut t: Term, cp: u32) -> bool {
-    let .Some(at) = t.before() else { return false }
+    let .Some((slot, x)) = t.before() else { return false }
+    let w = t.grid.ensure_wide(slot)
+    let at = w * t.cols + x
     let c = t.grid.cells[at]
     let base_key = c & (CLUSTER | CP_MASK)
     let id = t.clusters.lookup_attach(base_key, cp)
@@ -671,7 +735,6 @@ priv fn Term.attach(mut t: Term, cp: u32) -> bool {
         t.clusters.cache_attach(base_key, cp, id)
     }
     t.grid.cells[at] = (c & (std.u64.MAX ^ CP_MASK)) | CLUSTER | id
-    let slot = t.grid.line(t.cur.y)
     t.grid.info[slot].flags |= HAS_COMPLEX
     t.grid.touch(slot)
     // An emoji selector makes a narrow symbol wide (unless grapheme-width-method is wcswidth).
@@ -680,7 +743,6 @@ priv fn Term.attach(mut t: Term, cp: u32) -> bool {
         || (t.grapheme_width == .DoubleWidth && (width_class(cp) & (W_REGIONAL | W_MODIFIER) != 0))
     )
     if widen {
-        let x = at - slot * t.cols
         if x + 1 <= t.edge_right() && !t.cur.wrap {
             t.split(slot, x + 1, x + 2)
             t.grid.cells[at] = t.grid.cells[at] | WIDE
@@ -713,8 +775,8 @@ pub fn Term.print(mut t: Term, cp: u32) {
         return
     }
     if t.modes.grapheme_shaping && class & (W_EMOJI | W_REGIONAL | W_MODIFIER) != 0 {
-        if t.before() is .Some(at) {
-            let c = t.grid.cells[at]
+        if t.before() is .Some((bslot, bx)) {
+            let c = t.grid.cell(bslot, bx)
             if class & W_MODIFIER != 0 {
                 if c & CLUSTER != 0 || width_class(cell_cp(c)) & W_EMOJI != 0 { let _ = t.attach(cp); return }
             } else if class & W_REGIONAL != 0 {
@@ -731,7 +793,8 @@ pub fn Term.print(mut t: Term, cp: u32) {
         if end < 2 || !t.modes.wrap { return }
         let slot = t.grid.line(t.cur.y)
         t.split(slot, t.cur.x, t.cur.x + 1)
-        t.grid.cells[slot * t.cols + t.cur.x] = t.blank | FILLER
+        let ws = t.grid.ensure_wide(slot)
+        t.grid.cells[ws * t.cols + t.cur.x] = t.blank | FILLER
         t.grid.info[slot].flags |= HAS_COMPLEX
         t.grid.touch(slot)
         t.next_row()
@@ -742,7 +805,8 @@ pub fn Term.print(mut t: Term, cp: u32) {
     let slot = t.grid.line(t.cur.y)
     if t.modes.insert { t.open_gap(slot, x, end, w) }
     t.split(slot, x, x + w)
-    let at = slot * t.cols + x
+    let ws = t.grid.ensure_wide(slot)
+    let at = ws * t.cols + x
     if w == 2 {
         t.grid.cells[at] = t.cur.pen | cp.to_u64() | WIDE
         t.grid.cells[at + 1] = t.cur.pen | TAIL
@@ -761,26 +825,37 @@ pub fn Term.erase_cells(mut t: Term, y: u64, from: u64, to: u64, keep: bool) {
     if from >= to { return }
     let slot = t.grid.line(y)
     if keep {
-        let base = slot * t.cols
-        for x in from..to {
-            let at = base + x
-            let c = t.grid.cells[at]
-            if c & PROTECT != 0 { continue }
-            if c & WIDE != 0 && x + 1 < t.cols { t.grid.cells[at + 1] = t.blank }
-            if c & TAIL != 0 && x > 0 { t.grid.cells[at - 1] = t.blank }
-            t.grid.cells[at] = t.blank
+        if t.grid.info[slot].wide == NO_WIDE && t.blank == 0 {
+            let base = slot * t.cols
+            std.slice.fill(mut t.grid.ascii.slice_mut(base + from, base + to), 0u8)
+            t.grid.touch(slot)
+        } else {
+            let ws = t.grid.ensure_wide(slot)
+            let base = ws * t.cols
+            for x in from..to {
+                let at = base + x
+                let c = t.grid.cells[at]
+                if c & PROTECT != 0 { continue }
+                if c & WIDE != 0 && x + 1 < t.cols { t.grid.cells[at + 1] = t.blank }
+                if c & TAIL != 0 && x > 0 { t.grid.cells[at - 1] = t.blank }
+                t.grid.cells[at] = t.blank
+            }
+            t.grid.touch(slot)
         }
-        t.grid.touch(slot)
     } else {
         let used = t.grid.info[slot].used.to_u64()
         if t.blank == 0 && to == t.cols && used <= from {
             t.grid.info[slot].flags &= PROMPT | OUTPUT | OUTPUT_END
             return
         }
+        if t.blank == 0 && from == 0 && to == t.cols {
+            t.grid.clear_row(slot, 0)
+            return
+        }
         t.split(slot, from, to)
         let fill_to = if t.blank == 0 && to == t.cols { std.num.min(to, std.num.max(used, from)) } else { to }
         if fill_to > from { t.grid.fill(slot, from, fill_to, t.blank) }
-        if t.blank == 0 && to == t.cols { t.grid.info[slot].used = from.to_u32() }
+        if t.blank == 0 && to == t.cols { t.grid.info[slot].used = from.to_u16() }
     }
     if to == t.cols { t.grid.info[slot].flags &= PROMPT | OUTPUT | OUTPUT_END }
 }
@@ -824,7 +899,7 @@ pub fn Term.erase_screen(mut t: Term, how: u32, keep: bool) {
 /// Copy the screen into the history before the program clears it, so that the user can still read it.
 priv fn Term.keep_screen(mut t: Term) {
     let n = t.rows
-    while n > 0 && is_blank(t.grid.row(t.grid.line(n - 1))) { n -= 1 }
+    while n > 0 && t.grid.row_is_blank(t.grid.line(n - 1)) { n -= 1 }
     if n == 0 || t.history == 0 { return }
     t.grid.scroll_up(0, t.rows - 1, n, 0)
     if t.view > 0 { t.view = std.num.min(t.view + n, t.grid.history()) }
@@ -848,9 +923,18 @@ pub fn Term.delete_chars(mut t: Term, n: u64) {
     let end = t.right + 1
     let n = std.num.min(n, end - x)
     let slot = t.grid.line(t.cur.y)
+    if t.grid.info[slot].wide == NO_WIDE && t.blank == 0 {
+        let base = slot * t.cols
+        t.grid.ascii.copy_within(base + x, base + x + n, end - x - n)
+        std.slice.fill(mut t.grid.ascii.slice_mut(base + end - n, base + end), 0u8)
+        t.grid.touch(slot)
+        t.cur.wrap = false
+        return
+    }
     t.split(slot, x, end)
     t.split(slot, x + n, end)
-    let base = slot * t.cols
+    let ws = t.grid.ensure_wide(slot)
+    let base = ws * t.cols
     if x + n < end && t.grid.cells[base + x + n] & TAIL != 0 {
         t.grid.cells[base + x + n] = t.grid.cells[base + x + n] & (STYLE_MASK << STYLE_SHIFT)
     }
@@ -887,6 +971,7 @@ pub fn Term.reset(mut t: Term) {
     t.blink = t.blink_default
     t.colors = t.theme.copy_of()
     t.color_stack.clear()
+    t.color_stack_len = 0
     t.titles = []
     t.icon_titles = []
     t.single_shift = 0

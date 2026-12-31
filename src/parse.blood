@@ -13,15 +13,14 @@ priv const MOST_PARAMS: u64 = 32
 priv const MOST_TEXT: u64 = 67_108_864
 
 /// 64-byte cache-line-aligned direct-mapped raw-SGR-bytes -> (sid, pen, blank) entry.
+/// `tag` packs `(gen << 32) | ((prev_sid & 0xffffff) << 8) | len` for a single 64-bit hit check.
 @derive(Copy)
 priv struct SgrEntry {
     raw: [u8; 32] = [0; 32]
     pen: u64 = 0
     blank: u64 = 0
-    gen: u32 = 0
-    prev_sid: u32 = 0
+    tag: u64 = 0
     sid: u32 = 0
-    len: u8 = 0
 }
 
 pub struct Parser {
@@ -68,143 +67,222 @@ pub fn Term.feed(mut t: Term, d: [u8]) {
     while at < d.len() { at += t.feed_some(d[at..]); t.images.job = .None }
 }
 
-/// Hash 1..31 SGR parameter bytes + previous style ID into a 256-slot direct-mapped cache index.
+/// Fast 32-bit hash of 1..31 SGR parameter bytes from a 32-byte window + previous style ID into 0..255.
 @inline
 @overflow(wrap)
-priv fn sgr_cache_slot(d: [u8], pstart: u64, k: u64, cur_sid: u32) -> u64 {
-    let b0 = d[pstart].to_u64()
-    let b1 = d[pstart + k - 1].to_u64()
-    let b2 = d[pstart + (k >> 1)].to_u64()
-    let key = (b0 | (b1 << 8) | (b2 << 16) | (k << 24)) ^ (cur_sid.to_u64() << 32)
-    (key.wrapping_mul(0x9e3779b97f4a7c15) >> 56) & 255
+priv fn sgr_cache_slot_win(win: [u8], k: u64, cur_sid: u32) -> u64 {
+    let b0 = win[0].to_u32()
+    let b1 = win[(k - 1) & 31].to_u32()
+    let b2 = win[(k >> 1) & 31].to_u32()
+    let key = (b0 | (b1 << 8) | (b2 << 16) | (k.to_u32() << 24)) ^ (cur_sid.wrapping_mul(0x45d9f3b))
+    ((key.wrapping_mul(0x9e3779b1u32)) >> 24).to_u64()
 }
 
-/// Multi-line leaf styled-ASCII kernel: processes `\x1b[...m` + ASCII + `\r\n` scrolling across many rows
-/// in one register-resident call without per-line call/return overhead.
-/// Status: 0 = break, 2 = SGR cache miss, 3 = wrapped at `cols`, 4 = need grid grow.
+/// Multi-line leaf styled-ASCII kernel: writes `\x1b[...m` + ASCII + `\r\n` directly into
+/// compact 1-byte `Grid.ascii` + 64-byte pooled RLE `Grid.spans` without 8-byte cell widening.
+/// Tight register-resident inner loop (bails cleanly to normal parser on the final <34 bytes or near `cols`).
+/// Status: 0 = break, 2 = SGR cache miss, 3 = wrapped at `cols`, 4 = need grid grow,
+///         5 = need span block on next row, 6 = overflow (>16 spans or sid > 65535 -> promote to wide).
 @inline(never)
 @overflow(wrap)
 priv fn write_styled_batch(
-    mut cells: [u64], mut info: [RowInfo], order: [u32],
+    mut ascii: [u8], mut spans: [u32], mut info: [RowInfo], order: [u32],
     cols: u64, cap: u64, max: u64,
-    mut count: u64, mut head: u64, mut dropped: u64, mut clock: u64,
+    mut count_out: u64, mut head_out: u64, mut dropped_out: u64, mut clock_out: u64,
     d: [u8], from: u64, x_in: u64,
-    pen_in: u64, cur_sid_in: u32, blank_in: u64,
+    cur_sid_in: u32,
     gen: u32, cache: [SgrEntry],
-    mut slot: u64, mut stale_used: u64, mut is_fresh: bool
-) -> (u64, u64, u64, u32, u64, u32, bool, bool, u8, u64, u64) {
+    mut slot_out: u64, mut sblock_out: u64, mut span_n_out: u64, mut span_start_out: u64, mut old_used_out: u64
+) -> (u64, u64, u32, u32, bool, bool, u8, u64, u64) {
     let i = from
     let n = d.len()
     let x = x_in
-    let pen = pen_in
     let cur_sid = cur_sid_in
-    let blank = blank_in
-    let last_ch: u32 = 0
+    let count = count_out
+    let head = head_out
+    let dropped = dropped_out
+    let clock = clock_out
+    let slot = slot_out
+    let sblock = sblock_out
+    let span_n = span_n_out
+    let span_start = span_start_out
+    let old_used = old_used_out
+    let last_i: u64 = 0
     let style_dirty = false
     let dirty_row = false
+    let status: u8 = 0
+    let miss_k: u64 = 0
+    let miss_slot: u64 = 0
+    let sbase = sblock * SPAN_STRIDE
+    if cache.len() < 256 || cap == 0 || cols < 33 || info.len() < cap || ascii.len() < cap * cols || sbase + SPAN_STRIDE > spans.len() || slot >= cap {
+        return (i, x, cur_sid, 0u32, false, false, 0u8, 0, 0)
+    }
+    let linear = order.is_empty()
+    let gen_hi = gen.to_u64() << 32
     let base = slot * cols
     let splat_m = std.simd.u8x32.splat('m')
-    if cache.len() < 256 { return (i, x, pen, cur_sid, blank, last_ch, style_dirty, dirty_row, 0u8, 0, 0) }
-    while i < n {
+    let zero_v = std.simd.u8x32.splat(0u8)
+    let safe_n = if n >= 34 { n - 34 } else { 0 }
+    let safe_cols = cols - 32
+    while i < safe_n {
         let b = d[i]
-        if (b - 32) < 95 {
-            if x >= cols { return (i, x, pen, cur_sid, blank, last_ch, style_dirty, dirty_row, 0u8, 0, 0) }
-            let room = cols - x
-            let run: u64 = 0
-            if i + 32 <= n {
-                let v = std.simd.u8x32.load_slice(d, i)
-                let bad = std.simd.boolx32.bitmask(std.simd.u8x32.in_range(v, 32, 126)) ^ 0xffffffff
-                if bad != 0 {
-                    run = std.num.min(bad.trailing_zeros().to_u64(), room)
-                } else {
-                    run = std.num.min(32u64, room)
-                    while run < room && i + run + 32 <= n {
-                        let v2 = std.simd.u8x32.load_slice(d, i + run)
-                        let bad2 = std.simd.boolx32.bitmask(std.simd.u8x32.in_range(v2, 32, 126)) ^ 0xffffffff
-                        if bad2 != 0 { run = std.num.min(run + bad2.trailing_zeros().to_u64(), room); break }
-                        run = std.num.min(run + 32, room)
-                    }
-                    while run < room && i + run < n && (d[i + run] - 32) < 95 { run += 1 }
-                }
-            } else {
-                while run < room && i + run < n && (d[i + run] - 32) < 95 { run += 1 }
-            }
-            copy_ascii_pen(mut cells[base + x..base + x + run], d[i..i + run], pen)
-            x += run
-            i += run
-            last_ch = d[i - 1].to_u32()
-            dirty_row = true
-            if x == cols { return (i, x, pen, cur_sid, blank, last_ch, style_dirty, dirty_row, 3u8, 0, 0) }
-        } else if b == 27 && i + 2 < n && d[i + 1] == '[' {
+        // Phase 1: consume `\x1b[...m` SGR sequences.
+        if b == 27 {
+            if d[i + 1] != '[' { break }
             let c2 = d[i + 2]
-            if c2 == 'm' {
-                pen = 0; cur_sid = 0; blank = 0; style_dirty = true
-                i += 3
-                continue
-            }
-            if c2 == '0' && i + 3 < n && d[i + 3] == 'm' {
-                pen = 0; cur_sid = 0; blank = 0; style_dirty = true
+            if c2 == '0' && d[i + 3] == 'm' {
+                if cur_sid != 0 && x > span_start {
+                    if span_n >= SPAN_STRIDE { status = 6; break }
+                    spans[sbase + span_n] = (x.to_u32() << 16) | cur_sid
+                    span_n += 1
+                    span_start = x
+                }
+                cur_sid = 0; style_dirty = true
                 i += 4
                 continue
             }
+            if c2 == 'm' {
+                if cur_sid != 0 && x > span_start {
+                    if span_n >= SPAN_STRIDE { status = 6; break }
+                    spans[sbase + span_n] = (x.to_u32() << 16) | cur_sid
+                    span_n += 1
+                    span_start = x
+                }
+                cur_sid = 0; style_dirty = true
+                i += 3
+                continue
+            }
             let pstart = i + 2
-            if pstart + 32 <= n {
-                let v = std.simd.u8x32.load_slice(d, pstart)
-                let m_mask = std.simd.boolx32.bitmask(v == splat_m)
-                if m_mask != 0 {
-                    let k = m_mask.trailing_zeros().to_u64()
-                    let low_mask: u32 = (1u32 << k.to_u32()) - 1
-                    let cslot = sgr_cache_slot(d, pstart, k, cur_sid)
-                    if cache[cslot].gen == gen && cache[cslot].prev_sid == cur_sid && cache[cslot].len.to_u64() == k {
-                        let ev = std.simd.u8x32.load_slice(cache[cslot].raw[0..32], 0)
-                        let eq_mask = std.simd.boolx32.bitmask(v == ev)
-                        if (eq_mask & low_mask) == low_mask {
-                            cur_sid = cache[cslot].sid
-                            pen = cache[cslot].pen
-                            blank = cache[cslot].blank
-                            style_dirty = true
-                            i = pstart + k + 1
-                            continue
-                        }
+            let win = d[pstart..pstart + 32]
+            let v = std.simd.u8x32.load_slice(win, 0)
+            let m_mask = std.simd.boolx32.bitmask(v == splat_m)
+            if m_mask == 0 { break }
+            let k = m_mask.trailing_zeros().to_u64()
+            let low_mask: u32 = (1u32 << k.to_u32()) - 1
+            let cslot = sgr_cache_slot_win(win, k, cur_sid)
+            let want_tag = gen_hi | ((cur_sid.to_u64() & 0xffffff) << 8) | k
+            if cache[cslot].tag == want_tag {
+                let ev = std.simd.u8x32.load_slice(cache[cslot].raw[0..32], 0)
+                if (std.simd.boolx32.bitmask(v == ev) & low_mask) == low_mask {
+                    let nsid = cache[cslot].sid
+                    if cache[cslot].blank != 0 || nsid > 65535 { status = 6; break }
+                    if nsid != cur_sid && x > span_start {
+                        if span_n >= SPAN_STRIDE { status = 6; break }
+                        spans[sbase + span_n] = (x.to_u32() << 16) | cur_sid
+                        span_n += 1
+                        span_start = x
                     }
+                    cur_sid = nsid
+                    style_dirty = true
+                    i = pstart + k + 1
+                    if i >= safe_n { break }
+                    b = d[i]
+                    if (b - 32) >= 95 { continue }
+                    // Fall straight through into Phase 2 ASCII write!
+                } else {
                     let ok_mask = std.simd.boolx32.bitmask(std.simd.u8x32.in_range(v, '0', ';'))
-                    if (ok_mask & low_mask) == low_mask {
-                        return (i, x, pen, cur_sid, blank, last_ch, style_dirty, dirty_row, 2u8, k, cslot)
+                    if (ok_mask & low_mask) == low_mask { status = 2; miss_k = k; miss_slot = cslot }
+                    break
+                }
+            } else {
+                let ok_mask = std.simd.boolx32.bitmask(std.simd.u8x32.in_range(v, '0', ';'))
+                if (ok_mask & low_mask) == low_mask { status = 2; miss_k = k; miss_slot = cslot }
+                break
+            }
+        }
+        // Phase 2: consume a printable ASCII run via single-instruction AVX2 store.
+        if (b - 32) < 95 {
+            if x > safe_cols { break }
+            let v = std.simd.u8x32.load_slice(d, i)
+            let bad = std.simd.boolx32.bitmask(std.simd.u8x32.in_range(v, 32, 126)) ^ 0xffffffff
+            std.simd.u8x32.store_slice(v, mut ascii, base + x)
+            if bad != 0 {
+                let run = bad.trailing_zeros().to_u64()
+                x += run
+                i += run
+            } else {
+                x += 32
+                i += 32
+                while i < safe_n && x <= safe_cols {
+                    let v2 = std.simd.u8x32.load_slice(d, i)
+                    let bad2 = std.simd.boolx32.bitmask(std.simd.u8x32.in_range(v2, 32, 126)) ^ 0xffffffff
+                    std.simd.u8x32.store_slice(v2, mut ascii, base + x)
+                    if bad2 != 0 {
+                        let t = bad2.trailing_zeros().to_u64()
+                        x += t
+                        i += t
+                        break
                     }
+                    x += 32
+                    i += 32
                 }
             }
-            return (i, x, pen, cur_sid, blank, last_ch, style_dirty, dirty_row, 0u8, 0, 0)
-        } else if b == 13 && i + 1 < n && d[i + 1] == 10 && blank == 0 {
-            if is_fresh && stale_used > x { std.slice.fill(mut cells[base + x..base + stale_used], 0u64) }
-            clock += 1
-            info[slot].gen = clock
-            info[slot].used = x.to_u32()
-            if is_fresh { info[slot].flags = 0 }
-            x = 0
-            i += 2
-            if count == cap && cap < max {
-                return (i, x, pen, cur_sid, blank, last_ch, style_dirty, false, 4u8, 0, 0)
+            last_i = i
+            dirty_row = true
+            continue
+        }
+        // Phase 3: `\r\n` commits the compact styled row and advances the ring.
+        if b == 13 && d[i + 1] == 10 {
+            if x > span_start {
+                if span_n >= SPAN_STRIDE { status = 6; break }
+                spans[sbase + span_n] = (x.to_u32() << 16) | cur_sid
+                span_n += 1
             }
-            if count < cap {
-                count += 1
-                let at = head + count - 1
-                slot = order[if at >= cap { at - cap } else { at }].to_u64()
+            if x <= safe_cols {
+                std.simd.u8x32.store_slice(zero_v, mut ascii, base + x)
+                if old_used > x + 32 {
+                    std.slice.fill(mut ascii[base + x + 32..base + old_used], 0u8)
+                }
             } else {
-                slot = order[head].to_u64()
+                let clr = std.num.max(old_used, cols)
+                if clr > x { std.slice.fill(mut ascii[base + x..base + clr], 0u8) }
+            }
+            clock += 1
+            info[slot] = RowInfo { gen: clock, wide: styled_wide_word(sblock, span_n), used: x.to_u16(), flags: 0 }
+            x = 0
+            span_n = 0
+            span_start = 0
+            i += 2
+            if count == cap {
+                if cap < max { dirty_row = false; status = 4; break }
+                slot = if linear { head } else { order[head].to_u64() }
                 head += 1
                 if head == cap { head = 0 }
                 dropped += 1
+            } else {
+                count += 1
+                let at = head + count - 1
+                if at >= cap { at -= cap }
+                slot = if linear { at } else { order[at].to_u64() }
             }
-            stale_used = info[slot].used.to_u64()
-            is_fresh = true
+            let rinfo = info[slot]
+            if !is_styled_ascii(rinfo.wide) {
+                dirty_row = false; status = 5; break
+            }
+            sblock = span_block_of(rinfo.wide)
+            sbase = sblock * SPAN_STRIDE
+            if sbase + SPAN_STRIDE > spans.len() {
+                dirty_row = false; status = 5; break
+            }
+            old_used = rinfo.used.to_u64()
             base = slot * cols
             dirty_row = true
             continue
-        } else {
-            return (i, x, pen, cur_sid, blank, last_ch, style_dirty, dirty_row, 0u8, 0, 0)
         }
+        break
     }
-    (i, x, pen, cur_sid, blank, last_ch, style_dirty, dirty_row, 0u8, 0, 0)
+    count_out = count
+    head_out = head
+    dropped_out = dropped
+    clock_out = clock
+    slot_out = slot
+    sblock_out = sblock
+    span_n_out = span_n
+    span_start_out = span_start
+    // Overshoot AVX2 store wrote up to `min(cols, x + 32)` on the current in-progress row.
+    old_used_out = std.num.max(old_used, std.num.min(cols, x + 32))
+    let last_ch = if last_i > 0 { d[last_i - 1].to_u32() } else { 0u32 }
+    (i, x, cur_sid, last_ch, style_dirty, dirty_row, status, miss_k, miss_slot)
 }
 
 /// Cold out-of-line SGR cache miss handler: parses once via `fast_csi` and populates the 256-slot AVX2 SGR cache.
@@ -222,47 +300,54 @@ priv fn Term.styled_sgr_miss(mut t: Term, d: [u8], pstart: u64, k: u64, cslot: u
     let new_blank = t.blank
     let raw: [u8; 32] = [0; 32]
     for j in 0..k { raw[j] = d[pstart + j] }
-    t.p.sgr_cache[cslot] = SgrEntry { raw, pen: new_pen, blank: new_blank, gen: t.p.sgr_gen, prev_sid: cur_sid, sid: new_sid, len: k.to_u8() }
+    let tag = (t.p.sgr_gen.to_u64() << 32) | ((cur_sid.to_u64() & 0xffffff) << 8) | k
+    t.p.sgr_cache[cslot] = SgrEntry { raw, pen: new_pen, blank: new_blank, tag, sid: new_sid }
     (next_i, new_sid, new_pen, new_blank, true)
 }
 
-/// Fast path: write multi-line styled ASCII streams (`ESC[...m` + ASCII + `\r\n`) scrolling on a clean bottom row.
+/// Fast path: write multi-line styled ASCII streams (`ESC[...m` + ASCII + `\r\n`) into compact RLE-styled rows.
 @overflow(wrap)
 priv fn Term.write_styled_lines(mut t: Term, d: [u8], from: u64) -> u64 {
     let i = from
     let n = d.len()
     let cols = t.cols
-    let x = t.cur.x
     let pen = t.cur.pen
     let cur_sid = ((pen >> STYLE_SHIFT) & STYLE_MASK).to_u32()
+    if cols > 65535 || cols < 33 || cur_sid > 65535 || t.blank != 0 { return from }
+    let x = t.cur.x
     let blank = t.blank
     let gen = t.p.sgr_gen
     let slot = t.grid.line(t.cur.y)
-    let stale_used: u64 = 0
-    let is_fresh = false
+    let (sblock, dirty_end) = t.grid.ensure_styled_fresh(slot)
+    let span_n: u64 = 0
+    let span_start: u64 = 0
     let last_ch: u32 = 0
     let dirty_row = false
     let style_dirty = false
+    let promote_wide = false
     while i < n {
         let count = t.grid.count
         let head = t.grid.head
         let dropped = t.grid.dropped
         let clock = t.grid.clock
-        let (ni, nx, npen, nsid, nblank, nch, sdirty, rdirty, status, miss_k, miss_slot) =
+        let (ni, nx, nsid, nch, sdirty, rdirty, status, miss_k, miss_slot) =
             write_styled_batch(
-                mut t.grid.cells.slice_mut(0, t.grid.cells.len()),
+                mut t.grid.ascii.slice_mut(0, t.grid.ascii.len()),
+                mut t.grid.spans.slice_mut(0, t.grid.spans.len()),
                 mut t.grid.info.slice_mut(0, t.grid.info.len()),
                 t.grid.order.view_of(),
                 cols, t.grid.cap, t.grid.max,
                 mut count, mut head, mut dropped, mut clock,
-                d, i, x, pen, cur_sid, blank, gen, t.p.sgr_cache.view_of(),
-                mut slot, mut stale_used, mut is_fresh
+                d, i, x, cur_sid, gen, t.p.sgr_cache.view_of(),
+                mut slot, mut sblock, mut span_n, mut span_start, mut dirty_end
             )
         t.grid.count = count
         t.grid.head = head
         t.grid.dropped = dropped
         t.grid.clock = clock
-        i = ni; x = nx; pen = npen; cur_sid = nsid; blank = nblank
+        i = ni; x = nx; cur_sid = nsid
+        pen = cur_sid.to_u64() << STYLE_SHIFT
+        blank = 0
         if nch != 0 { last_ch = nch }
         if sdirty { style_dirty = true }
         if rdirty { dirty_row = true }
@@ -270,16 +355,34 @@ priv fn Term.write_styled_lines(mut t: Term, d: [u8], from: u64) -> u64 {
             t.grid.grow_pub()
             t.grid.count += 1
             slot = t.grid.slot(t.grid.count - 1)
-            stale_used = t.grid.info[slot].used.to_u64()
-            is_fresh = true
-            dirty_row = true
+            let (nb, nd) = t.grid.ensure_styled_fresh(slot)
+            sblock = nb; dirty_end = nd; span_n = 0; span_start = 0; dirty_row = true
+            continue
+        }
+        if status == 5 {
+            let (nb, nd) = t.grid.ensure_styled_fresh(slot)
+            sblock = nb; dirty_end = nd; span_n = 0; span_start = 0; dirty_row = true
             continue
         }
         if status == 2 {
             let (mi, msid, mpen, mblank, ok) = t.styled_sgr_miss(d, i + 2, miss_k, miss_slot, cur_sid, pen, blank, style_dirty)
+            if msid != cur_sid && x > span_start {
+                if span_n < SPAN_STRIDE {
+                    t.grid.spans[sblock * SPAN_STRIDE + span_n] = (x.to_u32() << 16) | cur_sid
+                    span_n += 1
+                    span_start = x
+                } else {
+                    promote_wide = true
+                }
+            }
             i = mi; cur_sid = msid; pen = mpen; blank = mblank; style_dirty = false
-            if !ok { break }
+            if msid > 65535 || mblank != 0 { promote_wide = true }
+            if !ok || promote_wide { break }
             continue
+        }
+        if status == 6 {
+            promote_wide = true
+            break
         }
         if status == 3 {
             t.cur.x = cols - 1
@@ -295,11 +398,27 @@ priv fn Term.write_styled_lines(mut t: Term, d: [u8], from: u64) -> u64 {
     if !t.cur.wrap { t.cur.x = x }
     if dirty_row {
         let base = slot * cols
-        if is_fresh && stale_used > x { std.slice.fill(mut t.grid.cells.slice_mut(base + x, base + stale_used), 0u64) }
+        if dirty_end > x { std.slice.fill(mut t.grid.ascii.slice_mut(base + x, base + dirty_end), 0u8) }
+        if x > span_start && span_n < SPAN_STRIDE {
+            t.grid.spans[sblock * SPAN_STRIDE + span_n] = (x.to_u32() << 16) | cur_sid
+            span_n += 1
+            span_start = x
+        } else if x > span_start {
+            promote_wide = true
+        }
         t.grid.clock += 1
-        t.grid.info[slot].gen = t.grid.clock
-        t.grid.info[slot].used = x.to_u32()
-        if is_fresh { t.grid.info[slot].flags = 0 }
+        t.grid.info[slot] = RowInfo { gen: t.grid.clock, wide: styled_wide_word(sblock, span_n), used: x.to_u16(), flags: 0 }
+        if promote_wide {
+            let w = t.grid.ensure_wide(slot)
+            if x > span_start {
+                let wbase = w * cols
+                for k in span_start..x {
+                    if t.grid.cells[wbase + k] != 0 { t.grid.cells[wbase + k] |= pen }
+                }
+            }
+        }
+    } else if promote_wide {
+        let _ = t.grid.ensure_wide(slot)
     }
     if last_ch != 0 { t.last = last_ch }
     i
@@ -369,6 +488,29 @@ pub fn Term.feed_some(mut t: Term, d: [u8]) -> u64 {
                         }
                         i = t.fast_csi(d, i + 2)
                         if t.p.state != GROUND { break }
+                    } else if i + 1 < n && d[i + 1] == ']' {
+                        // Direct zero-copy OSC fast path when BEL (`\x07`) or ST (`\x1b\\`) is inside `d`.
+                        let j = i + 2
+                        let osc_end: u64 = 0
+                        let osc_next: u64 = 0
+                        while j < n {
+                            let c = d[j]
+                            if c == 7 { osc_end = j; osc_next = j + 1; break }
+                            if c == 27 {
+                                if j + 1 < n && d[j + 1] == '\\' { osc_end = j; osc_next = j + 2 }
+                                break
+                            }
+                            if c == 24 || c == 26 { break }
+                            j += 1
+                        }
+                        if osc_next != 0 {
+                            t.osc(d[i + 2..osc_end])
+                            i = osc_next
+                            continue
+                        }
+                        t.start_escape()
+                        i += 1
+                        break
                     } else if i + 1 < n && d[i + 1] == '[' {
                         t.p.state = CSI
                         t.p.prefix = 0
@@ -426,34 +568,47 @@ priv fn lookup_attach_slices(trans_key: [u64], trans_val: [u32], base_key: u64, 
 }
 
 /// Multi-line leaf UTF-8 kernel: handles ASCII, CJK/Kana/Hangul, box/block/octants, emoji/clusters,
-/// and `\r\n` scrolling in one call without per-line call/return overhead.
-/// Status: 0 = break, 2 = wrapped at `end`, 4 = need grid grow.
+/// and `\r\n` scrolling in one register-resident call without per-line call/return overhead.
+/// Status: 0 = break, 2 = wrapped at `end`, 4 = need grid grow, 5 = need wide slot.
 @inline(never)
 @overflow(wrap)
 priv fn utf8_write_batch(
     mut cells: [u64], mut info: [RowInfo], order: [u32],
     cols: u64, cap: u64, max: u64,
-    mut count: u64, mut head: u64, mut dropped: u64, mut clock: u64,
+    mut count_out: u64, mut head_out: u64, mut dropped_out: u64, mut clock_out: u64,
     d: [u8], from: u64, x_in: u64, end: u64, pen: u64,
     ascii_ok: bool, can_scroll: bool,
-    mut slot: u64, mut live_used: u64, mut stale_used: u64, mut is_fresh: bool, mut clean_tail: bool,
+    mut slot_out: u64, mut wslot_out: u64, mut live_used_out: u64, mut stale_used_out: u64, mut is_fresh_out: bool, mut clean_tail_out: bool,
     prev_zwj_in: bool, prev_regional_in: bool,
     trans_key: [u64], trans_val: [u32]
 ) -> (u64, u64, u32, bool, bool, bool, u8) {
     let i = from
     let n = d.len()
     let x = x_in
-    let base = slot * cols
+    let count = count_out
+    let head = head_out
+    let dropped = dropped_out
+    let clock = clock_out
+    let slot = slot_out
+    let wslot = wslot_out
+    let live_used = live_used_out
+    let stale_used = stale_used_out
+    let is_fresh = is_fresh_out
+    let clean_tail = clean_tail_out
     let touched_x = clean_tail
     let dirty_row = false
     let row_complex = false
     let last_cp: u32 = 0
-    let prev_zwj = prev_zwj_in
-    let prev_regional = prev_regional_in
-    if trans_key.len() < 2048 || trans_val.len() < 2048 {
+    let status: u8 = 0
+    // 0 = none, 1 = zwj, 2 = regional, 3 = emoji
+    let prev: u8 = if prev_zwj_in { 1u8 } else if prev_regional_in { 2u8 } else { 0u8 }
+    if trans_key.len() < 2048 || trans_val.len() < 2048 || cap == 0 || info.len() < cap || end > cols {
         return (i, x, last_cp, dirty_row, touched_x, row_complex, 0u8)
     }
-    let prev_emoji = false
+    let linear = order.is_empty()
+    let base = wslot * cols
+    let pen_wide = pen | WIDE
+    let pen_tail = pen | TAIL
     while i < n {
         let a = d[i].to_u32()
         if a < 128 {
@@ -461,44 +616,44 @@ priv fn utf8_write_batch(
                 if is_fresh {
                     if stale_used > x { std.slice.fill(mut cells[base + x..base + stale_used], 0u64) }
                     clock += 1
-                    info[slot].gen = clock
-                    info[slot].used = x.to_u32()
-                    info[slot].flags = if row_complex { HAS_COMPLEX } else { 0 }
+                    info[slot] = RowInfo { gen: clock, wide: wide_word(wslot), used: x.to_u16(), flags: if row_complex { HAS_COMPLEX } else { 0 } }
                 } else if dirty_row {
                     if touched_x && !clean_tail && x < cols && cells[base + x] & TAIL != 0 {
                         cells[base + x] &= STYLE_MASK << STYLE_SHIFT
                     }
                     clock += 1
                     info[slot].gen = clock
-                    if x > live_used { info[slot].used = x.to_u32() }
+                    if x > live_used { info[slot].used = x.to_u16() }
                     if row_complex { info[slot].flags |= HAS_COMPLEX }
                 }
                 x = 0
                 i += 2
-                prev_zwj = false
-                prev_regional = false
-                prev_emoji = false
+                prev = 0
                 row_complex = false
-                if count == cap && cap < max {
-                    return (i, x, last_cp, false, true, false, 4u8)
-                }
-                if count < cap {
-                    count += 1
-                    let at = head + count - 1
-                    slot = order[if at >= cap { at - cap } else { at }].to_u64()
-                } else {
-                    slot = order[head].to_u64()
+                if count == cap {
+                    if cap < max { dirty_row = false; touched_x = true; status = 4; break }
+                    slot = if linear { head } else { order[head].to_u64() }
                     head += 1
                     if head == cap { head = 0 }
                     dropped += 1
+                } else {
+                    count += 1
+                    let at = head + count - 1
+                    if at >= cap { at -= cap }
+                    slot = if linear { at } else { order[at].to_u64() }
                 }
-                stale_used = info[slot].used.to_u64()
+                let rinfo = info[slot]
+                if is_compact_ascii(rinfo.wide) {
+                    dirty_row = false; touched_x = true; status = 5; break
+                }
+                wslot = wide_index(rinfo.wide)
+                stale_used = rinfo.used.to_u64()
                 live_used = 0
                 is_fresh = true
                 clean_tail = true
                 touched_x = true
                 dirty_row = true
-                base = slot * cols
+                base = wslot * cols
                 continue
             }
             if !ascii_ok || a < 32 || a == 127 || x >= end { break }
@@ -527,10 +682,8 @@ priv fn utf8_write_batch(
             }
             dirty_row = true
             last_cp = d[i - 1].to_u32()
-            prev_zwj = false
-            prev_regional = false
-            prev_emoji = false
-            if x == end { return (i, x, last_cp, dirty_row, touched_x, row_complex, 2u8) }
+            prev = 0
+            if x == end { status = 2; break }
             continue
         }
         let cp: u32 = 0
@@ -542,26 +695,44 @@ priv fn utf8_write_batch(
             if (b & 0xc0) != 0x80 || (c & 0xc0) != 0x80 { break }
             cp = ((a & 15) << 12) | ((b & 63) << 6) | (c & 63)
             step = 3
-            if (cp >= 0x4e00 && cp <= 0x9fff) || (cp >= 0x3041 && cp <= 0x3096) || (cp >= 0x30a0 && cp <= 0x30ff) || (cp >= 0xac00 && cp <= 0xd7a3) {
-                if x + 2 > end { break }
-                if !touched_x {
-                    if x > 0 && x < cols && cells[base + x] & TAIL != 0 { cells[base + x - 1] &= STYLE_MASK << STYLE_SHIFT }
-                    touched_x = true
+            if (cp >= 0x4e00 && cp <= 0x9fff) || (cp >= 0x3041 && cp <= 0x30ff) || (cp >= 0xac00 && cp <= 0xd7a3) {
+                if cp < 0x30a0 && cp > 0x3096 {
+                    class = width_class(cp)
+                } else {
+                    if x + 2 > end { break }
+                    if !touched_x {
+                        if x > 0 && x < cols && cells[base + x] & TAIL != 0 { cells[base + x - 1] &= STYLE_MASK << STYLE_SHIFT }
+                        touched_x = true
+                    }
+                    cells[base + x] = pen_wide | cp.to_u64()
+                    cells[base + x + 1] = pen_tail
+                    x += 2
+                    i += 3
+                    last_cp = cp
+                    // Tight inner loop for consecutive CJK / Kana / Hangul 3-byte runs.
+                    while i + 3 <= n && x + 2 <= end {
+                        let a2 = d[i].to_u32()
+                        if a2 < 0xe3 || a2 >= 0xee || a2 == 0xed { break }
+                        let b2 = d[i + 1].to_u32()
+                        let c2 = d[i + 2].to_u32()
+                        if ((b2 & 0xc0) | ((c2 & 0xc0) << 8)) != 0x8080 { break }
+                        let cp2 = ((a2 & 15) << 12) | ((b2 & 63) << 6) | (c2 & 63)
+                        if !((cp2 >= 0x4e00 && cp2 <= 0x9fff) || (cp2 >= 0x3041 && cp2 <= 0x3096) || (cp2 >= 0x30a0 && cp2 <= 0x30ff) || (cp2 >= 0xac00 && cp2 <= 0xd7a3)) { break }
+                        cells[base + x] = pen_wide | cp2.to_u64()
+                        cells[base + x + 1] = pen_tail
+                        x += 2
+                        i += 3
+                        last_cp = cp2
+                    }
+                    row_complex = true
+                    dirty_row = true
+                    prev = 0
+                    if x == end { status = 2; break }
+                    continue
                 }
-                cells[base + x] = pen | cp.to_u64() | WIDE
-                cells[base + x + 1] = pen | TAIL
-                row_complex = true
-                dirty_row = true
-                x += 2
-                i += 3
-                last_cp = cp
-                prev_zwj = false
-                prev_regional = false
-                prev_emoji = false
-                if x == end { return (i, x, last_cp, dirty_row, touched_x, row_complex, 2u8) }
-                continue
+            } else {
+                class = if cp >= 0x2500 && cp <= 0x259f { 1u8 } else if cp == 0x200d { 0u8 } else { width_class(cp) }
             }
-            class = if cp >= 0x2500 && cp <= 0x259f { 1u8 } else if cp == 0x200d { 0u8 } else { width_class(cp) }
         } else if a >= 0xc2 && a < 0xe0 && i + 2 <= n {
             let b = d[i + 1].to_u32()
             if (b & 0xc0) != 0x80 { break }
@@ -579,10 +750,8 @@ priv fn utf8_write_batch(
                 x += 1
                 i += 2
                 last_cp = cp
-                prev_zwj = false
-                prev_regional = false
-                prev_emoji = false
-                if x == end { return (i, x, last_cp, dirty_row, touched_x, row_complex, 2u8) }
+                prev = 0
+                if x == end { status = 2; break }
                 continue
             }
             class = width_class(cp)
@@ -613,11 +782,9 @@ priv fn utf8_write_batch(
             x += 1
             i += step
             last_cp = cp
-            prev_zwj = false
-            prev_regional = false
-            prev_emoji = false
-            if x == end { return (i, x, last_cp, dirty_row, touched_x, row_complex, 2u8) }
-        } else if class == 2 || ((class & 3) == 2 && (class & (W_MODIFIER | W_REGIONAL)) == 0 && !prev_zwj) {
+            prev = 0
+            if x == end { status = 2; break }
+        } else if class == 2 || ((class & 3) == 2 && (class & (W_MODIFIER | W_REGIONAL)) == 0 && prev != 1) {
             if x + 2 > end { break }
             if !touched_x {
                 if x > 0 && x < cols && cells[base + x] & TAIL != 0 {
@@ -625,17 +792,15 @@ priv fn utf8_write_batch(
                 }
                 touched_x = true
             }
-            cells[base + x] = pen | cp.to_u64() | WIDE
-            cells[base + x + 1] = pen | TAIL
+            cells[base + x] = pen_wide | cp.to_u64()
+            cells[base + x + 1] = pen_tail
             row_complex = true
             dirty_row = true
             x += 2
             i += step
             last_cp = cp
-            prev_zwj = false
-            prev_regional = false
-            prev_emoji = (class & W_EMOJI) != 0
-            if x == end { return (i, x, last_cp, dirty_row, touched_x, row_complex, 2u8) }
+            prev = if (class & W_EMOJI) != 0 { 3u8 } else { 0u8 }
+            if x == end { status = 2; break }
         } else if (class & 3) == 0 {
             if cp == 0xfe0f || x == 0 { break }
             let px = if cells[base + x - 1] & TAIL != 0 && x > 1 { x - 2 } else { x - 1 }
@@ -647,25 +812,21 @@ priv fn utf8_write_batch(
             row_complex = true
             dirty_row = true
             i += step
-            prev_zwj = cp == 0x200d
-            prev_regional = false
-            prev_emoji = false
+            prev = if cp == 0x200d { 1u8 } else { 0u8 }
         } else if (class & W_MODIFIER) != 0 {
             if x == 0 { break }
             let px = if cells[base + x - 1] & TAIL != 0 && x > 1 { x - 2 } else { x - 1 }
             let pc = cells[base + px]
-            if !prev_emoji && pc & CLUSTER == 0 && (pc & CP_MASK == 0 || (width_class(cell_cp(pc)) & W_EMOJI) == 0) { break }
+            if prev != 3 && pc & CLUSTER == 0 && (pc & CP_MASK == 0 || (width_class(cell_cp(pc)) & W_EMOJI) == 0) { break }
             let id = lookup_attach_slices(trans_key, trans_val, pc & (CLUSTER | CP_MASK), cp)
             if id == 0 { break }
             cells[base + px] = (pc & (std.u64.MAX ^ CP_MASK)) | CLUSTER | id
             row_complex = true
             dirty_row = true
             i += step
-            prev_zwj = false
-            prev_regional = false
-            prev_emoji = false
+            prev = 0
         } else if (class & W_REGIONAL) != 0 {
-            if prev_regional {
+            if prev == 2 {
                 let px = if cells[base + x - 1] & TAIL != 0 && x > 1 { x - 2 } else { x - 1 }
                 let pc = cells[base + px]
                 let id = lookup_attach_slices(trans_key, trans_val, pc & (CLUSTER | CP_MASK), cp)
@@ -674,9 +835,7 @@ priv fn utf8_write_batch(
                 row_complex = true
                 dirty_row = true
                 i += step
-                prev_zwj = false
-                prev_regional = false
-                prev_emoji = false
+                prev = 0
             } else {
                 if x + 2 > end { break }
                 if !touched_x {
@@ -685,19 +844,17 @@ priv fn utf8_write_batch(
                     }
                     touched_x = true
                 }
-                cells[base + x] = pen | cp.to_u64() | WIDE
-                cells[base + x + 1] = pen | TAIL
+                cells[base + x] = pen_wide | cp.to_u64()
+                cells[base + x + 1] = pen_tail
                 row_complex = true
                 dirty_row = true
                 x += 2
                 i += step
                 last_cp = cp
-                prev_zwj = false
-                prev_regional = true
-                prev_emoji = false
-                if x == end { return (i, x, last_cp, dirty_row, touched_x, row_complex, 2u8) }
+                prev = 2
+                if x == end { status = 2; break }
             }
-        } else if prev_zwj && (class & W_EMOJI) != 0 {
+        } else if prev == 1 && (class & W_EMOJI) != 0 {
             let px = if cells[base + x - 1] & TAIL != 0 && x > 1 { x - 2 } else { x - 1 }
             let pc = cells[base + px]
             let id = lookup_attach_slices(trans_key, trans_val, pc & (CLUSTER | CP_MASK), cp)
@@ -706,14 +863,22 @@ priv fn utf8_write_batch(
             row_complex = true
             dirty_row = true
             i += step
-            prev_zwj = false
-            prev_regional = false
-            prev_emoji = true
+            prev = 3
         } else {
             break
         }
     }
-    (i, x, last_cp, dirty_row, touched_x, row_complex, 0u8)
+    count_out = count
+    head_out = head
+    dropped_out = dropped
+    clock_out = clock
+    slot_out = slot
+    wslot_out = wslot
+    live_used_out = live_used
+    stale_used_out = stale_used
+    is_fresh_out = is_fresh
+    clean_tail_out = clean_tail
+    (i, x, last_cp, dirty_row, touched_x, row_complex, status)
 }
 
 /// Fast-path contiguous UTF-8 text (including interleaved ASCII, CJK, Kana, Hangul, box/block,
@@ -724,7 +889,8 @@ priv fn Term.utf8_run(mut t: Term, d: [u8], from: u64) -> u64 {
     let n = d.len()
     let cols = t.cols
     let slot = t.grid.line(t.cur.y)
-    let base = slot * cols
+    let wslot = t.grid.ensure_wide(slot)
+    let base = wslot * cols
     let end = if t.cur.x > t.right { cols } else { t.right + 1 }
     let pen = t.cur.pen
     let x = t.cur.x
@@ -746,6 +912,9 @@ priv fn Term.utf8_run(mut t: Term, d: [u8], from: u64) -> u64 {
             prev_regional = (width_class(cell_cp(pc)) & W_REGIONAL) != 0
         }
     }
+    let last_dirty = false
+    let last_touched = false
+    let last_complex = false
     while i < n {
         let count = t.grid.count
         let head = t.grid.head
@@ -759,7 +928,7 @@ priv fn Term.utf8_run(mut t: Term, d: [u8], from: u64) -> u64 {
                 cols, t.grid.cap, t.grid.max,
                 mut count, mut head, mut dropped, mut clock,
                 d, i, x, end, pen, ascii_ok, can_scroll,
-                mut slot, mut live_used, mut stale_used, mut is_fresh, mut clean_tail,
+                mut slot, mut wslot, mut live_used, mut stale_used, mut is_fresh, mut clean_tail,
                 prev_zwj, prev_regional,
                 t.clusters.trans_key.view_of(), t.clusters.trans_val.view_of()
             )
@@ -768,44 +937,48 @@ priv fn Term.utf8_run(mut t: Term, d: [u8], from: u64) -> u64 {
         t.grid.dropped = dropped
         t.grid.clock = clock
         i = ni; x = nx
+        last_dirty = rdirty; last_touched = rtouched; last_complex = rcomplex
         if ncp != 0 { last_cp = ncp }
         if status == 4 {
             t.grid.grow_pub()
             t.grid.count += 1
             slot = t.grid.slot(t.grid.count - 1)
-            stale_used = t.grid.info[slot].used.to_u64()
-            live_used = 0
-            is_fresh = true
-            clean_tail = true
-            prev_zwj = false
-            prev_regional = false
+            let (nw, nst) = t.grid.ensure_wide_fresh(slot)
+            wslot = nw; stale_used = nst; live_used = 0; is_fresh = true; clean_tail = true
+            prev_zwj = false; prev_regional = false; last_complex = false
+            continue
+        }
+        if status == 5 {
+            let (nw, nst) = t.grid.ensure_wide_fresh(slot)
+            wslot = nw; stale_used = nst; live_used = 0; is_fresh = true; clean_tail = true
+            prev_zwj = false; prev_regional = false; last_complex = false
             continue
         }
         if status == 2 {
             t.cur.x = end - 1
             t.cur.wrap = true
         }
-        let fbase = slot * cols
-        if is_fresh {
-            if stale_used > x { std.slice.fill(mut t.grid.cells.slice_mut(fbase + x, fbase + stale_used), 0u64) }
-            if !t.cur.wrap { t.cur.x = x }
-            t.grid.info[slot].used = x.to_u32()
-            t.grid.info[slot].flags = if rcomplex { HAS_COMPLEX } else { 0 }
-            t.grid.clock += 1
-            t.grid.info[slot].gen = t.grid.clock
-        } else if rdirty {
-            if rtouched {
-                if !clean_tail && x < cols && t.grid.cells[fbase + x] & TAIL != 0 {
-                    t.grid.cells[fbase + x] &= STYLE_MASK << STYLE_SHIFT
-                }
-                if !t.cur.wrap { t.cur.x = x }
-                if x > live_used { t.grid.info[slot].used = x.to_u32() }
-            }
-            if rcomplex { t.grid.info[slot].flags |= HAS_COMPLEX }
-            t.grid.clock += 1
-            t.grid.info[slot].gen = t.grid.clock
-        }
         break
+    }
+    let fbase = wslot * cols
+    if is_fresh {
+        if stale_used > x { std.slice.fill(mut t.grid.cells.slice_mut(fbase + x, fbase + stale_used), 0u64) }
+        if !t.cur.wrap { t.cur.x = x }
+        t.grid.info[slot].used = x.to_u16()
+        t.grid.info[slot].flags = if last_complex { HAS_COMPLEX } else { 0 }
+        t.grid.clock += 1
+        t.grid.info[slot].gen = t.grid.clock
+    } else if last_dirty {
+        if last_touched {
+            if !clean_tail && x < cols && t.grid.cells[fbase + x] & TAIL != 0 {
+                t.grid.cells[fbase + x] &= STYLE_MASK << STYLE_SHIFT
+            }
+            if !t.cur.wrap { t.cur.x = x }
+            if x > live_used { t.grid.info[slot].used = x.to_u16() }
+        }
+        if last_complex { t.grid.info[slot].flags |= HAS_COMPLEX }
+        t.grid.clock += 1
+        t.grid.info[slot].gen = t.grid.clock
     }
     if last_cp != 0 { t.last = last_cp }
     i
@@ -1368,18 +1541,26 @@ priv fn Term.csi_inter(mut t: Term, b: u8) {
         }
         '#' => match b {
             'P' => {
-                if t.color_stack.len() < 10 { t.color_stack.push(t.colors.copy_of()) }
+                if t.color_stack_len < 10 {
+                    if t.color_stack_len < t.color_stack.len() {
+                        t.color_stack[t.color_stack_len].copy_into(t.colors)
+                    } else {
+                        t.color_stack.push(t.colors.copy_of())
+                    }
+                    t.color_stack_len += 1
+                }
             }
             'Q' => {
                 if t.v(0) > 0 {
                     let idx = t.v(0).to_u64() - 1
-                    if idx < t.color_stack.len() { t.colors = t.color_stack[idx].copy_of(); t.events.push(.Colors) }
-                } else if t.color_stack.try_pop() is .Some(c) {
-                    t.colors = c
+                    if idx < t.color_stack_len { t.colors.copy_into(t.color_stack[idx]); t.events.push(.Colors) }
+                } else if t.color_stack_len > 0 {
+                    t.color_stack_len -= 1
+                    t.colors.copy_into(t.color_stack[t.color_stack_len])
                     t.events.push(.Colors)
                 }
             }
-            'R' => t.reply.push_str("\x1b[${t.color_stack.len()}#Q"),
+            'R' => t.reply.push_str("\x1b[${t.color_stack_len}#Q"),
             _ => {}
         }
         '*' => if b == 'y' && t.testing { t.checksum() },
@@ -1402,8 +1583,9 @@ priv fn Term.fill_box(mut t: Term, from: u64, cell: u64, keep: bool) {
     let .Some((x0, y0, x1, y1)) = t.box_at(from) else { return }
     for y in y0..y1 {
         let slot = t.grid.line(y)
-        let base = slot * t.cols
         if keep {
+            let ws = t.grid.ensure_wide(slot)
+            let base = ws * t.cols
             for x in x0..x1 {
                 let at = base + x
                 let c = t.grid.cells[at]
@@ -1412,11 +1594,11 @@ priv fn Term.fill_box(mut t: Term, from: u64, cell: u64, keep: bool) {
                 if c & TAIL != 0 && x > 0 { t.grid.cells[at - 1] = cell }
                 t.grid.cells[at] = cell
             }
+            t.grid.touch(slot)
         } else {
             t.split(slot, x0, x1)
-            for x in x0..x1 { t.grid.cells[base + x] = cell }
+            t.grid.fill(slot, x0, x1, cell)
         }
-        t.grid.touch(slot)
     }
 }
 
@@ -1429,7 +1611,7 @@ priv fn Term.copy_box(mut t: Term) {
     let held: Vec<u64> = []
     for y in y0..y1 {
         let slot = t.grid.line(y)
-        for x in x0..x1 { held.push(t.grid.cells[slot * t.cols + x]) }
+        for x in x0..x1 { held.push(t.grid.cell(slot, x)) }
     }
     let w = x1 - x0
     for y in 0..y1 - y0 {
@@ -1437,13 +1619,15 @@ priv fn Term.copy_box(mut t: Term) {
         let slot = t.grid.line(ty + y)
         let n = std.num.min(w, t.cols - tx)
         t.split(slot, tx, tx + n)
+        let ws = t.grid.ensure_wide(slot)
+        let base = ws * t.cols
         let any_complex = false
         for x in 0..n {
             let c = held[y * w + x]
             // A half of a wide character at the edge of the box has no other half.
             if (x == 0 && c & TAIL != 0) || (x + 1 == n && c & WIDE != 0) { c = 0 }
             if c & (CLUSTER | WIDE | TAIL | FILLER) != 0 { any_complex = true }
-            t.grid.cells[slot * t.cols + tx + x] = c
+            t.grid.cells[base + tx + x] = c
         }
         if any_complex { t.grid.info[slot].flags |= HAS_COMPLEX }
         t.grid.touch(slot)
@@ -1456,7 +1640,7 @@ priv fn Term.checksum(mut t: Term) {
         for y in y0..y1 {
             let slot = t.grid.line(y)
             for x in x0..x1 {
-                let c = t.grid.cells[slot * t.cols + x]
+                let c = t.grid.cell(slot, x)
                 let cp = if c & CLUSTER != 0 { 0 } else { cell_cp(c) }
                 sum += if cp == 0 { 32 } else { cp }
             }
@@ -1473,7 +1657,20 @@ priv fn Term.shift_columns(mut t: Term, from: u64, n: u64, left: bool) {
     let n = std.num.min(n, end - from)
     for y in t.top..t.bottom + 1 {
         let slot = t.grid.line(y)
-        let base = slot * t.cols
+        if t.grid.info[slot].wide == NO_WIDE && t.blank == 0 {
+            let base = slot * t.cols
+            if left {
+                t.grid.ascii.copy_within(base + from, base + from + n, end - from - n)
+                std.slice.fill(mut t.grid.ascii.slice_mut(base + end - n, base + end), 0u8)
+            } else {
+                t.grid.ascii.copy_within(base + from + n, base + from, end - from - n)
+                std.slice.fill(mut t.grid.ascii.slice_mut(base + from, base + from + n), 0u8)
+            }
+            t.grid.touch(slot)
+            continue
+        }
+        let ws = t.grid.ensure_wide(slot)
+        let base = ws * t.cols
         t.split(slot, from, end)
         if left {
             t.split(slot, from + n, end)
@@ -1502,7 +1699,8 @@ priv fn Term.rect_attr(mut t: Term, invert: bool) {
     let cached_out: u64 = 0
     for y in y0..y1 {
         let slot = t.grid.line(y)
-        let base = slot * t.cols
+        let ws = t.grid.ensure_wide(slot)
+        let base = ws * t.cols
         for x in x0..x1 {
             let cell = t.grid.cells[base + x]
             let old_sid = cell_style(cell)

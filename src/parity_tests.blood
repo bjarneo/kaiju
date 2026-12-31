@@ -13,15 +13,14 @@ priv fn verify_invariants(t: Term) {
     assert t.tabs.len() == t.cols
     for r in 0..t.grid.count {
         let slot = t.grid.slot(r)
-        let row = t.grid.row(slot)
         for x in 0..t.cols {
-            let c = row[x]
+            let c = t.grid.cell(slot, x)
             if c == 0 { continue }
             assert cell_style(c) < t.styles.list.len()
             assert cell_link(c) < t.links.list.len()
             if c & CLUSTER != 0 { assert (c & CP_MASK) < t.clusters.list.len() }
-            if c & WIDE != 0 { assert x + 1 < t.cols && (row[x + 1] & TAIL != 0) }
-            if c & TAIL != 0 { assert x > 0 && (row[x - 1] & WIDE != 0) }
+            if c & WIDE != 0 { assert x + 1 < t.cols && (t.grid.cell(slot, x + 1) & TAIL != 0) }
+            if c & TAIL != 0 { assert x > 0 && (t.grid.cell(slot, x - 1) & WIDE != 0) }
         }
     }
 }
@@ -325,10 +324,10 @@ test "cat9: OSC 1, OSC 11 alpha, OSC 66 text sizing, OSC 176, DECCARA/DECRARA, X
 
     // DECCARA & DECRARA
     t.feed_str("\x1b[2J\x1b[Habcdef\x1b[1;2;1;4;1$$r")
-    assert (t.styles.list[cell_style(t.grid.cells[t.grid.line(0) * t.cols + 2])].attr & BOLD) != 0
-    assert (t.styles.list[cell_style(t.grid.cells[t.grid.line(0) * t.cols + 0])].attr & BOLD) == 0
+    assert (t.styles.list[cell_style(t.grid.cell(t.grid.line(0), 2))].attr & BOLD) != 0
+    assert (t.styles.list[cell_style(t.grid.cell(t.grid.line(0), 0))].attr & BOLD) == 0
     t.feed_str("\x1b[1;2;1;4;1$$t")
-    assert (t.styles.list[cell_style(t.grid.cells[t.grid.line(0) * t.cols + 2])].attr & BOLD) == 0
+    assert (t.styles.list[cell_style(t.grid.cell(t.grid.line(0), 2))].attr & BOLD) == 0
 
     // XTPUSHCOLORS / XTPOPCOLORS / XTREPORTCOLORS
     let orig1 = t.colors.list[1]

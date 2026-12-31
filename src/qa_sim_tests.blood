@@ -14,20 +14,19 @@ priv fn check_invariants(t: Term) {
     assert t.tabs.len() == t.cols
     for r in 0..t.grid.count {
         let slot = t.grid.slot(r)
-        let row = t.grid.row(slot)
         for x in 0..t.cols {
-            let c = row[x]
+            let c = t.grid.cell(slot, x)
             if c == 0 { continue }
             assert cell_style(c) < t.styles.list.len()
             assert cell_link(c) < t.links.list.len()
             if c & CLUSTER != 0 { assert (c & CP_MASK) < t.clusters.list.len() }
             if c & WIDE != 0 {
                 assert x + 1 < t.cols
-                assert row[x + 1] & TAIL != 0
+                assert t.grid.cell(slot, x + 1) & TAIL != 0
             }
             if c & TAIL != 0 {
                 assert x > 0
-                assert row[x - 1] & WIDE != 0
+                assert t.grid.cell(slot, x - 1) & WIDE != 0
             }
         }
     }
@@ -325,10 +324,10 @@ test "qa: DECCARA/DECRARA mixed styles and OSC 99 byte parser" {
     let t = Term.new(20, 4, 10)
     t.feed_str("\x1b[31mAA\x1b[32mBB\x1b[0mCC")
     t.feed_str("\x1b[1;1;1;6;1$$r")
-    let row = t.grid.row(t.grid.line(0))
-    assert (t.styles.list[cell_style(row[0])].attr & BOLD) != 0 && t.styles.list[cell_style(row[0])].fg == (INDEXED | 1)
-    assert (t.styles.list[cell_style(row[2])].attr & BOLD) != 0 && t.styles.list[cell_style(row[2])].fg == (INDEXED | 2)
-    assert (t.styles.list[cell_style(row[4])].attr & BOLD) != 0 && t.styles.list[cell_style(row[4])].fg == 0
+    let slot = t.grid.line(0)
+    assert (t.styles.list[cell_style(t.grid.cell(slot, 0))].attr & BOLD) != 0 && t.styles.list[cell_style(t.grid.cell(slot, 0))].fg == (INDEXED | 1)
+    assert (t.styles.list[cell_style(t.grid.cell(slot, 2))].attr & BOLD) != 0 && t.styles.list[cell_style(t.grid.cell(slot, 2))].fg == (INDEXED | 2)
+    assert (t.styles.list[cell_style(t.grid.cell(slot, 4))].attr & BOLD) != 0 && t.styles.list[cell_style(t.grid.cell(slot, 4))].fg == 0
     // OSC 99 full metadata check
     t.events.clear()
     t.feed_str("\x1b]99;i=id1:d=0:p=title:u=2:a=focus,report:c=1:o=unfocused:w=5000:t=build:n=icon1:s=silent;Part1 \x1b\\")
@@ -373,4 +372,63 @@ test "qa: multi-line styled and UTF-8 batch equivalence vs byte-by-byte" {
     assert fast.cur.x == slow.cur.x && fast.cur.y == slow.cur.y
     check_invariants(fast)
     check_invariants(slow)
+}
+
+test "qa: RLE-styled compact ASCII tier equivalence, >16 span promotion, reflow, search, and sweep" {
+    // 1. Multi-line styled stream with <=16 spans and >16 spans vs byte-by-byte reference.
+    let payload = std.bytes.Bytes.new()
+    for i in 0..40u64 {
+        payload.push_str("\x1b[1;38;2;255;128;64msrc/app.blood:\x1b[0m\x1b[32m$i\x1b[0m: \x1b[4:3;58:2::80;180;255mlet\x1b[0m value = \x1b[38;5;214mcompute_fast\x1b[0m(x);\r\n")
+    }
+    // Line with 20 distinct style spans (> SPAN_STRIDE = 16) to exercise seamless wide promotion.
+    for k in 0..20u64 {
+        let col = 31 + (k % 7)
+        payload.push_str("\x1b[${col}mA$k\x1b[0m")
+    }
+    payload.push_str("\r\n")
+    let raw: [u8] = payload
+    let fast = Term.new(120, 20, 200)
+    fast.feed(raw)
+    let slow = Term.new(120, 20, 200)
+    for k in 0..raw.len() { slow.feed(raw[k..k + 1]) }
+    assert fast.all_text() == slow.all_text()
+    assert fast.grid.count == slow.grid.count
+    // Verify bit-exact cell codepoints AND resolved Style structs across every row and column.
+    for r in 0..fast.grid.count {
+        let fslot = fast.grid.slot(r)
+        let sslot = slow.grid.slot(r)
+        for x in 0..fast.cols {
+            let fc = fast.grid.cell(fslot, x)
+            let sc = slow.grid.cell(sslot, x)
+            assert cell_cp(fc) == cell_cp(sc)
+            let fs = fast.styles.list[cell_style(fc)]
+            let ss = slow.styles.list[cell_style(sc)]
+            assert fs.fg == ss.fg && fs.bg == ss.bg && fs.attr == ss.attr && fs.ul == ss.ul
+        }
+    }
+    // Verify search finds styled compact-ASCII text and proves misses.
+    let from = Point { row: fast.grid.dropped + fast.grid.count - 1, col: 119 }
+    assert fast.find("compute_fast", from, true) is .Some(_)
+    assert fast.find("zzz_missing_styled", from, true) is .None
+    // Verify style GC (`sweep`) preserves every style on RLE-styled rows.
+    fast.sweep()
+    for r in 0..fast.grid.count {
+        let fslot = fast.grid.slot(r)
+        let sslot = slow.grid.slot(r)
+        for x in 0..fast.cols {
+            let fc = fast.grid.cell(fslot, x)
+            let sc = slow.grid.cell(sslot, x)
+            let fs = fast.styles.list[cell_style(fc)]
+            let ss = slow.styles.list[cell_style(sc)]
+            assert fs.fg == ss.fg && fs.bg == ss.bg && fs.attr == ss.attr
+        }
+    }
+    // Verify reflow across width shrink and widen preserves styled text and styles.
+    fast.resize(50, 20)
+    slow.resize(50, 20)
+    assert fast.all_text() == slow.all_text()
+    fast.resize(120, 20)
+    slow.resize(120, 20)
+    assert fast.all_text() == slow.all_text()
+    check_invariants(fast)
 }

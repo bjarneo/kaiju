@@ -1,10 +1,12 @@
 /// The rows of one screen and its history.
 ///
-/// All rows are in one flat `cells` buffer. `order` is a ring that gives the place of each row in that buffer.
-/// To scroll, the grid moves numbers in `order` and does not copy cells.
+/// Plain default-style ASCII rows live in one flat 1-byte-per-cell `ascii` buffer (`cap * cols` bytes).
+/// Styled, linked, wide, or non-ASCII rows live in an on-demand `cells` pool (`wide_cap * cols` u64s).
+/// `order` is a ring that gives the place of each row. To scroll, the grid moves numbers in `order`
+/// and does not copy cells.
 ///
 /// A row has three numbers:
-/// - The slot is the place in `cells`.
+/// - The slot is the place in `ascii` and `info`.
 /// - The logical number counts from the oldest row that the grid keeps.
 /// - The absolute number counts from the first row ever. It does not change when the grid scrolls.
 namespace kaiju
@@ -20,24 +22,73 @@ pub const OUTPUT_END: u8 = 8
 /// The row may contain a grapheme cluster, wide cell, tail, or filler.
 pub const HAS_COMPLEX: u8 = 16
 
+/// Sentinel `RowInfo.wide` value (`0`, so `RowInfo {}` is all-zeroes and `Vec.filled(cap, RowInfo {})` uses `calloc`!).
+pub const NO_WIDE: u32 = 0
+/// Bit 31 in `RowInfo.wide`: full `u64` row stored in `Grid.cells` at index `wide & WIDE_IDX_MASK`.
+pub const IS_WIDE: u32 = 0x80000000
+pub const WIDE_IDX_MASK: u32 = 0x7fffffff
+/// Bit 30 in `RowInfo.wide`: compact 1-byte ASCII in `Grid.ascii` + RLE style spans in `Grid.spans`.
+/// - bits 25..29: `span_count` (`0..=16`)
+/// - bits 0..24: `span_block` index into `Grid.spans` (`SPAN_STRIDE` u32s = 64B per block)
+/// Each span `u32` packs `(end_col << 16) | sid`.
+pub const IS_STYLED: u32 = 0x40000000
+pub const SPAN_STRIDE: u64 = 16
+pub const SPAN_BLOCK_MASK: u32 = 0x01ffffff
+pub const SPAN_COUNT_SHIFT: u32 = 25
+pub const SPAN_COUNT_MASK: u32 = 31
+
+@inline
+pub fn is_compact_ascii(w: u32) -> bool { (w & IS_WIDE) == 0 }
+
+@inline
+pub fn is_styled_ascii(w: u32) -> bool { (w & IS_STYLED) != 0 }
+
+@inline
+pub fn wide_word(idx: u64) -> u32 { IS_WIDE | (idx.to_u32() & WIDE_IDX_MASK) }
+
+@inline
+pub fn wide_index(w: u32) -> u64 { (w & WIDE_IDX_MASK).to_u64() }
+
+@inline
+pub fn styled_wide_word(block: u64, count: u64) -> u32 {
+    IS_STYLED | ((count.to_u32() & SPAN_COUNT_MASK) << SPAN_COUNT_SHIFT) | (block.to_u32() & SPAN_BLOCK_MASK)
+}
+
+@inline
+pub fn span_block_of(w: u32) -> u64 { (w & SPAN_BLOCK_MASK).to_u64() }
+
+@inline
+pub fn span_count_of(w: u32) -> u64 { ((w >> SPAN_COUNT_SHIFT) & SPAN_COUNT_MASK).to_u64() }
+
 @derive(Copy)
 pub struct RowInfo {
     /// A new number after each change, so that the renderer knows which rows to draw again.
     pub gen: u64 = 0
+    /// Row index in `Grid.cells`, styled-ASCII descriptor (`IS_STYLED`), or `NO_WIDE`.
+    pub wide: u32 = NO_WIDE
     /// Upper bound on non-zero columns in this slot, so clearing an empty tail is free.
-    pub used: u32 = 0
+    pub used: u16 = 0
     pub flags: u8 = 0
 }
 
 pub struct Grid {
+    /// Compact 1-byte-per-cell storage for plain and RLE-styled ASCII rows (`cap * cols` bytes).
+    pub ascii: Vec<u8>
+    /// Pooled RLE style spans for styled ASCII rows (`SPAN_STRIDE` u32s per block).
+    pub spans: Vec<u32>
+    /// Recycled span-block indices inside `spans`.
+    pub free_spans: Vec<u32>
+    /// On-demand full `u64` cell pool for linked, wide, complex, or >16-span styled rows.
     pub cells: Vec<u64>
+    /// Recycled row indices inside `cells` (each freed row is zeroed before pushing).
+    pub free_wide: Vec<u32>
     pub info: Vec<RowInfo>
     pub order: Vec<u32>
     pub cols: u64
     pub rows: u64
     /// The most rows that the grid keeps, with the rows of the screen.
     pub max: u64
-    /// How many rows `cells` has room for now.
+    /// How many rows `ascii` and `info` have room for now.
     pub cap: u64
     pub head: u64 = 0
     /// How many rows hold text now: the history and the screen.
@@ -45,6 +96,7 @@ pub struct Grid {
     /// How many rows left the history.
     pub dropped: u64 = 0
     pub clock: u64 = 1
+    pub has_wrapped: bool = false
 }
 
 pub const SPARE_ROWS: u64 = 128
@@ -53,15 +105,21 @@ pub fn Grid.new(cols: u64, rows: u64, history: u64) -> Grid {
     Grid.new_cap(cols, rows, history, rows + SPARE_ROWS)
 }
 
+@inline
+pub fn order_slot(order: [u32], at: u64) -> u64 { if order.is_empty() { at } else { order[at].to_u64() } }
+
 priv fn Grid.new_cap(cols: u64, rows: u64, history: u64, want_cap: u64) -> Grid {
     let max = rows + history
     let cap = std.num.min(max, std.num.max(rows, want_cap))
     if cap + SPARE_ROWS >= max { cap = max }
-    let cells = Vec.filled(cap * cols, 0u64)
     Grid {
-        cells: move cells
+        ascii: Vec.filled(cap * cols, 0u8)
+        spans: []
+        free_spans: []
+        cells: []
+        free_wide: []
         info: Vec.filled(cap, RowInfo {})
-        order: Vec.from_fn(cap) { i => i.to_u32() }
+        order: []
         cols, rows, max, cap
         count: rows
     }
@@ -75,7 +133,7 @@ pub fn Grid.history(g: Grid) -> u64 { g.count - g.rows }
 pub fn Grid.slot(g: Grid, logical: u64) -> u64 {
     let at = g.head + logical
     if at >= g.cap { at -= g.cap }
-    g.order[at].to_u64()
+    if g.order.is_empty() { at } else { g.order[at].to_u64() }
 }
 
 /// The slot of a row of the screen. Row 0 is at the top.
@@ -83,33 +141,197 @@ pub fn Grid.slot(g: Grid, logical: u64) -> u64 {
 pub fn Grid.line(g: Grid, y: u64) -> u64 { g.slot(g.count - g.rows + y) }
 
 @inline
-pub fn Grid.row(g: Grid, slot: u64) -> [u64] { g.cells.view_of()[slot * g.cols..slot * g.cols + g.cols] }
+pub fn Grid.ascii_row(g: Grid, slot: u64) -> [u8] { g.ascii.view_of()[slot * g.cols..slot * g.cols + g.cols] }
+
+@inline
+pub fn Grid.wide_row(g: Grid, w: u64) -> [u64] {
+    let idx = w & 0x7fffffff
+    g.cells.view_of()[idx * g.cols..idx * g.cols + g.cols]
+}
+
+/// Look up the style ID for column `x` in a styled compact-ASCII row descriptor `w`.
+@inline
+pub fn Grid.span_sid(g: Grid, w: u32, x: u64) -> u64 {
+    let sbase = span_block_of(w) * SPAN_STRIDE
+    let sn = span_count_of(w)
+    let k: u64 = 0
+    while k < sn {
+        let sp = g.spans[sbase + k]
+        if x < (sp >> 16).to_u64() { return (sp & 0xffff).to_u64() }
+        k += 1
+    }
+    0
+}
+
+/// Read one cell from any row (compact ASCII, RLE-styled ASCII, or full `u64`).
+@inline
+pub fn Grid.cell(g: Grid, slot: u64, x: u64) -> u64 {
+    let w = g.info[slot].wide
+    if w == NO_WIDE { return g.ascii[slot * g.cols + x].to_u64() }
+    if (w & IS_STYLED) != 0 {
+        let ch = g.ascii[slot * g.cols + x].to_u64()
+        if ch == 0 { return 0 }
+        return ch | (g.span_sid(w, x) << STYLE_SHIFT)
+    }
+    g.cells[wide_index(w) * g.cols + x]
+}
 
 @inline
 pub fn Grid.touch(mut g: Grid, slot: u64) {
     g.clock += 1
     g.info[slot].gen = g.clock
-    g.info[slot].used = g.cols.to_u32()
+    g.info[slot].used = g.cols.to_u16()
 }
 
 pub fn Grid.touch_all(mut g: Grid) {
     for i in 0..g.info.len() { g.touch(i) }
 }
 
+/// Allocate one 16-entry span block in `g.spans`.
+pub fn Grid.alloc_span_block(mut g: Grid) -> u64 {
+    if g.free_spans.try_pop() is .Some(b) { return b.to_u64() }
+    let old = g.spans.len()
+    g.spans.reserve(SPAN_STRIDE)
+    for _ in 0..SPAN_STRIDE { g.spans.push(0) }
+    old / SPAN_STRIDE
+}
+
+/// Ensure a row has an attached RLE span block for writing styled compact ASCII.
+/// Returns `(span_block, old_used_ascii_to_clear)`.
+pub fn Grid.ensure_styled_fresh(mut g: Grid, slot: u64) -> (u64, u64) {
+    let w = g.info[slot].wide
+    if is_styled_ascii(w) {
+        return (span_block_of(w), g.info[slot].used.to_u64())
+    }
+    let old_used = if w == NO_WIDE {
+        g.info[slot].used.to_u64()
+    } else {
+        g.release_wide(slot)
+        0u64
+    }
+    let blk = g.alloc_span_block()
+    g.info[slot].wide = styled_wide_word(blk, 0)
+    (blk, old_used)
+}
+
+/// Allocate one zeroed full-cell row in `g.cells`.
+pub fn Grid.alloc_wide(mut g: Grid) -> u64 {
+    if g.free_wide.try_pop() is .Some(w) { return w.to_u64() }
+    let old = g.cells.len()
+    let cols = g.cols
+    g.cells.reserve(cols)
+    for _ in 0..cols { g.cells.push(0) }
+    old / cols
+}
+
+/// Promote a compact ASCII or RLE-styled ASCII row to full `u64` cells (preserving existing content) and return its index in `g.cells`.
+pub fn Grid.ensure_wide(mut g: Grid, slot: u64) -> u64 {
+    let w = g.info[slot].wide
+    if (w & IS_WIDE) != 0 { return wide_index(w) }
+    let nw = g.alloc_wide()
+    let cols = g.cols
+    let used = std.num.min(cols, g.info[slot].used.to_u64())
+    let abase = slot * cols
+    let wbase = nw * cols
+    if w == NO_WIDE {
+        if used > 0 {
+            copy_ascii_pen(mut g.cells.slice_mut(wbase, wbase + used), g.ascii.view_of()[abase..abase + used], 0)
+            std.slice.fill(mut g.ascii.slice_mut(abase, abase + used), 0u8)
+        }
+    } else {
+        let blk = span_block_of(w)
+        let sn = span_count_of(w)
+        let sbase = blk * SPAN_STRIDE
+        let sx: u64 = 0
+        for k in 0..sn {
+            let sp = g.spans[sbase + k]
+            let ex = std.num.min(used, (sp >> 16).to_u64())
+            let pen = (sp & 0xffff).to_u64() << STYLE_SHIFT
+            if ex > sx {
+                copy_ascii_pen(mut g.cells.slice_mut(wbase + sx, wbase + ex), g.ascii.view_of()[abase + sx..abase + ex], pen)
+                sx = ex
+            }
+        }
+        if used > sx {
+            copy_ascii_pen(mut g.cells.slice_mut(wbase + sx, wbase + used), g.ascii.view_of()[abase + sx..abase + used], 0)
+        }
+        if used > 0 {
+            std.slice.fill(mut g.ascii.slice_mut(abase, abase + used), 0u8)
+        }
+        g.free_spans.push(blk.to_u32())
+    }
+    g.info[slot].wide = wide_word(nw)
+    nw
+}
+
+/// Ensure a freshly scrolled/recycled row has a `cells` slot without copying stale ASCII content.
+/// Returns `(wide_slot, stale_used_to_clear)`.
+pub fn Grid.ensure_wide_fresh(mut g: Grid, slot: u64) -> (u64, u64) {
+    let w = g.info[slot].wide
+    if (w & IS_WIDE) != 0 { return (wide_index(w), g.info[slot].used.to_u64()) }
+    let cols = g.cols
+    let used = std.num.min(cols, g.info[slot].used.to_u64())
+    if used > 0 {
+        let abase = slot * cols
+        std.slice.fill(mut g.ascii.slice_mut(abase, abase + used), 0u8)
+    }
+    if (w & IS_STYLED) != 0 {
+        g.free_spans.push(span_block_of(w).to_u32())
+    }
+    let nw = g.alloc_wide()
+    g.info[slot].wide = wide_word(nw)
+    g.info[slot].used = 0
+    (nw, 0)
+}
+
+/// Release a full-cell or styled-ASCII row back to its pool, leaving `ascii[slot]` zeroed and `info[slot].wide = NO_WIDE`.
+pub fn Grid.release_wide(mut g: Grid, slot: u64) {
+    let w = g.info[slot].wide
+    if w == NO_WIDE { return }
+    let used = std.num.min(g.cols, g.info[slot].used.to_u64())
+    if (w & IS_STYLED) != 0 {
+        if used > 0 {
+            let abase = slot * g.cols
+            std.slice.fill(mut g.ascii.slice_mut(abase, abase + used), 0u8)
+        }
+        g.free_spans.push(span_block_of(w).to_u32())
+        g.info[slot].wide = NO_WIDE
+        return
+    }
+    let wi = wide_index(w)
+    if used > 0 {
+        let wbase = wi * g.cols
+        std.slice.fill(mut g.cells.slice_mut(wbase, wbase + used), 0u64)
+    }
+    g.free_wide.push(wi.to_u32())
+    g.info[slot].wide = NO_WIDE
+}
+
 /// Fill the cells from `from` up to `to` in a slot.
 @inline
 pub fn Grid.fill(mut g: Grid, slot: u64, from: u64, to: u64, cell: u64) {
-    let base = slot * g.cols
+    if g.info[slot].wide == NO_WIDE && (cell == 0 || (cell < 128 && cell >= 32)) {
+        let base = slot * g.cols
+        std.slice.fill(mut g.ascii.slice_mut(base + from, base + to), cell.to_u8())
+        g.touch(slot)
+        return
+    }
+    let w = g.ensure_wide(slot)
+    let base = w * g.cols
     std.slice.fill(mut g.cells.slice_mut(base + from, base + to), cell)
     g.touch(slot)
 }
 
 pub fn Grid.clear_row(mut g: Grid, slot: u64, cell: u64) {
     if cell == 0 {
-        let used = g.info[slot].used.to_u64()
-        if used > 0 {
-            let base = slot * g.cols
-            std.slice.fill(mut g.cells.slice_mut(base, base + used), 0u64)
+        if g.info[slot].wide != NO_WIDE {
+            g.release_wide(slot)
+        } else {
+            let used = g.info[slot].used.to_u64()
+            if used > 0 {
+                let base = slot * g.cols
+                std.slice.fill(mut g.ascii.slice_mut(base, base + used), 0u8)
+            }
         }
         g.clock += 1
         g.info[slot].gen = g.clock
@@ -117,121 +339,323 @@ pub fn Grid.clear_row(mut g: Grid, slot: u64, cell: u64) {
         g.info[slot].flags = 0
         return
     }
-    g.fill(slot, 0, g.cols, cell)
+    if cell >= 32 && cell < 127 {
+        if g.info[slot].wide != NO_WIDE { g.release_wide(slot) }
+        let base = slot * g.cols
+        std.slice.fill(mut g.ascii.slice_mut(base, base + g.cols), cell.to_u8())
+        g.touch(slot)
+        g.info[slot].flags = 0
+        return
+    }
+    let (w, _) = g.ensure_wide_fresh(slot)
+    let base = w * g.cols
+    std.slice.fill(mut g.cells.slice_mut(base, base + g.cols), cell)
+    g.touch(slot)
     g.info[slot].flags = 0
 }
 
+pub fn Grid.row_is_blank(g: Grid, slot: u64) -> bool {
+    let used = std.num.min(g.cols, g.info[slot].used.to_u64())
+    if used == 0 { return true }
+    let w = g.info[slot].wide
+    if w == NO_WIDE {
+        let base = slot * g.cols
+        return is_blank_u8(g.ascii.view_of()[base..base + used])
+    }
+    if (w & IS_STYLED) != 0 {
+        let base = slot * g.cols
+        let sbase = span_block_of(w) * SPAN_STRIDE
+        let sn = span_count_of(w)
+        let sx: u64 = 0
+        for k in 0..sn {
+            let sp = g.spans[sbase + k]
+            let ex = std.num.min(used, (sp >> 16).to_u64())
+            let sid = sp & 0xffff
+            if sid == 0 {
+                if ex > sx && !is_blank_u8(g.ascii.view_of()[base + sx..base + ex]) { return false }
+            } else {
+                for x in sx..ex { if g.ascii[base + x] != 0 { return false } }
+            }
+            sx = ex
+        }
+        if used > sx && !is_blank_u8(g.ascii.view_of()[base + sx..base + used]) { return false }
+        return true
+    }
+    let base = wide_index(w) * g.cols
+    is_blank(g.cells.view_of()[base..base + used])
+}
+
 /// Widen ASCII bytes `src` into `dst` with style/link bits `pen`.
-/// Using matched-length slices lets LLVM eliminate bounds checks and vectorize with AVX2.
+/// Clean 4-wide loop lets LLVM emit a single AVX2 `vpmovzxbq` loop without dead multi-tier epilogues.
 @inline
 @overflow(wrap)
 pub fn copy_ascii_pen(mut dst: [u64], src: [u8], pen: u64) {
     let n = std.num.min(dst.len(), src.len())
     let k: u64 = 0
-    while k + 8 <= n {
+    while k + 4 <= n {
         dst[k] = pen | src[k].to_u64()
         dst[k + 1] = pen | src[k + 1].to_u64()
         dst[k + 2] = pen | src[k + 2].to_u64()
         dst[k + 3] = pen | src[k + 3].to_u64()
-        dst[k + 4] = pen | src[k + 4].to_u64()
-        dst[k + 5] = pen | src[k + 5].to_u64()
-        dst[k + 6] = pen | src[k + 6].to_u64()
-        dst[k + 7] = pen | src[k + 7].to_u64()
-        k += 8
+        k += 4
     }
     while k < n { dst[k] = pen | src[k].to_u64(); k += 1 }
 }
 
+priv const LANE_IDX_32: [u8; 32] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+    16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
+]
+
+/// Single-pass AVX2 compact ASCII line writer for default style (`pen == 0`).
+/// Validates 32 bytes via `in_range(32, 126)` and stores the exact same YMM register into `ascii`,
+/// using a masked AVX2 tail store that simultaneously copies the final `<32` bytes and zeroes past EOL.
+/// Returns `(next_i, last_ch, wrote, status)` where status: 0 = done, 1 = need grow, 2 = recycled wide slot needs release.
 @inline(never)
 @overflow(wrap)
-priv fn write_ascii_batch(
-    mut cells: [u64], mut info: [RowInfo], order: [u32],
+priv fn write_ascii_compact_batch(
+    mut ascii: [u8], mut info: [RowInfo], order: [u32],
     cols: u64, cap: u64, max: u64,
-    mut count: u64, mut head: u64, mut dropped: u64, mut clock: u64,
-    d: [u8], from: u64, pen: u64,
-    mut slot: u64, mut old_used: u64
-) -> (u64, u32, bool, bool) {
+    mut count_out: u64, mut head_out: u64, mut dropped_out: u64, mut clock_out: u64,
+    d: [u8], from: u64,
+    mut slot_out: u64, mut old_used_out: u64
+) -> (u64, u32, bool, u8) {
     let i = from
     let n = d.len()
-    let last_ch: u32 = 0
-    let wrote = false
-    while i < n && (d[i] - 32) < 95 {
-        let run = ascii_run(d, i)
-        if run >= cols || i + run + 1 >= n || d[i + run] != 13 || d[i + run + 1] != 10 { break }
-        let base = slot * cols
-        copy_ascii_pen(mut cells[base..base + run], d[i..i + run], pen)
-        if old_used > run { std.slice.fill(mut cells[base + run..base + old_used], 0u64) }
-        clock += 1
-        info[slot].gen = clock
-        info[slot].used = run.to_u32()
-        info[slot].flags = 0
-        last_ch = d[i + run - 1].to_u32()
-        i += run + 2
-        wrote = true
-        if count == cap && cap < max { return (i, last_ch, wrote, true) }
-        if count < cap {
-            count += 1
-            let at = head + count - 1
-            slot = order[if at >= cap { at - cap } else { at }].to_u64()
-        } else {
-            slot = order[head].to_u64()
-            head += 1
-            if head == cap { head = 0 }
-            dropped += 1
-        }
-        old_used = info[slot].used.to_u64()
+    let count = count_out
+    let head = head_out
+    let dropped = dropped_out
+    let clock = clock_out
+    let slot = slot_out
+    let old_used = old_used_out
+    let cap_cols = cap * cols
+    if cap == 0 || cols == 0 || info.len() < cap || ascii.len() < cap_cols || slot >= cap {
+        return (i, 0u32, false, 0u8)
     }
-    (i, last_ch, wrote, false)
+    let linear = order.is_empty()
+    let last_end: u64 = 0
+    let wrote = false
+    let status: u8 = 0
+    let lane_idx = std.simd.u8x32.from_array(LANE_IDX_32)
+    let zero_v = std.simd.u8x32.splat(0u8)
+    let base = slot * cols
+    let safe_n = if n >= 34 { n - 34 } else { 0 }
+    let safe_cols = if cols >= 32 { cols - 32 } else { 0 }
+    // Ultra-tight AVX2 loop when `cols >= 33` and at least 34 bytes remain (handles >99.8% of lines with zero scalar loop!).
+    if cols >= 33 {
+        while i < safe_n && (d[i] - 32) < 95 {
+            if info[slot].wide != NO_WIDE { status = 2; break }
+            let line_i = i
+            let x: u64 = 0
+            let cleared_to: u64 = 0
+            let ok = false
+            while i < safe_n && x <= safe_cols {
+                let v = std.simd.u8x32.load_slice(d, i)
+                let bad = std.simd.boolx32.bitmask(std.simd.u8x32.in_range(v, 32, 126)) ^ 0xffffffff
+                if bad == 0 {
+                    if x + 32 >= cols { break }
+                    std.simd.u8x32.store_slice(v, mut ascii, base + x)
+                    x += 32
+                    i += 32
+                    continue
+                }
+                let tail = bad.trailing_zeros().to_u64()
+                if x + tail >= cols { break }
+                let keep = lane_idx < std.simd.u8x32.splat(tail.to_u8())
+                std.simd.u8x32.store_slice(std.simd.u8x32.select(keep, v, zero_v), mut ascii, base + x)
+                cleared_to = x + 32
+                x += tail
+                i += tail
+                ok = x > 0 && d[i] == 13 && d[i + 1] == 10
+                break
+            }
+            if !ok {
+                // Rare: line longer than `cols - 32` or non-CRLF terminator.
+                while i < n && x < cols && (d[i] - 32) < 95 {
+                    ascii[base + x] = d[i]
+                    x += 1
+                    i += 1
+                }
+                cleared_to = 0
+                if x == 0 || x >= cols || i + 1 >= n || d[i] != 13 || d[i + 1] != 10 {
+                    let clear_to = std.num.max(x, old_used)
+                    if clear_to > 0 { std.slice.fill(mut ascii[base..base + clear_to], 0u8) }
+                    i = line_i
+                    break
+                }
+            }
+            if old_used > x && old_used > cleared_to {
+                let zfrom = std.num.max(x, cleared_to)
+                std.slice.fill(mut ascii[base + zfrom..base + old_used], 0u8)
+            }
+            clock += 1
+            info[slot] = RowInfo { gen: clock, wide: NO_WIDE, used: x.to_u16(), flags: 0 }
+            last_end = i
+            i += 2
+            wrote = true
+            if count == cap {
+                if cap < max { status = 1; break }
+                if linear {
+                    slot = head
+                    base = slot * cols
+                    head += 1
+                    if head == cap { head = 0 }
+                } else {
+                    slot = order[head].to_u64()
+                    base = slot * cols
+                    head += 1
+                    if head == cap { head = 0 }
+                }
+                dropped += 1
+            } else {
+                count += 1
+                let at = head + count - 1
+                if at >= cap { at -= cap }
+                slot = if linear { at } else { order[at].to_u64() }
+                base = slot * cols
+            }
+            old_used = info[slot].used.to_u64()
+        }
+    }
+    // Tail handler for the final <34 bytes of `d` (or narrow `cols < 33` grids).
+    if status == 0 {
+        while i < n && (d[i] - 32) < 95 {
+            if info[slot].wide != NO_WIDE { status = 2; break }
+            let line_i = i
+            let x: u64 = 0
+            while i < n && x < cols && (d[i] - 32) < 95 {
+                ascii[base + x] = d[i]
+                x += 1
+                i += 1
+            }
+            if x == 0 || x >= cols || i + 1 >= n || d[i] != 13 || d[i + 1] != 10 {
+                let clear_to = std.num.max(x, old_used)
+                if clear_to > 0 { std.slice.fill(mut ascii[base..base + clear_to], 0u8) }
+                i = line_i
+                break
+            }
+            if old_used > x {
+                std.slice.fill(mut ascii[base + x..base + old_used], 0u8)
+            }
+            clock += 1
+            info[slot] = RowInfo { gen: clock, wide: NO_WIDE, used: x.to_u16(), flags: 0 }
+            last_end = i
+            i += 2
+            wrote = true
+            if count == cap {
+                if cap < max { status = 1; break }
+                slot = if linear { head } else { order[head].to_u64() }
+                head += 1
+                if head == cap { head = 0 }
+                dropped += 1
+            } else {
+                count += 1
+                let at = head + count - 1
+                if at >= cap { at -= cap }
+                slot = if linear { at } else { order[at].to_u64() }
+            }
+            base = slot * cols
+            old_used = info[slot].used.to_u64()
+        }
+    }
+    count_out = count
+    head_out = head
+    dropped_out = dropped
+    clock_out = clock
+    slot_out = slot
+    old_used_out = old_used
+    let last_ch = if last_end > 0 { d[last_end - 1].to_u32() } else { 0u32 }
+    (i, last_ch, wrote, status)
 }
 
 /// Fast path: write a batch of clean `\r\n`-terminated ASCII lines at the bottom of the grid,
-/// avoiding redundant zeroing of recycled rows that are immediately overwritten.
+/// storing default-style lines directly in compact 1-byte `ascii` without widening.
 @overflow(wrap)
 pub fn Grid.write_ascii_lines(mut g: Grid, d: [u8], from: u64, pen: u64) -> (u64, u32) {
     let i = from
+    let n = d.len()
     let cols = g.cols
     let last_ch: u32 = 0
     let wrote = false
     let slot = g.line(g.rows - 1)
     let old_used = g.info[slot].used.to_u64()
-    while true {
-        let count = g.count
-        let head = g.head
-        let dropped = g.dropped
-        let clock = g.clock
-        let (ni, nch, nw, need_grow) = write_ascii_batch(
-            mut g.cells.slice_mut(0, g.cells.len()),
-            mut g.info.slice_mut(0, g.info.len()),
-            g.order.view_of(),
-            cols, g.cap, g.max,
-            mut count, mut head, mut dropped, mut clock,
-            d, i, pen, mut slot, mut old_used
-        )
-        g.count = count
-        g.head = head
-        g.dropped = dropped
-        g.clock = clock
-        i = ni
-        if nch != 0 { last_ch = nch }
-        if nw { wrote = true }
-        if need_grow {
-            g.grow()
-            g.count += 1
-            slot = g.slot(g.count - 1)
-            old_used = g.info[slot].used.to_u64()
-            continue
+    if pen == 0 {
+        while true {
+            if g.info[slot].wide != NO_WIDE { g.release_wide(slot); old_used = 0 }
+            let count = g.count
+            let head = g.head
+            let dropped = g.dropped
+            let clock = g.clock
+            let (ni, nch, nw, status) = write_ascii_compact_batch(
+                mut g.ascii.slice_mut(0, g.ascii.len()),
+                mut g.info.slice_mut(0, g.info.len()),
+                g.order.view_of(),
+                cols, g.cap, g.max,
+                mut count, mut head, mut dropped, mut clock,
+                d, i, mut slot, mut old_used
+            )
+            g.count = count
+            g.head = head
+            g.dropped = dropped
+            g.clock = clock
+            i = ni
+            if nch != 0 { last_ch = nch }
+            if nw { wrote = true }
+            if status == 1 {
+                g.grow()
+                g.count += 1
+                slot = g.slot(g.count - 1)
+                old_used = g.info[slot].used.to_u64()
+                continue
+            }
+            if status == 2 {
+                g.release_wide(slot)
+                old_used = 0
+                continue
+            }
+            break
         }
-        break
+        if wrote {
+            if g.info[slot].wide != NO_WIDE {
+                g.release_wide(slot)
+            } else if old_used > 0 {
+                let base = slot * cols
+                std.slice.fill(mut g.ascii.slice_mut(base, base + old_used), 0u8)
+            }
+            g.clock += 1
+            g.info[slot].gen = g.clock
+            g.info[slot].used = 0
+            g.info[slot].flags = 0
+        }
+        return (i, last_ch)
     }
-    if wrote {
-        if old_used > 0 {
-            let base = slot * cols
-            std.slice.fill(mut g.cells.slice_mut(base, base + old_used), 0u64)
-        }
+    // Styled pen != 0 path: write into wide `cells` slots.
+    while i < n && (d[i] - 32) < 95 {
+        let run = ascii_run(d, i)
+        if run >= cols || i + run + 1 >= n || d[i + run] != 13 || d[i + run + 1] != 10 { break }
+        let (wslot, stale) = g.ensure_wide_fresh(slot)
+        let wbase = wslot * cols
+        copy_ascii_pen(mut g.cells.slice_mut(wbase, wbase + run), d[i..i + run], pen)
+        if stale > run { std.slice.fill(mut g.cells.slice_mut(wbase + run, wbase + stale), 0u64) }
         g.clock += 1
         g.info[slot].gen = g.clock
-        g.info[slot].used = 0
+        g.info[slot].used = run.to_u16()
         g.info[slot].flags = 0
+        last_ch = d[i + run - 1].to_u32()
+        i += run + 2
+        wrote = true
+        if g.count == g.cap && g.cap < g.max { g.grow() }
+        if g.count < g.cap {
+            g.count += 1
+        } else {
+            g.head += 1
+            if g.head == g.cap { g.head = 0 }
+            g.dropped += 1
+        }
+        slot = g.slot(g.count - 1)
+    }
+    if wrote {
+        g.clear_row(slot, 0)
     }
     (i, last_ch)
 }
@@ -242,25 +666,37 @@ pub fn Grid.grow_pub(mut g: Grid) { g.grow() }
 @cold
 priv fn Grid.grow(mut g: Grid) {
     let cap = std.num.min(g.cap * 2, g.max)
-    let order = Vec.with_capacity<u32>(cap)
-    for i in 0..g.cap {
-        let at = g.head + i
-        order.push(g.order[if at >= g.cap { at - g.cap } else { at }])
+    if !g.order.is_empty() {
+        let order = Vec.with_capacity<u32>(cap)
+        for i in 0..g.cap {
+            let at = g.head + i
+            order.push(g.order[if at >= g.cap { at - g.cap } else { at }])
+        }
+        for i in g.cap..cap { order.push(i.to_u32()) }
+        g.order = move order
+        g.head = 0
+    } else if g.head != 0 {
+        let order = Vec.with_capacity<u32>(cap)
+        for i in 0..g.cap {
+            let at = g.head + i
+            order.push((if at >= g.cap { at - g.cap } else { at }).to_u32())
+        }
+        for i in g.cap..cap { order.push(i.to_u32()) }
+        g.order = move order
+        g.head = 0
     }
-    for i in g.cap..cap { order.push(i.to_u32()) }
-    g.order = move order
-    g.head = 0
     let add = cap - g.cap
-    g.cells.reserve(add * g.cols)
-    for _ in 0..add * g.cols { g.cells.push(0) }
+    g.ascii.reserve(add * g.cols)
+    for _ in 0..add * g.cols { g.ascii.push(0) }
     g.info.reserve(add)
     for _ in 0..add { g.info.push(RowInfo {}) }
     g.cap = cap
 }
 
-/// Reserve an uninitialized row slot at the bottom and return `(slot, old_used)` so the caller only zeroes `[filled..old_used)`.
+/// Reserve a row slot at the bottom for compact ASCII writing; releases any old wide slot.
+/// Returns `(slot, old_used)`.
 @inline
-priv fn Grid.alloc_row(mut g: Grid) -> (u64, u64) {
+priv fn Grid.alloc_ascii_row(mut g: Grid) -> (u64, u64) {
     if g.count == g.cap && g.cap < g.max { g.grow() }
     if g.count < g.cap {
         g.count += 1
@@ -270,11 +706,32 @@ priv fn Grid.alloc_row(mut g: Grid) -> (u64, u64) {
         g.dropped += 1
     }
     let slot = g.slot(g.count - 1)
+    if g.info[slot].wide != NO_WIDE { g.release_wide(slot); g.info[slot].used = 0 }
     let old_used = g.info[slot].used.to_u64()
     g.clock += 1
     g.info[slot].gen = g.clock
     g.info[slot].flags = 0
     (slot, old_used)
+}
+
+/// Reserve a row slot at the bottom for full-cell (`u64`) writing.
+/// Returns `(slot, wide_slot, old_used)`.
+@inline
+priv fn Grid.alloc_wide_row(mut g: Grid) -> (u64, u64, u64) {
+    if g.count == g.cap && g.cap < g.max { g.grow() }
+    if g.count < g.cap {
+        g.count += 1
+    } else {
+        g.head += 1
+        if g.head == g.cap { g.head = 0 }
+        g.dropped += 1
+    }
+    let slot = g.slot(g.count - 1)
+    let (w, old_used) = g.ensure_wide_fresh(slot)
+    g.clock += 1
+    g.info[slot].gen = g.clock
+    g.info[slot].flags = 0
+    (slot, w, old_used)
 }
 
 /// Add an empty row at the bottom. The top row of the screen goes into the history.
@@ -294,6 +751,7 @@ pub fn Grid.push_row(mut g: Grid, cell: u64) {
 /// Exchange two rows of the screen.
 @inline
 priv fn Grid.set_line(mut g: Grid, y: u64, slot: u32) {
+    if g.order.is_empty() { g.order = Vec.from_fn(g.cap) { i => i.to_u32() } }
     let at = g.head + g.count - g.rows + y
     if at >= g.cap { at -= g.cap }
     g.order[at] = slot
@@ -362,6 +820,10 @@ pub fn Grid.scroll_up(mut g: Grid, top: u64, bottom: u64, n: u64, cell: u64) {
 /// Forget the history, but keep the screen.
 pub fn Grid.clear_history(mut g: Grid) {
     let n = g.history()
+    for i in 0..n {
+        let slot = g.slot(i)
+        if g.info[slot].wide != NO_WIDE { g.release_wide(slot) }
+    }
     g.head += n
     if g.head >= g.cap { g.head -= g.cap }
     g.count = g.rows
@@ -377,11 +839,376 @@ pub fn is_blank(cells: [u64]) -> bool {
     true
 }
 
+pub fn is_blank_u8(bytes: [u8]) -> bool {
+    for b in bytes { if b != 0 { return false } }
+    true
+}
+
 /// The length of a row without the empty cells at its end.
 pub fn used_len(cells: [u64]) -> u64 {
     let n = cells.len()
     while n > 0 && cells[n - 1] == 0 { n -= 1 }
     n
+}
+
+pub fn used_len_u8(bytes: [u8]) -> u64 {
+    let n = bytes.len()
+    while n > 0 && bytes[n - 1] == 0 { n -= 1 }
+    n
+}
+
+/// Fast u8 slice copy using overlapping 32-byte AVX2 / 16-byte SSE loads/stores (zero memmove call overhead).
+@inline
+@overflow(wrap)
+priv fn copy_u8_avx2(mut dst: [u8], d_at: u64, src: [u8], s_at: u64, n: u64) {
+    if n >= 32 {
+        let k: u64 = 0
+        while k + 32 <= n {
+            std.simd.u8x32.store_slice(std.simd.u8x32.load_slice(src, s_at + k), mut dst, d_at + k)
+            k += 32
+        }
+        if k < n {
+            let tail = n - 32
+            std.simd.u8x32.store_slice(std.simd.u8x32.load_slice(src, s_at + tail), mut dst, d_at + tail)
+        }
+        return
+    }
+    if n >= 16 {
+        std.simd.u8x16.store_slice(std.simd.u8x16.load_slice(src, s_at), mut dst, d_at)
+        if n > 16 {
+            let tail = n - 16
+            std.simd.u8x16.store_slice(std.simd.u8x16.load_slice(src, s_at + tail), mut dst, d_at + tail)
+        }
+        return
+    }
+    let k: u64 = 0
+    while k < n { dst[d_at + k] = src[s_at + k]; k += 1 }
+}
+
+/// Fast leaf reflow for consecutive unwrapped pure-ASCII rows when `cols >= g_cols` and no marks remain.
+@inline(never)
+@overflow(wrap)
+priv fn reflow_ascii_widen_leaf(
+    mut to_ascii: [u8], mut to_info: [RowInfo],
+    g_ascii: [u8], g_info: [RowInfo], g_order: [u32],
+    g_cols: u64, cols: u64, g_head: u64, g_cap: u64,
+    from_row: u64, end_row: u64, old_top: u64, to_cap: u64, to_dropped: u64,
+    to_count_in: u64, clk_in: u64, new_top_in: u64
+) -> (u64, u64, u64, u64) {
+    let row = from_row
+    let to_count = to_count_in
+    let clk = clk_in
+    let new_top = new_top_in
+    if g_head == 0 && g_order.is_empty() && end_row <= g_info.len() && to_cap <= to_info.len() && to_cap * cols <= to_ascii.len() && end_row * g_cols <= g_ascii.len() {
+        let fbase = row * g_cols
+        let dbase = to_count * cols
+        while row < end_row && to_count < to_cap {
+            let finfo = g_info[row]
+            if finfo.wide != NO_WIDE || (finfo.flags & WRAPPED) != 0 { break }
+            let bound = std.num.min(g_cols, finfo.used.to_u64())
+            let n = if bound > 0 && g_ascii[fbase + bound - 1] != 0 { bound } else { used_len_u8(g_ascii[fbase..fbase + bound]) }
+            if row <= old_top { new_top = to_dropped + to_count }
+            let dst = to_count
+            to_count = dst + 1
+            clk += 1
+            to_info[dst] = RowInfo { gen: clk, wide: NO_WIDE, used: n.to_u16(), flags: finfo.flags & (PROMPT | OUTPUT | OUTPUT_END) }
+            if n > 0 { copy_u8_avx2(mut to_ascii, dbase, g_ascii, fbase, n) }
+            fbase += g_cols
+            dbase += cols
+            row += 1
+        }
+        return (row, to_count, clk, new_top)
+    }
+    let dbase = to_count * cols
+    while row < end_row && to_count < to_cap {
+        let fi = g_head + row
+        if fi >= g_cap { fi -= g_cap }
+        let fslot = order_slot(g_order, fi)
+        let finfo = g_info[fslot]
+        if finfo.wide != NO_WIDE || (finfo.flags & WRAPPED) != 0 { break }
+        let fbase = fslot * g_cols
+        let bound = std.num.min(g_cols, finfo.used.to_u64())
+        let n = if bound > 0 && g_ascii[fbase + bound - 1] != 0 { bound } else { used_len_u8(g_ascii[fbase..fbase + bound]) }
+        if row <= old_top { new_top = to_dropped + to_count }
+        let dst = to_count
+        to_count = dst + 1
+        clk += 1
+        to_info[dst] = RowInfo { gen: clk, wide: NO_WIDE, used: n.to_u16(), flags: finfo.flags & (PROMPT | OUTPUT | OUTPUT_END) }
+        if n > 0 { copy_u8_avx2(mut to_ascii, dbase, g_ascii, fbase, n) }
+        dbase += cols
+        row += 1
+    }
+    (row, to_count, clk, new_top)
+}
+
+/// Fast leaf reflow for consecutive unwrapped pure-ASCII rows when `cols < g_cols` and no marks remain.
+/// Uses a single contiguous AVX2 copy for multi-row wraps (`to_ascii[dbase..dbase+n]`) since wrapped chunks are adjacent!
+@inline(never)
+@overflow(wrap)
+priv fn reflow_ascii_shrink_leaf(
+    mut to_ascii: [u8], mut to_info: [RowInfo],
+    g_ascii: [u8], g_info: [RowInfo], g_order: [u32],
+    g_cols: u64, cols: u64, g_head: u64, g_cap: u64,
+    from_row: u64, end_row: u64, old_top: u64, to_cap: u64, to_dropped: u64,
+    to_count_in: u64, clk_in: u64, new_top_in: u64
+) -> (u64, u64, u64, u64) {
+    let row = from_row
+    let to_count = to_count_in
+    let clk = clk_in
+    let new_top = new_top_in
+    let cols2 = cols * 2
+    if g_head == 0 && g_order.is_empty() && end_row <= g_info.len() && to_cap <= to_info.len() && to_cap * cols <= to_ascii.len() && end_row * g_cols <= g_ascii.len() {
+        let fbase = row * g_cols
+        let dbase = to_count * cols
+        while row < end_row {
+            let finfo = g_info[row]
+            if finfo.wide != NO_WIDE || (finfo.flags & WRAPPED) != 0 { break }
+            let bound = std.num.min(g_cols, finfo.used.to_u64())
+            let n = if bound > 0 && g_ascii[fbase + bound - 1] != 0 { bound } else { used_len_u8(g_ascii[fbase..fbase + bound]) }
+            let flags = finfo.flags & (PROMPT | OUTPUT | OUTPUT_END)
+            if n <= cols {
+                if to_count + 1 > to_cap { break }
+                if row <= old_top { new_top = to_dropped + to_count }
+                let dst = to_count
+                to_count = dst + 1
+                clk += 1
+                to_info[dst] = RowInfo { gen: clk, wide: NO_WIDE, used: n.to_u16(), flags }
+                if n > 0 { copy_u8_avx2(mut to_ascii, dbase, g_ascii, fbase, n) }
+                dbase += cols
+            } else if n <= cols2 {
+                if to_count + 2 > to_cap { break }
+                if row <= old_top { new_top = to_dropped + to_count }
+                let dst = to_count
+                to_count = dst + 2
+                clk += 2
+                to_info[dst] = RowInfo { gen: clk - 1, wide: NO_WIDE, used: cols.to_u16(), flags: flags | WRAPPED }
+                to_info[dst + 1] = RowInfo { gen: clk, wide: NO_WIDE, used: (n - cols).to_u16(), flags: 0 }
+                // Both wrapped destination rows are contiguous in `to_ascii[dbase..dbase+n]`!
+                copy_u8_avx2(mut to_ascii, dbase, g_ascii, fbase, n)
+                dbase += cols2
+            } else {
+                let need = (n + cols - 1) / cols
+                if to_count + need > to_cap { break }
+                if row <= old_top { new_top = to_dropped + to_count }
+                copy_u8_avx2(mut to_ascii, dbase, g_ascii, fbase, n)
+                let rem = n
+                let first_chunk = true
+                while rem > 0 {
+                    let dst = to_count
+                    to_count = dst + 1
+                    clk += 1
+                    let chunk = std.num.min(cols, rem)
+                    let fl = (if first_chunk { flags } else { 0u8 }) | (if rem > cols { WRAPPED } else { 0u8 })
+                    first_chunk = false
+                    to_info[dst] = RowInfo { gen: clk, wide: NO_WIDE, used: chunk.to_u16(), flags: fl }
+                    dbase += cols
+                    rem -= chunk
+                }
+            }
+            fbase += g_cols
+            row += 1
+        }
+        return (row, to_count, clk, new_top)
+    }
+    let dbase = to_count * cols
+    while row < end_row {
+        let fi = g_head + row
+        if fi >= g_cap { fi -= g_cap }
+        let fslot = order_slot(g_order, fi)
+        let finfo = g_info[fslot]
+        if finfo.wide != NO_WIDE || (finfo.flags & WRAPPED) != 0 { break }
+        let sbase = fslot * g_cols
+        let bound = std.num.min(g_cols, finfo.used.to_u64())
+        let n = if bound > 0 && g_ascii[sbase + bound - 1] != 0 { bound } else { used_len_u8(g_ascii[sbase..sbase + bound]) }
+        let flags = finfo.flags & (PROMPT | OUTPUT | OUTPUT_END)
+        if n <= cols {
+            if to_count + 1 > to_cap { break }
+            if row <= old_top { new_top = to_dropped + to_count }
+            let dst = to_count
+            to_count = dst + 1
+            clk += 1
+            to_info[dst] = RowInfo { gen: clk, wide: NO_WIDE, used: n.to_u16(), flags }
+            if n > 0 { copy_u8_avx2(mut to_ascii, dbase, g_ascii, sbase, n) }
+            dbase += cols
+        } else if n <= cols2 {
+            if to_count + 2 > to_cap { break }
+            if row <= old_top { new_top = to_dropped + to_count }
+            let dst = to_count
+            to_count = dst + 2
+            clk += 2
+            to_info[dst] = RowInfo { gen: clk - 1, wide: NO_WIDE, used: cols.to_u16(), flags: flags | WRAPPED }
+            to_info[dst + 1] = RowInfo { gen: clk, wide: NO_WIDE, used: (n - cols).to_u16(), flags: 0 }
+            copy_u8_avx2(mut to_ascii, dbase, g_ascii, sbase, n)
+            dbase += cols2
+        } else {
+            let need = (n + cols - 1) / cols
+            if to_count + need > to_cap { break }
+            if row <= old_top { new_top = to_dropped + to_count }
+            copy_u8_avx2(mut to_ascii, dbase, g_ascii, sbase, n)
+            let rem = n
+            let first_chunk = true
+            while rem > 0 {
+                let dst = to_count
+                to_count = dst + 1
+                clk += 1
+                let chunk = std.num.min(cols, rem)
+                let fl = (if first_chunk { flags } else { 0u8 }) | (if rem > cols { WRAPPED } else { 0u8 })
+                first_chunk = false
+                to_info[dst] = RowInfo { gen: clk, wide: NO_WIDE, used: chunk.to_u16(), flags: fl }
+                dbase += cols
+                rem -= chunk
+            }
+        }
+        row += 1
+    }
+    (row, to_count, clk, new_top)
+}
+
+/// Fast leaf reflow for wrapped 2-row pure-ASCII pairs unwrapping into 1 row when `cols > g_cols`.
+/// When `g_head == 0 && g_order.is_empty()`, both source rows are contiguous so unwrapping is a single AVX2 copy!
+@inline(never)
+@overflow(wrap)
+priv fn reflow_ascii_unwrap_leaf(
+    mut to_ascii: [u8], mut to_info: [RowInfo],
+    g_ascii: [u8], g_info: [RowInfo], g_order: [u32],
+    g_cols: u64, cols: u64, g_head: u64, g_cap: u64,
+    from_row: u64, end_row: u64, old_top: u64, to_cap: u64, to_dropped: u64,
+    to_count_in: u64, clk_in: u64, new_top_in: u64
+) -> (u64, u64, u64, u64) {
+    let row = from_row
+    let to_count = to_count_in
+    let clk = clk_in
+    let new_top = new_top_in
+    if g_head == 0 && g_order.is_empty() && end_row <= g_info.len() && to_cap <= to_info.len() && to_cap * cols <= to_ascii.len() && end_row * g_cols <= g_ascii.len() {
+        let fbase = row * g_cols
+        let dbase = to_count * cols
+        let g_cols2 = g_cols * 2
+        while row < end_row && to_count < to_cap {
+            let f0 = g_info[row]
+            if f0.wide != NO_WIDE { break }
+            let flags = f0.flags & (PROMPT | OUTPUT | OUTPUT_END)
+            if (f0.flags & WRAPPED) == 0 {
+                let bound = std.num.min(g_cols, f0.used.to_u64())
+                let n = if bound > 0 && g_ascii[fbase + bound - 1] != 0 { bound } else { used_len_u8(g_ascii[fbase..fbase + bound]) }
+                if row <= old_top { new_top = to_dropped + to_count }
+                let dst = to_count
+                to_count = dst + 1
+                clk += 1
+                to_info[dst] = RowInfo { gen: clk, wide: NO_WIDE, used: n.to_u16(), flags }
+                if n > 0 { copy_u8_avx2(mut to_ascii, dbase, g_ascii, fbase, n) }
+                dbase += cols
+                fbase += g_cols
+                row += 1
+                continue
+            }
+            if row + 1 >= end_row { break }
+            let f1 = g_info[row + 1]
+            if f1.wide != NO_WIDE || (f1.flags & WRAPPED) != 0 { break }
+            let b1 = fbase + g_cols
+            let bound1 = std.num.min(g_cols, f1.used.to_u64())
+            let n1 = if bound1 > 0 && g_ascii[b1 + bound1 - 1] != 0 { bound1 } else { used_len_u8(g_ascii[b1..b1 + bound1]) }
+            let total = g_cols + n1
+            if total > cols { break }
+            if row <= old_top { new_top = to_dropped + to_count }
+            let dst = to_count
+            to_count = dst + 1
+            clk += 1
+            to_info[dst] = RowInfo { gen: clk, wide: NO_WIDE, used: total.to_u16(), flags }
+            // Source rows `row` and `row + 1` are contiguous in `g_ascii[fbase..fbase+total]`!
+            copy_u8_avx2(mut to_ascii, dbase, g_ascii, fbase, total)
+            dbase += cols
+            fbase += g_cols2
+            row += 2
+        }
+        return (row, to_count, clk, new_top)
+    }
+    let dbase = to_count * cols
+    while row < end_row && to_count < to_cap {
+        let i0 = g_head + row
+        if i0 >= g_cap { i0 -= g_cap }
+        let s0 = order_slot(g_order, i0)
+        let f0 = g_info[s0]
+        if f0.wide != NO_WIDE { break }
+        let flags = f0.flags & (PROMPT | OUTPUT | OUTPUT_END)
+        let b0 = s0 * g_cols
+        if (f0.flags & WRAPPED) == 0 {
+            let bound = std.num.min(g_cols, f0.used.to_u64())
+            let n = if bound > 0 && g_ascii[b0 + bound - 1] != 0 { bound } else { used_len_u8(g_ascii[b0..b0 + bound]) }
+            if row <= old_top { new_top = to_dropped + to_count }
+            let dst = to_count
+            to_count = dst + 1
+            clk += 1
+            to_info[dst] = RowInfo { gen: clk, wide: NO_WIDE, used: n.to_u16(), flags }
+            if n > 0 { copy_u8_avx2(mut to_ascii, dbase, g_ascii, b0, n) }
+            dbase += cols
+            row += 1
+            continue
+        }
+        if row + 1 >= end_row { break }
+        let i1 = g_head + row + 1
+        if i1 >= g_cap { i1 -= g_cap }
+        let s1 = order_slot(g_order, i1)
+        let f1 = g_info[s1]
+        if f1.wide != NO_WIDE || (f1.flags & WRAPPED) != 0 { break }
+        let b1 = s1 * g_cols
+        let bound1 = std.num.min(g_cols, f1.used.to_u64())
+        let n1 = if bound1 > 0 && g_ascii[b1 + bound1 - 1] != 0 { bound1 } else { used_len_u8(g_ascii[b1..b1 + bound1]) }
+        let total = g_cols + n1
+        if total > cols { break }
+        if row <= old_top { new_top = to_dropped + to_count }
+        let dst = to_count
+        to_count = dst + 1
+        clk += 1
+        to_info[dst] = RowInfo { gen: clk, wide: NO_WIDE, used: total.to_u16(), flags }
+        copy_u8_avx2(mut to_ascii, dbase, g_ascii, b0, g_cols)
+        if n1 > 0 { copy_u8_avx2(mut to_ascii, dbase + g_cols, g_ascii, b1, n1) }
+        dbase += cols
+        row += 2
+    }
+    (row, to_count, clk, new_top)
+}
+
+/// Skip doomed leading unwrapped pure-ASCII rows when shrinking would overflow `max` rows.
+/// Returns `(start_row, dropped_out_rows, new_top_after_skip)` — bit-exact with pushing and evicting them.
+@inline(never)
+@overflow(wrap)
+priv fn reflow_shrink_skip(
+    g_ascii: [u8], g_info: [RowInfo], g_order: [u32],
+    g_cols: u64, cols: u64, g_head: u64, g_cap: u64,
+    safe_end: u64, max: u64, old_top: u64
+) -> (u64, u64, u64) {
+    let linear = g_head == 0 && g_order.is_empty()
+    let kept: u64 = 0
+    let r = safe_end
+    while r > 0 && kept < max {
+        r -= 1
+        let slot = if linear { r } else { let idx = g_head + r; order_slot(g_order, if idx >= g_cap { idx - g_cap } else { idx }) }
+        let finfo = g_info[slot]
+        if finfo.wide != NO_WIDE || (finfo.flags & WRAPPED) != 0 { return (0, 0, 0) }
+        let bound = std.num.min(g_cols, finfo.used.to_u64())
+        let base = slot * g_cols
+        let n = if bound > 0 && g_ascii[base + bound - 1] != 0 { bound } else { used_len_u8(g_ascii[base..base + bound]) }
+        let need = if n <= cols { 1u64 } else if n <= cols * 2 { 2u64 } else { (n + cols - 1) / cols }
+        kept += need
+    }
+    if r == 0 || kept < max { return (0, 0, 0) }
+    // Verify 0..r are also unwrapped pure-ASCII and sum their exact dropped output row count.
+    let dropped: u64 = 0
+    let new_top: u64 = 0
+    let i: u64 = 0
+    while i < r {
+        let slot = if linear { i } else { let idx = g_head + i; order_slot(g_order, if idx >= g_cap { idx - g_cap } else { idx }) }
+        let finfo = g_info[slot]
+        if finfo.wide != NO_WIDE || (finfo.flags & WRAPPED) != 0 { return (0, 0, 0) }
+        if i <= old_top { new_top = dropped }
+        let bound = std.num.min(g_cols, finfo.used.to_u64())
+        let base = slot * g_cols
+        let n = if bound > 0 && g_ascii[base + bound - 1] != 0 { bound } else { used_len_u8(g_ascii[base..base + bound]) }
+        let need = if n <= cols { 1u64 } else if n <= cols * 2 { 2u64 } else { (n + cols - 1) / cols }
+        dropped += need
+        i += 1
+    }
+    (r, dropped, new_top)
 }
 
 /// Make a grid with a new size and wrap the text again. `marks` holds logical positions, and they move with the text.
@@ -394,34 +1221,39 @@ pub fn Grid.reflow(g: Grid, cols: u64, rows: u64, history: u64, mut marks: Vec<M
     let g_head = g.head
     let g_cap = g.cap
     let g_cols = g.cols
+    let g_ascii = g.ascii.view_of()
     let g_cells = g.cells.view_of()
     let last = g.count
     while last > marks[0].row + 1 {
         let li = g_head + last - 1
-        let lslot = g_order[if li >= g_cap { li - g_cap } else { li }].to_u64()
+        if li >= g_cap { li -= g_cap }
+        let lslot = order_slot(g_order, li)
         if g_info[lslot].flags != 0 { break }
-        let lused = std.num.min(g_cols, g_info[lslot].used.to_u64())
-        if lused > 0 && !is_blank(g_cells[lslot * g_cols..lslot * g_cols + lused]) { break }
+        if !g.row_is_blank(lslot) { break }
         last -= 1
     }
     let est = if cols < g_cols && cols > 0 {
         std.num.min(max, std.num.max(last * 2, rows + SPARE_ROWS))
-    } else if cols > g_cols && last > rows + SPARE_ROWS {
+    } else if cols > g_cols && last > rows + SPARE_ROWS && g.has_wrapped {
         let wrapped: u64 = 0
-        for i in 0..g_info.len() { if (g_info[i].flags & WRAPPED) != 0 { wrapped += 1 } }
+        let si: u64 = 0
+        while si < g_info.len() {
+            if (g_info[si].flags & WRAPPED) != 0 { wrapped += 16 }
+            si += 16
+        }
+        if wrapped > last { wrapped = last }
         let logical = last.saturating_sub(wrapped)
-        let guess = logical + (wrapped * g_cols) / cols + SPARE_ROWS
+        let guess = logical + (wrapped * g_cols) / (cols * 4) + rows + SPARE_ROWS + 32
         std.num.min(max, std.num.max(guess, rows + SPARE_ROWS))
     } else {
-        std.num.min(max, std.num.max(last, rows + SPARE_ROWS))
+        std.num.min(max, std.num.max(g.count, rows + SPARE_ROWS))
     }
     let to = Grid.new_cap(cols, rows, history, est)
     to.count = 0
     to.clock = g.clock + 1
     let old_top = g.history()
     let new_top: u64 = 0
-    let line: Vec<u64> = Vec.with_capacity(g_cols * 2)
-    // For each mark in the current line: its offset in the line.
+    let line: Vec<u64> = []
     let offsets: Vec<u64> = Vec.filled(marks.len(), std.u64.MAX)
     let done: Vec<bool> = Vec.filled(marks.len(), false)
     let min_mark_row: u64 = std.u64.MAX
@@ -429,65 +1261,90 @@ pub fn Grid.reflow(g: Grid, cols: u64, rows: u64, history: u64, mut marks: Vec<M
     let row: u64 = 0
     let to_cap = to.cap
     let clk = to.clock
+    // Bulk AVX2 leaf reflow for all mark-free leading compact ASCII rows.
+    let safe_end = std.num.min(last, min_mark_row)
+    if cols >= 2 && safe_end > 0 && to.head == 0 {
+        let tc = to.count
+        if cols >= g_cols {
+            let (nr, ntc, nclk, ntop) = reflow_ascii_widen_leaf(mut to.ascii.slice_mut(0, to.ascii.len()), mut to.info.slice_mut(0, to.info.len()), g_ascii, g_info, g_order, g_cols, cols, g_head, g_cap, row, safe_end, old_top, to_cap, to.dropped, tc, clk, new_top)
+            row = nr; tc = ntc; clk = nclk; new_top = ntop
+            if row < safe_end && cols > g_cols && tc < to_cap {
+                let (ur, utc, uclk, utop) = reflow_ascii_unwrap_leaf(mut to.ascii.slice_mut(0, to.ascii.len()), mut to.info.slice_mut(0, to.info.len()), g_ascii, g_info, g_order, g_cols, cols, g_head, g_cap, row, safe_end, old_top, to_cap, to.dropped, tc, clk, new_top)
+                row = ur; tc = utc; clk = uclk; new_top = utop
+            }
+        } else {
+            if safe_end * 2 > max && to_cap == max && !g.has_wrapped {
+                let (skip_r, skip_drop, skip_top) = reflow_shrink_skip(g_ascii, g_info, g_order, g_cols, cols, g_head, g_cap, safe_end, max, old_top)
+                if skip_r > 0 {
+                    row = skip_r
+                    to.dropped += skip_drop
+                    clk += skip_drop
+                    new_top = skip_top
+                    if skip_drop > skip_r { to.has_wrapped = true }
+                }
+            }
+            let start_row = row
+            let (sr, stc, sclk, stop) = reflow_ascii_shrink_leaf(mut to.ascii.slice_mut(0, to.ascii.len()), mut to.info.slice_mut(0, to.info.len()), g_ascii, g_info, g_order, g_cols, cols, g_head, g_cap, row, safe_end, old_top, to_cap, to.dropped, tc, clk, new_top)
+            row = sr; tc = stc; clk = sclk; new_top = stop
+            if tc > row - start_row { to.has_wrapped = true }
+        }
+        to.count = tc
+    }
     while row < last {
         let first = row
         let fi = g_head + row
-        let first_slot = g_order[if fi >= g_cap { fi - g_cap } else { fi }].to_u64()
-        let first_flags = g_info[first_slot].flags
+        if fi >= g_cap { fi -= g_cap }
+        let first_slot = order_slot(g_order, fi)
+        let first_info = g_info[first_slot]
+        let first_flags = first_info.flags
         let flags = first_flags & (PROMPT | OUTPUT | OUTPUT_END)
         let has_mark_here = row >= min_mark_row
-        // Fast path 1: unwrapped row -> direct copy (n <= cols) or zero-intermediate-buffer shrink-wrap (n > cols).
-        if (first_flags & WRAPPED) == 0 && cols >= 2 {
-            let fbase = first_slot * g_cols
-            let bound = std.num.min(g_cols, g_info[first_slot].used.to_u64())
-            let n = if bound > 0 && g_cells[fbase + bound - 1] != 0 { bound } else { used_len(g_cells[fbase..fbase + bound]) }
-            if has_mark_here {
-                for i in 0..marks.len() {
-                    if marks[i].row == row && !done[i] && i == 0 && marks[i].col > n { n = std.num.min(marks[i].col, g_cols) }
-                }
-            }
-            if n <= cols {
-                if first <= old_top { new_top = to.dropped + to.count }
-                let (dst, old_used) = if to.count < to_cap && to.head == 0 {
-                    let d = to.count
-                    to.count = d + 1
-                    clk += 1
-                    to.info[d].gen = clk
-                    (d, 0u64)
-                } else {
-                    to.clock = clk
-                    let r = to.alloc_row()
-                    clk = to.clock
-                    to_cap = to.cap
-                    r
-                }
-                to.info[dst].flags = flags | (first_flags & HAS_COMPLEX)
-                to.info[dst].used = n.to_u32()
-                let base = dst * cols
-                if n > 0 { let _ = std.slice.copy_from(mut to.cells.slice_mut(base, base + n), g_cells[fbase..fbase + n]) }
-                if old_used > n { std.slice.fill(mut to.cells.slice_mut(base + n, base + old_used), 0u64) }
+
+        // ---- Compact ASCII Fast Paths (1-byte-per-cell: 8x less memory traffic!) ----
+        if first_info.wide == NO_WIDE && cols >= 2 {
+            // Fast path A1: unwrapped ASCII row -> direct u8 copy (n <= cols) or zero-buffer u8 shrink-wrap (n > cols).
+            if (first_flags & WRAPPED) == 0 {
+                let fbase = first_slot * g_cols
+                let bound = std.num.min(g_cols, first_info.used.to_u64())
+                let n = if bound > 0 && g_ascii[fbase + bound - 1] != 0 { bound } else { used_len_u8(g_ascii[fbase..fbase + bound]) }
                 if has_mark_here {
-                    for m in 0..marks.len() {
-                        if marks[m].row == row && !done[m] {
-                            marks[m] = Mark { row: to.dropped + to.count - 1, col: std.num.min(marks[m].col, cols) }
-                            done[m] = true
-                        }
+                    for i in 0..marks.len() {
+                        if marks[i].row == row && !done[i] && i == 0 && marks[i].col > n { n = std.num.min(marks[i].col, g_cols) }
                     }
                 }
-                row += 1
-                continue
-            }
-            // Fast shrink-wrap path for unwrapped non-wide row (`n > cols`, e.g. 120 -> 50): slice-copy chunks straight into `to.cells`!
-            if !has_mark_here {
-                let no_wide = (first_flags & HAS_COMPLEX) == 0
-                if !no_wide {
-                    let wide_bits: u64 = 0
-                    for c in g_cells[fbase..fbase + n] { wide_bits |= c }
-                    no_wide = (wide_bits & WIDE) == 0
-                }
-                if no_wide {
+                if n <= cols {
                     if first <= old_top { new_top = to.dropped + to.count }
-                    let cflag = first_flags & HAS_COMPLEX
+                    let (dst, old_used) = if to.count < to_cap && to.head == 0 {
+                        let d = to.count
+                        to.count = d + 1
+                        clk += 1
+                        to.info[d].gen = clk
+                        (d, 0u64)
+                    } else {
+                        to.clock = clk
+                        let r = to.alloc_ascii_row()
+                        clk = to.clock
+                        to_cap = to.cap
+                        r
+                    }
+                    to.info[dst].flags = flags
+                    to.info[dst].used = n.to_u16()
+                    let base = dst * cols
+                    if n > 0 { let _ = std.slice.copy_from(mut to.ascii.slice_mut(base, base + n), g_ascii[fbase..fbase + n]) }
+                    if old_used > n { std.slice.fill(mut to.ascii.slice_mut(base + n, base + old_used), 0u8) }
+                    if has_mark_here {
+                        for m in 0..marks.len() {
+                            if marks[m].row == row && !done[m] {
+                                marks[m] = Mark { row: to.dropped + to.count - 1, col: std.num.min(marks[m].col, cols) }
+                                done[m] = true
+                            }
+                        }
+                    }
+                    row += 1
+                    continue
+                }
+                if !has_mark_here {
+                    if first <= old_top { new_top = to.dropped + to.count }
                     let ci: u64 = 0
                     let start = true
                     while ci < n {
@@ -499,143 +1356,196 @@ pub fn Grid.reflow(g: Grid, cols: u64, rows: u64, history: u64, mut marks: Vec<M
                             (d, 0u64)
                         } else {
                             to.clock = clk
-                            let r = to.alloc_row()
+                            let r = to.alloc_ascii_row()
                             clk = to.clock
                             to_cap = to.cap
                             r
                         }
-                        if start { to.info[dst].flags = flags | cflag; start = false }
-                        else { to.info[dst].flags = cflag }
+                        if start { to.info[dst].flags = flags; start = false } else { to.info[dst].flags = 0 }
                         let chunk = std.num.min(cols, n - ci)
                         let base = dst * cols
-                        let _ = std.slice.copy_from(mut to.cells.slice_mut(base, base + chunk), g_cells[fbase + ci..fbase + ci + chunk])
-                        if old_used > chunk { std.slice.fill(mut to.cells.slice_mut(base + chunk, base + old_used), 0u64) }
-                        to.info[dst].used = chunk.to_u32()
+                        let _ = std.slice.copy_from(mut to.ascii.slice_mut(base, base + chunk), g_ascii[fbase + ci..fbase + ci + chunk])
+                        if old_used > chunk { std.slice.fill(mut to.ascii.slice_mut(base + chunk, base + old_used), 0u8) }
+                        to.info[dst].used = chunk.to_u16()
                         ci += chunk
-                        if ci < n { to.info[dst].flags |= WRAPPED }
+                        if ci < n { to.info[dst].flags |= WRAPPED; to.has_wrapped = true }
                     }
                     row += 1
                     continue
                 }
-            }
-        }
-        // Fast path 2: wrapped non-complex rows with no marks -> stream directly from `g.cells` into `to.cells` (zero `line` double-copy)!
-        if (first_flags & WRAPPED) != 0 && (first_flags & HAS_COMPLEX) == 0 && !has_mark_here && cols >= 2 {
-            let end_row = row
-            let any_complex: u8 = 0
-            while end_row + 1 < last {
-                let ei = g_head + end_row
-                let es = g_order[if ei >= g_cap { ei - g_cap } else { ei }].to_u64()
-                if (g_info[es].flags & WRAPPED) == 0 { break }
-                end_row += 1
-                let ni = g_head + end_row
-                let ns = g_order[if ni >= g_cap { ni - g_cap } else { ni }].to_u64()
-                any_complex |= g_info[ns].flags & HAS_COMPLEX
-            }
-            if any_complex == 0 && end_row < min_mark_row {
-                if first <= old_top { new_top = to.dropped + to.count }
-                let dst: u64 = 0
-                let dst_old: u64 = 0
-                let dst_open = false
-                let dst_x: u64 = 0
-                let start = true
-                let src_r = first
-                while src_r <= end_row {
-                    let si_idx = g_head + src_r
-                    let s = g_order[if si_idx >= g_cap { si_idx - g_cap } else { si_idx }].to_u64()
-                    let sbase = s * g_cols
-                    let sn = if src_r < end_row {
-                        g_cols
-                    } else {
-                        let b = std.num.min(g_cols, g_info[s].used.to_u64())
-                        if b > 0 && g_cells[sbase + b - 1] != 0 { b } else { used_len(g_cells[sbase..sbase + b]) }
-                    }
-                    let si: u64 = 0
-                    while si < sn {
-                        if !dst_open {
-                            let (ndst, nold) = if to.count < to_cap && to.head == 0 {
-                                let d = to.count
-                                to.count = d + 1
-                                clk += 1
-                                to.info[d].gen = clk
-                                (d, 0u64)
-                            } else {
-                                to.clock = clk
-                                let r = to.alloc_row()
-                                clk = to.clock
-                                to_cap = to.cap
-                                r
-                            }
-                            dst = ndst; dst_old = nold; dst_x = 0; dst_open = true
-                            if start { to.info[dst].flags = flags; start = false } else { to.info[dst].flags = 0 }
-                        } else if dst_x == cols {
-                            to.info[dst].used = cols.to_u32()
-                            to.info[dst].flags |= WRAPPED
-                            let (ndst, nold) = if to.count < to_cap && to.head == 0 {
-                                let d = to.count
-                                to.count = d + 1
-                                clk += 1
-                                to.info[d].gen = clk
-                                (d, 0u64)
-                            } else {
-                                to.clock = clk
-                                let r = to.alloc_row()
-                                clk = to.clock
-                                to_cap = to.cap
-                                r
-                            }
-                            dst = ndst; dst_old = nold; dst_x = 0
-                            to.info[dst].flags = 0
+            } else if !has_mark_here {
+                // Fast path A2: wrapped pure-ASCII rows -> stream u8 directly from `g.ascii` into `to.ascii`!
+                let end_row = row
+                let all_ascii = true
+                while end_row + 1 < last {
+                    let ei = g_head + end_row
+                    if ei >= g_cap { ei -= g_cap }
+                    let es = order_slot(g_order, ei)
+                    if (g_info[es].flags & WRAPPED) == 0 { break }
+                    end_row += 1
+                    let ni = g_head + end_row
+                    if ni >= g_cap { ni -= g_cap }
+                    let ns = order_slot(g_order, ni)
+                    if g_info[ns].wide != NO_WIDE { all_ascii = false; break }
+                }
+                if all_ascii && end_row < min_mark_row {
+                    if first <= old_top { new_top = to.dropped + to.count }
+                    let dst: u64 = 0
+                    let dst_old: u64 = 0
+                    let dst_open = false
+                    let dst_x: u64 = 0
+                    let start = true
+                    let src_r = first
+                    while src_r <= end_row {
+                        let si_idx = g_head + src_r
+                        if si_idx >= g_cap { si_idx -= g_cap }
+                        let s = order_slot(g_order, si_idx)
+                        let sbase = s * g_cols
+                        let sn = if src_r < end_row {
+                            g_cols
+                        } else {
+                            let b = std.num.min(g_cols, g_info[s].used.to_u64())
+                            if b > 0 && g_ascii[sbase + b - 1] != 0 { b } else { used_len_u8(g_ascii[sbase..sbase + b]) }
                         }
-                        let take = std.num.min(cols - dst_x, sn - si)
-                        let base = dst * cols
-                        let _ = std.slice.copy_from(mut to.cells.slice_mut(base + dst_x, base + dst_x + take), g_cells[sbase + si..sbase + si + take])
-                        dst_x += take
-                        si += take
+                        let si: u64 = 0
+                        while si < sn {
+                            if !dst_open {
+                                let (ndst, nold) = if to.count < to_cap && to.head == 0 {
+                                    let d = to.count
+                                    to.count = d + 1
+                                    clk += 1
+                                    to.info[d].gen = clk
+                                    (d, 0u64)
+                                } else {
+                                    to.clock = clk
+                                    let r = to.alloc_ascii_row()
+                                    clk = to.clock
+                                    to_cap = to.cap
+                                    r
+                                }
+                                dst = ndst; dst_old = nold; dst_x = 0; dst_open = true
+                                if start { to.info[dst].flags = flags; start = false } else { to.info[dst].flags = 0 }
+                            } else if dst_x == cols {
+                                to.info[dst].used = cols.to_u16()
+                                to.info[dst].flags |= WRAPPED
+                                to.has_wrapped = true
+                                let (ndst, nold) = if to.count < to_cap && to.head == 0 {
+                                    let d = to.count
+                                    to.count = d + 1
+                                    clk += 1
+                                    to.info[d].gen = clk
+                                    (d, 0u64)
+                                } else {
+                                    to.clock = clk
+                                    let r = to.alloc_ascii_row()
+                                    clk = to.clock
+                                    to_cap = to.cap
+                                    r
+                                }
+                                dst = ndst; dst_old = nold; dst_x = 0
+                                to.info[dst].flags = 0
+                            }
+                            let take = std.num.min(cols - dst_x, sn - si)
+                            let base = dst * cols
+                            let _ = std.slice.copy_from(mut to.ascii.slice_mut(base + dst_x, base + dst_x + take), g_ascii[sbase + si..sbase + si + take])
+                            dst_x += take
+                            si += take
+                        }
+                        src_r += 1
                     }
-                    src_r += 1
+                    if !dst_open {
+                        to.clock = clk
+                        let (ndst, nold) = to.alloc_ascii_row()
+                        clk = to.clock
+                        to_cap = to.cap
+                        to.info[ndst].flags = flags
+                        if nold > 0 { std.slice.fill(mut to.ascii.slice_mut(ndst * cols, ndst * cols + nold), 0u8) }
+                        to.info[ndst].used = 0
+                    } else {
+                        if dst_old > dst_x { std.slice.fill(mut to.ascii.slice_mut(dst * cols + dst_x, dst * cols + dst_old), 0u8) }
+                        to.info[dst].used = dst_x.to_u16()
+                    }
+                    row = end_row + 1
+                    continue
                 }
-                if !dst_open {
-                    to.clock = clk
-                    let (ndst, nold) = to.alloc_row()
-                    clk = to.clock
-                    to_cap = to.cap
-                    to.info[ndst].flags = flags
-                    if nold > 0 { std.slice.fill(mut to.cells.slice_mut(ndst * cols, ndst * cols + nold), 0u64) }
-                    to.info[ndst].used = 0
-                } else {
-                    if dst_old > dst_x { std.slice.fill(mut to.cells.slice_mut(dst * cols + dst_x, dst * cols + dst_old), 0u64) }
-                    to.info[dst].used = dst_x.to_u32()
-                }
-                row = end_row + 1
-                continue
             }
         }
+
+        // ---- General / Styled / Complex Row Reflow ----
         to.clock = clk
         line.clear()
         let has_wide = false
         let has_complex = (first_flags & HAS_COMPLEX) != 0
+        let all_plain_ascii = true
         while true {
             let slot = g.slot(row)
-            let cells = g.row(slot)
-            let sflags = g_info[slot].flags
+            let sinfo = g_info[slot]
+            let sflags = sinfo.flags
             if (sflags & HAS_COMPLEX) != 0 { has_complex = true }
             let wraps = sflags & WRAPPED != 0 && row + 1 < last
-            let bound = std.num.min(g_cols, g_info[slot].used.to_u64())
-            let n = if wraps { g_cols } else { used_len(cells[0..bound]) }
-            if wraps && cells[n - 1] & FILLER != 0 { n -= 1 }
-            for i in 0..marks.len() {
-                if marks[i].row == row && !done[i] {
-                    offsets[i] = line.len() + marks[i].col
-                    if i == 0 && !wraps && marks[i].col > n { n = std.num.min(marks[i].col, g_cols) }
+            let bound = std.num.min(g_cols, sinfo.used.to_u64())
+            if sinfo.wide == NO_WIDE {
+                let sbase = slot * g_cols
+                let n = if wraps { g_cols } else { used_len_u8(g_ascii[sbase..sbase + bound]) }
+                for i in 0..marks.len() {
+                    if marks[i].row == row && !done[i] {
+                        offsets[i] = line.len() + marks[i].col
+                        if i == 0 && !wraps && marks[i].col > n { n = std.num.min(marks[i].col, g_cols) }
+                    }
                 }
-            }
-            if n > 0 {
-                line.reserve(n)
-                for i in 0..n {
-                    let c = cells[i]
-                    if c & WIDE != 0 { has_wide = true }
-                    line.push(c)
+                if n > 0 {
+                    line.reserve(n)
+                    for i in 0..n { line.push(g_ascii[sbase + i].to_u64()) }
+                }
+            } else if (sinfo.wide & IS_STYLED) != 0 {
+                all_plain_ascii = false
+                let sbase = slot * g_cols
+                let n = if wraps { g_cols } else { used_len_u8(g_ascii[sbase..sbase + bound]) }
+                for i in 0..marks.len() {
+                    if marks[i].row == row && !done[i] {
+                        offsets[i] = line.len() + marks[i].col
+                        if i == 0 && !wraps && marks[i].col > n { n = std.num.min(marks[i].col, g_cols) }
+                    }
+                }
+                if n > 0 {
+                    line.reserve(n)
+                    let sp_base = span_block_of(sinfo.wide) * SPAN_STRIDE
+                    let sn = span_count_of(sinfo.wide)
+                    let sk: u64 = 0
+                    let sp_end: u64 = if sk < sn { (g.spans[sp_base + sk] >> 16).to_u64() } else { 0 }
+                    let sp_pen: u64 = if sk < sn { (g.spans[sp_base + sk] & 0xffff).to_u64() << STYLE_SHIFT } else { 0 }
+                    for i in 0..n {
+                        while sk < sn && i >= sp_end {
+                            sk += 1
+                            if sk < sn {
+                                sp_end = (g.spans[sp_base + sk] >> 16).to_u64()
+                                sp_pen = (g.spans[sp_base + sk] & 0xffff).to_u64() << STYLE_SHIFT
+                            } else {
+                                sp_pen = 0
+                            }
+                        }
+                        let b = g_ascii[sbase + i].to_u64()
+                        line.push(if b == 0 { 0 } else { b | sp_pen })
+                    }
+                }
+            } else {
+                all_plain_ascii = false
+                let wbase = wide_index(sinfo.wide) * g_cols
+                let n = if wraps { g_cols } else { used_len(g_cells[wbase..wbase + bound]) }
+                if wraps && n > 0 && g_cells[wbase + n - 1] & FILLER != 0 { n -= 1 }
+                for i in 0..marks.len() {
+                    if marks[i].row == row && !done[i] {
+                        offsets[i] = line.len() + marks[i].col
+                        if i == 0 && !wraps && marks[i].col > n { n = std.num.min(marks[i].col, g_cols) }
+                    }
+                }
+                if n > 0 {
+                    line.reserve(n)
+                    for i in 0..n {
+                        let c = g_cells[wbase + i]
+                        if c & WIDE != 0 { has_wide = true }
+                        line.push(c)
+                    }
                 }
             }
             row += 1
@@ -647,45 +1557,58 @@ pub fn Grid.reflow(g: Grid, cols: u64, rows: u64, history: u64, mut marks: Vec<M
         let i: u64 = 0
         let start = true
         while true {
-            let (slot, old_used) = to.alloc_row()
-            if start { to.info[slot].flags = flags | cflag; start = false }
-            else { to.info[slot].flags = cflag }
-            let base = slot * cols
             let from = i
             let x: u64 = 0
-            if !has_wide {
+            let slot: u64 = 0
+            if all_plain_ascii && !has_wide {
+                let (nslot, old_used) = to.alloc_ascii_row()
+                slot = nslot
+                if start { to.info[slot].flags = flags; start = false } else { to.info[slot].flags = 0 }
                 let chunk = std.num.min(cols, line_len - i)
-                if chunk > 0 {
-                    let _ = std.slice.copy_from(mut to.cells.slice_mut(base, base + chunk), line.view_of()[i..i + chunk])
-                }
+                let abase = slot * cols
+                for k in 0..chunk { to.ascii[abase + k] = line[i + k].to_u8() }
+                if old_used > chunk { std.slice.fill(mut to.ascii.slice_mut(abase + chunk, abase + old_used), 0u8) }
                 x = chunk
                 i += chunk
             } else {
-                while x < cols && i < line_len {
-                    let c = line[i]
-                    if c & WIDE != 0 {
-                        if cols < 2 { i += 2; continue }
-                        if x + 1 >= cols { to.cells[base + x] = FILLER; x += 1; break }
-                        to.cells[base + x] = c
-                        to.cells[base + x + 1] = if i + 1 < line_len { line[i + 1] } else { TAIL }
-                        x += 2
-                        i += 2
-                    } else {
-                        to.cells[base + x] = c
-                        x += 1
-                        i += 1
+                let (nslot, wslot, old_used) = to.alloc_wide_row()
+                slot = nslot
+                if start { to.info[slot].flags = flags | cflag; start = false }
+                else { to.info[slot].flags = cflag }
+                let base = wslot * cols
+                if !has_wide {
+                    let chunk = std.num.min(cols, line_len - i)
+                    if chunk > 0 {
+                        let _ = std.slice.copy_from(mut to.cells.slice_mut(base, base + chunk), line.view_of()[i..i + chunk])
+                    }
+                    x = chunk
+                    i += chunk
+                } else {
+                    while x < cols && i < line_len {
+                        let c = line[i]
+                        if c & WIDE != 0 {
+                            if cols < 2 { i += 2; continue }
+                            if x + 1 >= cols { to.cells[base + x] = FILLER; x += 1; break }
+                            to.cells[base + x] = c
+                            to.cells[base + x + 1] = if i + 1 < line_len { line[i + 1] } else { TAIL }
+                            x += 2
+                            i += 2
+                        } else {
+                            to.cells[base + x] = c
+                            x += 1
+                            i += 1
+                        }
                     }
                 }
+                if old_used > x { std.slice.fill(mut to.cells.slice_mut(base + x, base + old_used), 0u64) }
             }
-            if old_used > x { std.slice.fill(mut to.cells.slice_mut(base + x, base + old_used), 0u64) }
-            to.info[slot].used = x.to_u32()
+            to.info[slot].used = x.to_u16()
             let ends = i >= line_len
             for m in 0..marks.len() {
                 let at = offsets[m]
                 if at == std.u64.MAX || done[m] { continue }
                 if at < i || ends {
                     let col = std.num.min(at.saturating_sub(from), cols)
-                    // A mark after the end of a full row belongs to the start of the next row.
                     marks[m] = Mark { row: to.dropped + to.count - 1, col }
                     done[m] = true
                     offsets[m] = std.u64.MAX
@@ -693,12 +1616,12 @@ pub fn Grid.reflow(g: Grid, cols: u64, rows: u64, history: u64, mut marks: Vec<M
             }
             if ends { break }
             to.info[slot].flags |= WRAPPED
+            to.has_wrapped = true
         }
         clk = to.clock
         to_cap = to.cap
     }
     to.clock = clk
-    // More rows show more of the history. The text at the top stays in place when only the width changes.
     let top = new_top.saturating_sub(rows.saturating_sub(g.rows))
     while to.count < rows || to.dropped + to.count < top + rows { to.push_row(0) }
     for i in 0..marks.len() {
@@ -716,10 +1639,41 @@ pub fn Grid.crop(g: Grid, cols: u64, rows: u64, shift: u64) -> Grid {
         let slot = to.line(y)
         if y + shift < g.rows {
             let from = g.line(y + shift)
-            let base = slot * cols
-            for x in 0..n { to.cells[base + x] = g.cells[from * g.cols + x] }
-            if to.cells[base + n - 1] & WIDE != 0 { to.cells[base + n - 1] = 0 }
-            to.info[slot].flags |= g.info[from].flags & HAS_COMPLEX
+            let finfo = g.info[from]
+            if finfo.wide == NO_WIDE {
+                let copy_n = std.num.min(n, finfo.used.to_u64())
+                if copy_n > 0 {
+                    let _ = std.slice.copy_from(mut to.ascii.slice_mut(slot * cols, slot * cols + copy_n), g.ascii.view_of()[from * g.cols..from * g.cols + copy_n])
+                }
+                to.info[slot].used = copy_n.to_u16()
+            } else if (finfo.wide & IS_STYLED) != 0 {
+                let copy_n = std.num.min(n, finfo.used.to_u64())
+                let w = to.ensure_wide(slot)
+                let base = w * cols
+                let abase = from * g.cols
+                let sp_base = span_block_of(finfo.wide) * SPAN_STRIDE
+                let sn = span_count_of(finfo.wide)
+                let sx: u64 = 0
+                for k in 0..sn {
+                    let sp = g.spans[sp_base + k]
+                    let ex = std.num.min(copy_n, (sp >> 16).to_u64())
+                    let pen = (sp & 0xffff).to_u64() << STYLE_SHIFT
+                    if ex > sx {
+                        copy_ascii_pen(mut to.cells.slice_mut(base + sx, base + ex), g.ascii.view_of()[abase + sx..abase + ex], pen)
+                        sx = ex
+                    }
+                }
+                if copy_n > sx {
+                    copy_ascii_pen(mut to.cells.slice_mut(base + sx, base + copy_n), g.ascii.view_of()[abase + sx..abase + copy_n], 0)
+                }
+            } else {
+                let w = to.ensure_wide(slot)
+                let base = w * cols
+                let fbase = wide_index(finfo.wide) * g.cols
+                let _ = std.slice.copy_from(mut to.cells.slice_mut(base, base + n), g.cells.view_of()[fbase..fbase + n])
+                if n > 0 && to.cells[base + n - 1] & WIDE != 0 { to.cells[base + n - 1] = 0 }
+                to.info[slot].flags |= finfo.flags & HAS_COMPLEX
+            }
         }
         to.touch(slot)
     }

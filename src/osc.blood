@@ -39,15 +39,31 @@ priv fn hex(b: u8) -> u32 {
 }
 
 /// Read a color such as `#rrggbb`, `#rgb`, `rgb:rr/gg/bb` or `rgb:rrrr/gggg/bbbb`.
+@overflow(wrap)
 pub fn parse_color(text: [u8]) -> Option<u32> {
-    for i in 0..text.len() { if text[i] == 0 { return .None } }
-    if text.len() > 4 && text[0] == 'r' && text[1] == 'g' && text[2] == 'b' && text[3] == ':' {
+    let len = text.len()
+    if len == 0 { return .None }
+    // Fast path: 6-digit hex `rrggbb` or `#rrggbb` (hex() rejects NUL and all non-hex bytes).
+    let from: u64 = if text[0] == '#' { 1 } else { 0 }
+    let n = len - from
+    if n == 6 {
+        let h0 = hex(text[from]); let h1 = hex(text[from + 1]); let h2 = hex(text[from + 2])
+        let h3 = hex(text[from + 3]); let h4 = hex(text[from + 4]); let h5 = hex(text[from + 5])
+        if (h0 | h1 | h2 | h3 | h4 | h5) >= 16 { return .None }
+        return .Some((h0 << 20) | (h1 << 16) | (h2 << 12) | (h3 << 8) | (h4 << 4) | h5)
+    }
+    if n == 3 {
+        let h0 = hex(text[from]); let h1 = hex(text[from + 1]); let h2 = hex(text[from + 2])
+        if (h0 | h1 | h2) >= 16 { return .None }
+        return .Some(((h0 * 17) << 16) | ((h1 * 17) << 8) | (h2 * 17))
+    }
+    if len > 4 && text[0] == 'r' && text[1] == 'g' && text[2] == 'b' && text[3] == ':' {
         let out: u32 = 0
         let i: u64 = 4
         for part in 0..3u64 {
             let v: u32 = 0
             let digits: u32 = 0
-            while i < text.len() && text[i] != '/' {
+            while i < len && text[i] != '/' {
                 let h = hex(text[i])
                 if h == 99 || digits == 4 { return .None }
                 v = v * 16 + h
@@ -57,20 +73,11 @@ pub fn parse_color(text: [u8]) -> Option<u32> {
             if digits == 0 { return .None }
             let most = (1u32 << (digits * 4)) - 1
             out = (out << 8) | ((v * 255 + most / 2) / most)
-            if part < 2 { if i >= text.len() { return .None }; i += 1 }
+            if part < 2 { if i >= len { return .None }; i += 1 }
         }
-        return if i == text.len() { .Some(out) } else { .None }
+        return if i == len { .Some(out) } else { .None }
     }
-    let from: u64 = if text.len() > 0 && text[0] == '#' { 1 } else { 0 }
-    let n = text.len() - from
-    if n != 3 && n != 6 { return .None }
-    let v: u32 = 0
-    for i in from..text.len() {
-        let h = hex(text[i])
-        if h == 99 { return .None }
-        v = if n == 3 { (v << 8) | (h * 17) } else { (v << 4) | h }
-    }
-    .Some(v)
+    .None
 }
 
 /// Read an optional URxvt/XTerm alpha color such as `[75]#ff00ff` or `rgba:ff/00/ff/bf`.
@@ -257,6 +264,42 @@ priv fn Term.osc66(mut t: Term, rest: [u8]) {
         }
         pi = pe + 1
     }
+    // Fast printable ASCII path: avoid `clean()` UTF-8 allocation and per-byte `t.ascii` calls.
+    let pure_ascii = true
+    for b in text { if b < 32 || b >= 127 { pure_ascii = false; break } }
+    if pure_ascii {
+        if width == 0 {
+            t.ascii(text)
+            return
+        }
+        if t.cur.wrap && t.modes.wrap { t.next_row_pub() }
+        let end = if t.cur.x > t.right { t.cols } else { t.right + 1 }
+        if t.cur.x + width > end {
+            if width > end || !t.modes.wrap { return }
+            t.next_row_pub()
+        }
+        let start_x = t.cur.x
+        let start_y = t.cur.y
+        if width == 2 && text.len() == 1 {
+            let cp = text[0].to_u32()
+            let slot = t.grid.line(t.cur.y)
+            t.split(slot, start_x, start_x + 2)
+            let ws = t.grid.ensure_wide(slot)
+            let at = ws * t.cols + start_x
+            t.grid.cells[at] = t.cur.pen | cp.to_u64() | WIDE
+            t.grid.cells[at + 1] = t.cur.pen | TAIL
+            t.grid.info[slot].flags |= HAS_COMPLEX
+            t.grid.touch(slot)
+            let limit = if start_x > t.right { t.cols } else { t.right + 1 }
+            if start_x + 2 == limit { t.cur.x = limit - 1; t.cur.wrap = true } else { t.cur.x = start_x + 2 }
+            t.last = cp
+            return
+        }
+        let take = std.num.min(text.len(), width)
+        t.ascii(text[0..take])
+        while t.cur.y == start_y && t.cur.x < start_x + width && !t.cur.wrap { t.ascii(b" ") }
+        return
+    }
     let s = clean(text)
     if s.is_empty() { return }
     if width == 0 {
@@ -280,7 +323,8 @@ priv fn Term.osc66(mut t: Term, rest: [u8]) {
         for c in s.chars() { cp = c + 0 }
         let slot = t.grid.line(t.cur.y)
         t.split(slot, start_x, start_x + 2)
-        let at = slot * t.cols + start_x
+        let ws = t.grid.ensure_wide(slot)
+        let at = ws * t.cols + start_x
         t.grid.cells[at] = t.cur.pen | cp.to_u64() | WIDE
         t.grid.cells[at + 1] = t.cur.pen | TAIL
         t.grid.info[slot].flags |= HAS_COMPLEX
