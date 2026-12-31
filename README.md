@@ -19,7 +19,7 @@ Click the picture to see the film with sound.
 
 ## Features
 
-- **Panes and tabs.** Split to the right or down, or choose one of 9 layouts. The tabs have kanji numbers.
+- **Panes and tabs.** Split to the right or down, or choose one of 9 layouts. Tabs show numbered labels, with optional kanji numbers.
 - **Shaders.** 19 looks, from an old green monitor to a Game Boy screen. Shadertoy and Ghostty shaders also work.
 - **Glass and pictures.** Make the window transparent, or put a picture behind the text.
 - **Command palette.** Find an action, a tab, a shader or a layout by its name.

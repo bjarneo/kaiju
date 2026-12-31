@@ -6,7 +6,7 @@ const hex = (s) => parseInt(s.slice(1), 16)
 const ANSI = ['#121111', '#e5484d', '#a3b18a', '#dcb878', '#8fa3b8', '#c98a9b', '#9fb8b5', '#ddd6ca', '#7d7671', '#ff6b6b', '#bccaa2', '#f0d29a', '#adc0d3', '#e0a9b8', '#bcd2cf', '#f7f2e8'].map(hex)
 const BG = ANSI[0], FG = ANSI[7], CURSOR = ANSI[15], ACCENT = ANSI[1]
 const BOLD = 1, DIM = 2, ITALIC = 4, LINE = 8, INVERSE = 16
-const NUMBERS = '一二三四五六七八九'
+const NUMBERS = '123456789'
 
 const part = (c) => [(c >> 16 & 255) / 255, (c >> 8 & 255) / 255, (c & 255) / 255]
 const pack = (c) => (0xff000000 | (c & 255) << 16 | c & 0xff00 | c >> 16 & 255) >>> 0
@@ -327,7 +327,7 @@ export class Terminal {
   /** The place of a tab in the canvas, as parts of its size. */
   tab_box(i) {
     const most = Math.min(30, Math.max(5, Math.floor(this.cols / this.tabs.length)))
-    const size = (k) => Math.min(5 + width(this.tabs[k].title), most)
+    const size = (k) => Math.min(4 + width(this.tabs[k].title), most)
     let x = 0
     for (let k = 0; k < i; k++) x += size(k)
     return { x, cells: size(i), left: (this.x + x * this.cw) / this.w, top: this.bar_y / this.h, width: size(i) * this.cw / this.w, height: this.bar_h / this.h }
@@ -470,7 +470,7 @@ export class Terminal {
       }
       const y = this.bar_y + ((this.bar_h - line - ch) >> 1)
       this.label(px + cw, y, NUMBERS[i], on ? ACCENT : ANSI[8], BOLD)
-      this.label(px + 4 * cw, y, tab.title, on ? FG : mix(BG, FG, 0.55), 0, b.cells - 5)
+      this.label(px + 3 * cw, y, tab.title, on ? FG : mix(BG, FG, 0.55), 0, b.cells - 4)
     })
 
     if (s.panes) this.split(s, line)

@@ -40,8 +40,8 @@ If a tab has one pane, the keys with arrows go to the program. The same keys the
 tabs = auto
 # Top or bottom
 tab-position = top
-# Kanji or latin
-tab-numbers = kanji
+# Latin or kanji
+tab-numbers = latin
 ```
 
 ## Layouts

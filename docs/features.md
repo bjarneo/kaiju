@@ -9,7 +9,7 @@ This page lists the features of Kaiju 0.7. Each part links to the page with the 
 - **Zoom.** `ctrl+shift+z` shows only one pane. The same key shows all panes again.
 - **Layouts.** Choose one of 9 layouts with `ctrl+shift+l`. The window shows each layout while you move through the list.
 - **Your own layouts.** Write a layout in one line, such as `splits = cols(*65, 35: rows(60, 40))`.
-- **Tabs.** Each tab has its own panes. The tabs have kanji numbers or Latin numbers.
+- **Tabs.** Each tab has its own panes. Tabs show Latin numbers by default, or kanji numbers when enabled in settings.
 
 Details: [Panes and layouts](panes.md).
 

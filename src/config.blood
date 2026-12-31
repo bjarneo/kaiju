@@ -236,7 +236,7 @@ pub struct Config {
     pub blur: f32 = 0.0
     pub tabs: When = .Auto
     pub tabs_bottom: bool = false
-    pub kanji: bool = true
+    pub kanji: bool = false
     /// The layout of a new tab, or `none` for one pane.
     pub layout: str = "none"
     /// The space between two panes.
@@ -530,7 +530,8 @@ pub const EXAMPLE: str = "# Settings of Kaiju. Remove the # in front of a line t
 # auto shows the bar with two or more tabs. The other values are always and never.
 # tabs = auto
 # tab-position = top
-# tab-numbers = kanji
+# latin or kanji
+# tab-numbers = latin
 
 # ---- Panes ----
 # The layout of a new tab: none, even, main, main-right, golden, focus, wide-centre, thirds, stacked or grid.
@@ -1957,7 +1958,9 @@ test "the example file has the default values" {
     assert d.shader == "none" && c.shader == d.shader && c.glow == d.glow && c.curve == d.curve && c.lines == d.lines && c.noise == d.noise && c.fps == d.fps
     assert c.theme == d.theme && c.opacity == d.opacity && c.transparent == d.transparent && c.background == d.background && c.dim == d.dim && c.blur == d.blur
     assert c.layout == d.layout && c.gap == d.gap
-    assert c.tabs_bottom == d.tabs_bottom && c.kanji == d.kanji && c.blink == d.blink && c.trail == d.trail
+    assert c.tabs_bottom == d.tabs_bottom && c.kanji == d.kanji && !d.kanji && c.blink == d.blink && c.trail == d.trail
+    assert c.set("tab-numbers", "kanji") && c.kanji
+    assert c.set("tab-numbers", "latin") && !c.kanji
     assert c.scroll_speed == d.scroll_speed && c.scrollback == d.scrollback && c.copy_on_select == d.copy_on_select
     assert c.clipboard_read == d.clipboard_read && c.bell_urgent == d.bell_urgent
 }

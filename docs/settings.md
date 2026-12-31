@@ -57,7 +57,7 @@ kaiju -o bell.visual=yes           # one window, with a section
 | `pane-gap` | `8` | The space between panes |
 | `tabs` | `auto` | Show the tab bar: `auto`, `always` or `never` |
 | `tab-position` | `top` | `top` or `bottom` |
-| `tab-numbers` | `kanji` | `kanji` or `latin` |
+| `tab-numbers` | `latin` | `latin` or `kanji` |
 | `layout` | `none` | The layout of a new tab |
 | `initial-window-size-pixels`, `initial-window-size-chars` | none | The size of a new window, such as `1200x800` |
 | `initial-window-mode` | `windowed` | Also `maximized` and `fullscreen` |
