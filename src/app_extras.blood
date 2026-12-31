@@ -139,10 +139,7 @@ pub fn search_prev_char(s: str, cur: u64) -> u64 {
 pub fn search_next_char(s: str, cur: u64) -> u64 {
     let n = s.len()
     if cur >= n { return n }
-    // Advance past one UTF-8 scalar + following combining/continuation bytes.
-    let i = cur + 1
-    while i < n && (s.byte(i) & 0xc0) == 0x80 { i += 1 }
-    i
+    s.next_grapheme(cur)
 }
 
 pub fn search_prev_word(s: str, cur: u64) -> u64 {
