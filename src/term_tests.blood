@@ -205,6 +205,18 @@ test "selection" {
     if all is .Some(x) { assert t.text_of(x) == "bar-baz\nqu" }
 }
 
+test "search cursor and forward delete keep graphemes together" {
+    for cluster in ["a", "ł", "e\u{301}", "👩‍💻"] {
+        let query = "x$cluster!"
+        let after = search_next_char(query, 1)
+        assert after == 1 + cluster.len()
+        assert search_prev_char(query, after) == 1
+        assert search_delete_range(query, 1, after) == ("x!", 1u64)
+        assert search_next_char(query, query.len()) == query.len()
+    }
+    assert search_next_char("", 0) == 0
+}
+
 test "search goes up and down" {
     let t = term(10, 2)
     t.feed_str("Foo\r\nbar\r\nfoo x foo")
