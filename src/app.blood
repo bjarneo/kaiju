@@ -998,12 +998,25 @@ priv fn App.pipe_text(mut a: App, cmd: str, text: str) needs { Host } {
     if !Sys.pipe_cmd(argv.view_of(), a.folder(), text) { a.say("Failed to run pipe command") }
 }
 
+priv fn dropped_path(uri: str) -> str {
+    let colon = uri.find(":") ?? return uri.clone()
+    if uri[0..colon].lower() != "file" { return uri.clone() }
+    let rest = uri[colon + 1..]
+    if rest.starts_with("//") {
+        let slash = rest.find_from("/", 2) ?? return uri.clone()
+        if slash > 2 && rest[2..slash].lower() != "localhost" { return uri.clone() }
+        return percent_decode(rest[slash..])
+    }
+    if rest.starts_with("/") { return percent_decode(rest) }
+    uri.clone()
+}
+
 priv fn shell_words(list: str) -> str {
     let out: Vec<str> = []
     for line in list.split("\n") {
         let line = line.trim()
         if line.is_empty() || line.starts_with("#") { continue }
-        let path = if line.starts_with("file://") { percent_decode(line[7..]) } else { line.clone() }
+        let path = dropped_path(line)
         let safe = path.replace("'", "'\\''")
         out.push("'$safe'")
     }
@@ -3459,6 +3472,13 @@ test "the text in the frame of a pane" {
 
 test "dropped files become words for the shell" {
     assert shell_words("file:///tmp/a%20b\r\nfile:///tmp/it's\r\n") == "'/tmp/a b' '/tmp/it'\\''s'"
+}
+
+test "dropped local file URIs keep their absolute paths" {
+    assert shell_words("file://localhost/tmp/a%20b") == "'/tmp/a b'"
+    assert shell_words("# files\r\nfile:/tmp/A%23B\r\nFILE://LOCALHOST/tmp/%C3%B1%2520\r\n") == "'/tmp/A#B' '/tmp/ñ%20'"
+    assert shell_words("file://server/tmp/a%20b") == "'file://server/tmp/a%20b'"
+    assert shell_words("https://example.org/a%20b") == "'https://example.org/a%20b'"
 }
 
 test "a tab shows the folder of a shell title" {
