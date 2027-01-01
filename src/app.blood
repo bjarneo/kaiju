@@ -3819,7 +3819,8 @@ priv fn App.exec_update_choice(mut a: App, choice: str) needs { Host, std.sys.Fs
     }
     if choice == "notes" {
         let url = if !a.update_url.is_empty() && is_trusted_github_url(a.update_url) { a.update_url.clone() } else { "https://github.com/$UPDATE_REPO/releases" }
-        let _ = Sys.launch(pack_argv(["xdg-open", "--", url]).view_of(), a.folder())
+        // `xdg-open` does not accept `--`. The address always starts with `https://`.
+        let _ = Sys.launch(pack_argv(["xdg-open", url]).view_of(), a.folder())
         return
     }
     let exe = self_exe_path()

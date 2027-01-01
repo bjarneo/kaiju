@@ -279,7 +279,7 @@ priv fn pack_plugin_exec(socket: str, plugin: str, dir: str, cmd: str) -> std.by
         "KAIJU_SOCKET=$socket"
         "KAIJU_PLUGIN=$plugin"
         "KAIJU_PLUGIN_DIR=$dir"
-        "--"
+        // `env` has no `--` after a variable. It then looks for a program with this name.
         exe
     ]
     for i in 1..tokens.len() { args.push(tokens[i].clone()) }

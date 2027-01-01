@@ -149,6 +149,20 @@ test "cat3: OSC 133 command output tracking, visible_text, and real Sys.pipe_cmd
     }
 }
 
+test "a program of a plugin pack starts with its variables" {
+    let packed = pack_plugin_exec("/run/w.sock", "tide", "/packs/tide", "sh -c 'echo $$KAIJU_PLUGIN $$KAIJU_PLUGIN_DIR $$KAIJU_SOCKET $$0' hello")
+    let args = std.text.from_utf8_lossy(packed.view_of()).split("\0")
+    provide { std.sys.Host } {
+        let cmd = std.sys.command(args[0])
+        for i in 1..args.len() - 1 { std.sys.arg(mut cmd, args[i]) }
+        try {
+            let out = std.sys.Process.run_status(cmd)?
+            assert out.status is .Code { code: 0 }
+            assert std.text.from_utf8_lossy(out.stdout) == "tide /packs/tide /run/w.sock hello\n"
+        } catch { std.sys.IoError { .. } => assert false }
+    }
+}
+
 // ---- Category 4: Multi-line & Cluster Search, Quote Selection, Word-Whitespace, Step ----
 
 test "cat4: Term.find spans wrapped lines, grapheme clusters, and cluster-adjacent ASCII" {
