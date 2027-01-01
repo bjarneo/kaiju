@@ -54,8 +54,10 @@ pub struct Pane {
     pub used: u64 = 0
     /// The pointer that the program asked for.
     pub shape: str = ""
-    /// Last monotonic timestamp when PTY output arrived (used by agent-monitor/reactive).
+    /// When the program wrote text last.
     pub last_output: f64 = 0.0
+    /// When the user or a script typed in this pane last.
+    pub typed_at: f64 = 0.0
     /// Monotonic timestamp of the latest OSC 133;C command-start marker.
     pub cmd_started: f64 = 0.0
     /// Per-pane shader override (empty means inherit window shader).
@@ -914,6 +916,7 @@ pub fn App.drop_pane(mut a: App, i: u64) needs { Host, std.sys.Fs } {
     a.hover = .None
     a.grip = .None
     a.plugins.badges.retain { b => b.pane_id != id }
+    a.plugins.agent_reports.retain { r => r.pane != id }
     a.emit_event("pane-close", id, t + 1, "", 0, 0)
     a.arrange()
 }
@@ -1003,8 +1006,17 @@ pub fn App.flush(mut a: App, i: u64) needs { Host } {
     }
 }
 
-priv fn App.typed(mut a: App) {
+/// Write to a pane as the user does when they type.
+pub fn App.type_to(mut a: App, i: u64, bytes: [u8]) needs { Host } {
+    a.panes[i].typed_at = Sys.now()
+    a.send_to(i, bytes)
+}
+
+priv fn App.typed(mut a: App) needs { Host } {
     let i = a.at
+    let now = Sys.now()
+    a.panes[i].typed_at = now
+    if a.plugins.broadcast_on { for k in 0..a.panes.len() { if a.tabs[a.tab].order.contains(a.panes[k].id) { a.panes[k].typed_at = now } } }
     if a.panes[i].term.view != 0 { a.panes[i].term.view = 0; a.dirty = true }
     if a.panes[i].select.on { a.panes[i].select.on = false; a.dirty = true }
     a.plugin_note_activity(0.28)
@@ -1029,8 +1041,8 @@ priv fn App.copy_selection_by_target(a: App) needs { Host } {
     }
 }
 
-priv fn App.paste(mut a: App, text: [u8]) needs { Host } {
-    let quoted = a.panes[a.at].term.modes.paste
+/// The bytes of a paste. `quoted` puts the text between the marks of mode 2004, so that a line feed does not run a command.
+pub fn paste_bytes(text: [u8], quoted: bool) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     if quoted { out.push_str("\x1b[200~") }
     let last: u8 = 0
@@ -1040,8 +1052,12 @@ priv fn App.paste(mut a: App, text: [u8]) needs { Host } {
         last = b
     }
     if quoted { out.push_str("\x1b[201~") }
+    out
+}
+
+priv fn App.paste(mut a: App, text: [u8]) needs { Host } {
     a.typed()
-    a.send(out)
+    a.send(paste_bytes(text, a.panes[a.at].term.modes.paste))
 }
 
 priv fn App.pipe_text(mut a: App, cmd: str, text: str) needs { Host } {
@@ -3337,10 +3353,8 @@ pub fn App.pull(mut a: App, i: u64, mut buffer: Vec<u8>) -> u64 needs { Host, st
         if now > top { a.panes[i].term.scroll_view((now - top).to_i64()) }
     }
     if a.panes[i].term.modes.sync && !was { a.panes[i].synced = Sys.now() }
-    if a.plugins.agent_monitor || a.plugins.reactive {
-        a.panes[i].last_output = Sys.now()
-        if a.plugins.reactive { a.plugin_note_activity(std.f32.min(n.to_f32() / 16384.0, 0.35)) }
-    }
+    a.panes[i].last_output = Sys.now()
+    if a.plugins.reactive { a.plugin_note_activity(std.f32.min(n.to_f32() / 16384.0, 0.35)) }
     if !a.panes[i].term.events.is_empty() || !a.panes[i].term.reply.is_empty() { a.answer(i) }
     if a.panes[i].shown { a.dirty = true }
     n
@@ -3976,6 +3990,11 @@ test "the text in the frame of a pane" {
     assert p.sw == l.sw && p.area.w == 481
     let tiny = place_pane(c, cell, l, Area { x: 15, y: 20, w: 3, h: 3 }, 1.0)
     assert tiny.cols == 2 && tiny.rows == 1
+}
+
+test "a paste" {
+    assert std.text.from_utf8_lossy(paste_bytes("a\nb\r\nc\x1b[201~\x03", false)) == "a\rb\rc[201~"
+    assert std.text.from_utf8_lossy(paste_bytes("a\nb\x1b[201~", true)) == "\x1b[200~a\nb[201~\x1b[201~"
 }
 
 test "dropped files become words for the shell" {

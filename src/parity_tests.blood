@@ -741,8 +741,28 @@ test "plugin helpers: agent monitor, reactive proc parsers, session json, osc 13
     assert detect_agent_name(short, "node", "~/Code: amp --continue") == "amp"
     assert detect_agent_name(short, "node", "claude-code") == "claude"
     assert screen_looks_waiting("Allow Edit on src/app.blood? (y/n)")
-    assert screen_looks_waiting("❯ ")
+    assert screen_looks_waiting("Do you want to run this command?\n❯ 1. Yes\n  2. No\n\nEsc to cancel")
+    assert screen_looks_waiting("│ ❯ 1. Yes     │\n│   2. No      │")
+    assert screen_looks_waiting("› 1. Yes, proceed (y)\n  2. No (esc)")
+    assert screen_looks_waiting("? Which framework (Use arrow keys)")
     assert !screen_looks_waiting("Compiling crate kaiju v0.6.2...")
+    // An empty prompt, a text that the user types, and a word such as `allowlist` are not questions.
+    assert !screen_looks_waiting("The work is done.\n\n❯ \n  ? for shortcuts")
+    assert !screen_looks_waiting("❯ fix the 2 tests")
+    assert !screen_looks_waiting("> ")
+    assert !screen_looks_waiting("I added the allowlist and the confirmation page.")
+
+    // What the agent says counts more than the guess
+    assert agent_state(false, "", false, true, "") == "working"
+    assert agent_state(false, "", false, false, "❯ ") == "idle"
+    assert agent_state(false, "", true, true, "") == "waiting"
+    assert agent_state(false, "idle", true, true, "Proceed?") == "idle"
+    assert agent_state(true, "working", false, true, "") == "done"
+    let report = AgentReport { pane: 1, group: 40, state: "waiting", at: 10.0 }
+    assert report_counts(report, 40, 9.0)
+    assert !report_counts(report, 40, 11.0) && !report_counts(report, 41, 9.0)
+    report.state = "idle"
+    assert report_counts(report, 40, 11.0)
 
     // Reactive /proc/stat and /proc/meminfo parsers
     let .Some((tot, idle)) = parse_proc_stat("cpu  100 20 30 800 50 0 0 0\ncpu0 50 10 15 400 25\n") else { assert false; return }

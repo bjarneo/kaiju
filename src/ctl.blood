@@ -16,6 +16,8 @@ Inspection:
   windows                                  List running Kaiju windows
   status                                   Show window state (shader, opacity, layout, socket)
   get-text [--pane=ID] [--all|--lines=N]   Read screen or scrollback text
+  agents                                   List the coding agents and their states
+  plugins                                  List built-in and community plugins
 
 Tabs, panes, and layouts:
   new-tab [--cwd=DIR] [--layout=NAME] [--title=TEXT] [-- CMD...]
@@ -29,8 +31,9 @@ Tabs, panes, and layouts:
   even
 
 Input and actions:
-  send [--pane=ID] [--enter] [--raw] [TEXT...]   Send text (or stdin) to a pane
-  action <NAME>                                  Run any keybinding action
+  send [--pane=ID] [--enter] [--raw|--paste] [TEXT...]   Send text (or stdin) to a pane
+  action <NAME>                                          Run any keybinding action
+  broadcast [on|off|toggle]                              Send your keys to all panes of the tab
 
 Per-window and per-pane appearance (does not overwrite global config unless --all):
   shader [--window|--pane[=ID]|--all] <NAME|none|toggle|next|previous|reset>
@@ -47,9 +50,13 @@ Plugins, sessions, and UI overlays:
   badge [--pane=ID] [--color=#HEX] [TEXT]        Set/clear per-pane corner badge
   shader-var <0..7> <FLOAT>                      Set GLSL uniform iPlugin[0..1] value
   session <save|restore|list|delete> [NAME]      Manage workspace session snapshots
-  agents                                         List active AI coding agent panes
-  broadcast [on|off|toggle]                      Control pane input broadcast mode
-  plugins                                        List built-in and community plugins
+  agent-state [--pane=ID] [--agent=NAME] <working|waiting|idle|done|clear>
+                                                 Tell Kaiju what an agent does, from a hook of the agent
+
+Which pane:
+  1. --pane=ID, or --pane=focused for the pane with the keyboard
+  2. $$KAIJU_PANE, the pane that the command runs in
+  3. The pane with the keyboard
 
 Socket discovery:
   1. --socket=PATH
@@ -68,7 +75,10 @@ pub struct CtlPane {
     pub rows: u64 = 0
     pub title: str = ""
     pub cwd: str = ""
+    /// The program that the first program started, or empty while the first program is in front.
     pub foreground: str = ""
+    /// The first program of the pane, such as the shell.
+    pub program: str = ""
     pub ended: bool = false
     pub status: i32 = -1
     pub bell: bool = false
@@ -164,6 +174,8 @@ priv struct CtlRequest {
     fill: bool = false
     enter: bool = false
     raw: bool = false
+    paste: bool = false
+    agent: str = ""
     direction: str = ""
     cwd: str = ""
     layout: str = ""
@@ -178,6 +190,11 @@ priv struct CtlRequest {
     float_val: f32 = 0.0
     cmd: Vec<str>
     items: Vec<str>
+}
+
+priv fn one_of(list: [str], name: str) -> bool {
+    for item in list { if item == name { return true } }
+    false
 }
 
 pub fn ctl_err(msg: str) -> str { std.json.encode(CtlErr { ok: false, error: msg.clone() }) }
@@ -215,6 +232,8 @@ priv fn decode_request(raw: [u8]) -> Result<CtlRequest, str> {
             fill: cur.bool_or("fill", false)?
             enter: cur.bool_or("enter", false)?
             raw: cur.bool_or("raw", false)?
+            paste: cur.bool_or("paste", false)?
+            agent: cur.str_or("agent", "")?
             direction: cur.str_or("direction", "")?
             cwd: cur.str_or("cwd", "")?
             layout: cur.str_or("layout", "")?
@@ -336,10 +355,8 @@ priv fn App.ctl_run(mut a: App, req: CtlRequest) -> str needs { Host, std.sys.Fs
         "badge" => a.ctl_badge(req),
         "shader-var" => a.ctl_shader_var(req),
         "session" => a.ctl_session(req),
-        "agents" => {
-            a.plugin_scan_agents(Sys.now())
-            std.json.encode(CtlAgents { ok: true, agents: a.plugins.agents.clone() })
-        }
+        "agents" => std.json.encode(CtlAgents { ok: true, agents: a.find_agents(Sys.now()) }),
+        "agent-state" => a.ctl_agent_state(req),
         "broadcast" => {
             match req.value.lower() {
                 "on" | "true" | "1" => { if !a.plugins.broadcast_on { a.toggle_broadcast() } }
@@ -414,6 +431,13 @@ priv fn App.ctl_badge(mut a: App, req: CtlRequest) -> str {
     }
     a.dirty = true
     ctl_ok(pid, a.tab_of_pane(pid), if req.text.is_empty() { "cleared" } else { req.text })
+}
+
+priv fn App.ctl_agent_state(mut a: App, req: CtlRequest) -> str needs { Host } {
+    let i = match a.resolve_pane(req.pane) { .Ok(i) => i, .Err(e) => return ctl_err(e) }
+    if req.value != "clear" && !one_of(AGENT_STATES, req.value) { return ctl_err("There is no agent state `${req.value}`. Use working, waiting, idle, done or clear") }
+    a.report_agent(i, req.agent, req.value)
+    ctl_ok(a.panes[i].id, a.tab_of_pane(a.panes[i].id), req.value)
 }
 
 priv fn App.ctl_shader_var(mut a: App, req: CtlRequest) -> str {
@@ -505,6 +529,7 @@ priv fn App.ctl_ls(a: App) -> str needs { Host } {
             title: p.term.title.clone()
             cwd: a.pane_cwd(i)
             foreground: a.pane_fg(i)
+            program: a.pane_program(i)
             ended: p.ended
             status: p.status
             bell: p.bell
@@ -533,7 +558,8 @@ priv fn App.ctl_new_tab(mut a: App, req: CtlRequest) -> str needs { Host } {
     if !req.layout.is_empty() && req.layout != "none" && a.cfg.preset(req.layout) is .None {
         return ctl_err("There is no layout `${req.layout}`")
     }
-    let folder = if req.cwd.is_empty() { a.folder() } else { expand(a.paths, req.cwd) }
+    let from = a.index(req.pane) ?? a.at
+    let folder = if req.cwd.is_empty() { a.pane_cwd(from) } else { expand(a.paths, req.cwd) }
     match a.open_tab_custom(folder, req.layout, req.title, req.cmd) {
         .Ok((tab_idx, pane_id)) => ctl_ok(pane_id, tab_idx, "$pane_id")
         .Err(msg) => ctl_err(msg)
@@ -618,9 +644,11 @@ priv fn App.ctl_send(mut a: App, req: CtlRequest) -> str needs { Host } {
     let i = match a.resolve_pane(req.pane) { .Ok(i) => i, .Err(e) => return ctl_err(e) }
     if a.panes[i].ended { return ctl_err("Pane ${a.panes[i].id} has ended") }
     let out = std.bytes.Bytes.new()
-    if req.raw { out.push_str(req.text) } else { out.push_bytes(unescape(req.text)) }
+    if req.paste { out = paste_bytes(req.text, a.panes[i].term.modes.paste) }
+    else if req.raw { out.push_str(req.text) }
+    else { out.push_bytes(unescape(req.text)) }
     if req.enter { out.push_byte(13) }
-    a.send_to(i, out)
+    a.type_to(i, out)
     ctl_ok(a.panes[i].id, a.tab_of_pane(a.panes[i].id), "${out.len()}")
 }
 
@@ -808,6 +836,59 @@ priv fn resolve_socket(explicit: str) -> Result<str, str> needs { Sys, std.sys.F
     .Ok(live[live.len() - 1].socket.clone())
 }
 
+/// The commands of `kaiju ctl` and their options. An option with `=` needs a value.
+priv const COMMANDS: [(str, str); 32] = [
+    ("ls", ""), ("windows", ""), ("status", ""), ("get-text", "pane= all lines=")
+    ("new-tab", "cwd= layout= title="), ("split", "pane= direction= dir= cwd="), ("close", "pane= tab="), ("focus", "pane= tab= direction= dir=")
+    ("layout", "fill"), ("resize", "direction= dir="), ("swap", "direction= dir="), ("zoom", ""), ("even", "")
+    ("send", "pane= enter raw paste"), ("action", "")
+    ("shader", "pane window this local all global scope="), ("background", ""), ("opacity", ""), ("title", "pane= title="), ("toast", ""), ("reload", "")
+    ("subscribe", ""), ("picker", "title="), ("status-item", "id= color= fg= bg="), ("badge", "pane= color= fg="), ("shader-var", "")
+    ("session", ""), ("agents", ""), ("agent-state", "pane= agent="), ("broadcast", ""), ("plugins", ""), ("help", "")
+]
+
+/// Other names of an option. The messages do not show them.
+priv const SHORT_OPTIONS: [str; 6] = ["dir=", "fg=", "this", "local", "global", "scope="]
+
+/// The commands that use the pane of the caller when `--pane` is not there.
+priv const OWN_PANE_COMMANDS: [str; 7] = ["get-text", "send", "split", "close", "badge", "new-tab", "agent-state"]
+
+priv fn options_of(op: str) -> Option<str> {
+    for (name, options) in COMMANDS { if name == op { return .Some(options.clone()) } }
+    .None
+}
+
+/// Whether an option needs a value, or none when the command does not have it.
+priv fn option_needs_value(op: str, name: str) -> Option<bool> {
+    for option in (options_of(op) ?? "").split(" ") {
+        if option == name { return .Some(false) }
+        if option == "$name=" { return .Some(true) }
+    }
+    .None
+}
+
+priv fn unknown_option(op: str, name: str) -> str {
+    let known: Vec<str> = []
+    for option in (options_of(op) ?? "").split(" ") { if !option.is_empty() && !one_of(SHORT_OPTIONS, option) { known.push("--${option.replace("=", "")}") } }
+    if known.is_empty() { return "`kaiju ctl $op` has no options, but got `--$name`" }
+    "`kaiju ctl $op` has no option `--$name`. It has ${std.text.join(known, ", ")}"
+}
+
+/// Read the value of `--pane`. Return true for `focused`, the pane with the keyboard.
+priv fn read_pane(v: str, mut req: CtlRequest) -> Result<bool, str> {
+    if v == "focused" { req.pane = 0; return .Ok(true) }
+    req.pane = std.num.parse_u64(v) ?? 0
+    if req.pane == 0 { return .Err("`--pane=$v` must be the ID of a pane, or `focused`") }
+    .Ok(false)
+}
+
+/// The pane that this command runs in, or 0 when it runs outside the window of `socket`.
+priv fn caller_pane(socket: str) -> u64 needs { std.sys.Env } {
+    let own = std.sys.Env.var_non_empty("KAIJU_SOCKET") ?? return 0
+    if !socket.is_empty() && socket != own { return 0 }
+    std.num.parse_u64(std.sys.Env.var_non_empty("KAIJU_PANE") ?? "0") ?? 0
+}
+
 priv fn parse_flag_val(arg: str, args: [str], mut i: u64) -> Result<(str, str), str> {
     let at = arg.find("=") ?? arg.len()
     let key = arg[2..at].clone()
@@ -863,59 +944,68 @@ pub fn ctl_command(args: [str], initial_socket: str) -> Result<str, str> needs {
         return .Ok(out)
     }
 
+    if options_of(op) is .None { return .Err("There is no command `$op`. Run `kaiju ctl --help`") }
     let req = CtlRequest { op: op.clone(), cmd: [], items: [] }
     let pos: Vec<str> = []
+    // `--pane=focused` names the pane with the keyboard, which has the number 0 in a request.
+    let focused = false
     let j: u64 = 0
     while j < sub.len() {
         let a = sub[j].clone()
         j += 1
         if a == "--" {
-            for tail in sub[j..] { req.cmd.push(tail.clone()) }
+            let runs = op == "new-tab" || op == "split"
+            for tail in sub[j..] { if runs { req.cmd.push(tail.clone()) } else { pos.push(tail.clone()) } }
             break
         }
         if a == "-h" || a == "--help" { return .Ok(CTL_HELP.clone()) }
-        if a == "--all" { req.all = true; continue }
-        if a == "--global" { req.all = true; req.scope = "all"; continue }
-        if a == "--window" || a == "--this" || a == "--local" { req.scope = "window"; continue }
-        if a == "--pane" {
-            if op == "shader" {
-                req.scope = "pane"
-                if j < sub.len() {
-                    let pid = std.num.parse_u64(sub[j]) ?? 0
-                    if pid > 0 { req.pane = pid; j += 1 }
-                }
-                continue
-            }
-            let (_, v) = parse_flag_val(a, sub, mut j)?
-            req.pane = std.num.parse_u64(v) ?? return .Err("`--pane=$v` must be a pane id")
+        if !a.starts_with("--") { pos.push(a); continue }
+        let at = a.find("=") ?? a.len()
+        let name = a[2..at].clone()
+        // `shader --pane` is the pane of the caller. `shader --pane=ID` and `shader --pane ID` name a pane.
+        if op == "shader" && name == "pane" {
+            req.scope = "pane"
+            let id = if at < a.len() { a[at + 1..].clone() } else if j < sub.len() && (std.num.parse_u64(sub[j]) ?? 0) > 0 { j += 1; sub[j - 1].clone() } else { "" }
+            if !id.is_empty() { focused = read_pane(id, mut req)? }
             continue
         }
-        if a == "--fill" { req.fill = true; continue }
-        if a == "--enter" { req.enter = true; continue }
-        if a == "--raw" { req.raw = true; continue }
-        if a.starts_with("--") {
-            let (k, v) = parse_flag_val(a, sub, mut j)?
-            match k {
-                "pane" => {
-                    req.pane = std.num.parse_u64(v) ?? return .Err("`--pane=$v` must be a pane id")
-                    if op == "shader" && req.scope.is_empty() { req.scope = "pane" }
-                }
-                "scope" => { req.scope = v }
-                "tab" => { req.tab = std.num.parse_u64(v) ?? return .Err("`--tab=$v` must be a tab number") }
-                "lines" => { req.lines = std.num.parse_u64(v) ?? return .Err("`--lines=$v` must be a number") }
-                "direction" | "dir" => { req.direction = v }
-                "cwd" => { req.cwd = v }
-                "layout" => { req.layout = v }
-                "title" => { req.title = v }
-                "id" => { req.id = v }
-                "color" | "fg" => { req.color = v }
-                "bg" => { req.bg = v }
-                _ => return .Err("Unknown option `--$k` for `kaiju ctl $op`"),
+        let .Some(needs_value) = option_needs_value(op, name) else { return .Err(unknown_option(op, name)) }
+        if !needs_value {
+            if at < a.len() { return .Err("`--$name` does not take a value") }
+            match name {
+                "all" => { req.all = true; if op == "shader" { req.scope = "all" } }
+                "global" => { req.all = true; req.scope = "all" }
+                "window" | "this" | "local" => { req.scope = "window" }
+                "fill" => { req.fill = true }
+                "enter" => { req.enter = true }
+                "raw" => { req.raw = true }
+                "paste" => { req.paste = true }
+                _ => return .Err(unknown_option(op, name))
             }
-        } else {
-            pos.push(a)
+            continue
+        }
+        let v = if at < a.len() { a[at + 1..].clone() } else {
+            if j >= sub.len() { return .Err("`--$name` needs a value") }
+            j += 1
+            sub[j - 1].clone()
+        }
+        match name {
+            "pane" => { focused = read_pane(v, mut req)? }
+            "scope" => { req.scope = v }
+            "tab" => { req.tab = std.num.parse_u64(v) ?? return .Err("`--tab=$v` must be a tab number") }
+            "lines" => { req.lines = std.num.parse_u64(v) ?? return .Err("`--lines=$v` must be a number") }
+            "direction" | "dir" => { req.direction = v }
+            "cwd" => { req.cwd = v }
+            "layout" => { req.layout = v }
+            "title" => { req.title = v }
+            "id" => { req.id = v }
+            "color" | "fg" => { req.color = v }
+            "bg" => { req.bg = v }
+            "agent" => { req.agent = v }
+            _ => return .Err(unknown_option(op, name))
         }
     }
+    if req.pane == 0 && !focused && req.tab == 0 && one_of(OWN_PANE_COMMANDS, op) { req.pane = caller_pane(socket) }
 
     if op == "subscribe" {
         let sock = resolve_socket(socket)?
@@ -941,20 +1031,12 @@ pub fn ctl_command(args: [str], initial_socket: str) -> Result<str, str> needs {
             if pos.is_empty() && req.direction.is_empty() { return .Err("Give a direction: left, right, up, or down") }
             if req.direction.is_empty() { req.direction = pos[0].clone() }
         }
-        "layout" | "action" | "shader" | "background" | "opacity" => {
+        "layout" | "action" | "shader" | "background" | "opacity" | "agent-state" => {
             if pos.is_empty() { return .Err("`kaiju ctl $op` needs a value") }
             req.value = pos[0].clone()
             if op == "shader" {
                 if req.scope.is_empty() && req.all { req.scope = "all" }
-                if req.scope == "pane" && req.pane == 0 {
-                    let env_sock = std.sys.Env.var_non_empty("KAIJU_SOCKET") ?? ""
-                    if socket.is_empty() || (!env_sock.is_empty() && socket == env_sock) {
-                        if std.sys.Env.var_non_empty("KAIJU_PANE") is .Some(ep) {
-                            let pid = std.num.parse_u64(ep) ?? 0
-                            if pid > 0 { req.pane = pid }
-                        }
-                    }
-                }
+                if req.scope == "pane" && !focused && req.pane == 0 { req.pane = caller_pane(socket) }
             }
         }
         "broadcast" => {
@@ -994,11 +1076,16 @@ pub fn ctl_command(args: [str], initial_socket: str) -> Result<str, str> needs {
         "send" => {
             if pos.is_empty() { req.text = read_stdin_all() } else { req.text = std.text.join(pos, " ") }
         }
-        _ => return .Err("There is no ctl command `$op`. Run `kaiju ctl --help`"),
+        _ => return .Err("There is no command `$op`. Run `kaiju ctl --help`"),
     }
 
+    // The hooks of an agent also run outside Kaiju. A failed report must not stop the agent, and it must not reach another window.
+    let report = op == "agent-state"
+    if report && socket.is_empty() && std.sys.Env.var_non_empty("KAIJU_SOCKET") is .None { return .Ok("") }
     let sock = resolve_socket(socket)?
-    let resp = ctl_rpc(sock, std.json.encode(req))?
+    let answer = ctl_rpc(sock, std.json.encode(req))
+    if report && answer is .Err(_) { return .Ok("") }
+    let resp = answer?
     if as_json {
         let ok = try { std.json.Cursor.new(resp).bool_or("ok", false)? } catch { std.json.Bad { .. } => false }
         return if ok { .Ok(resp) } else { .Err(resp) }
@@ -1014,6 +1101,8 @@ priv fn format_human(op: str, resp: str) -> Result<str, str> {
         }
         match op {
             "get-text" => .Ok(c.str_or("text", "")?),
+            // A hook of an agent can add this output to the prompt, so there is none.
+            "agent-state" => .Ok(""),
             "new-tab" | "split" => .Ok("${c.u64_or("pane", 0)?}"),
             "status" => {
                 let s = std.json.decode<CtlStatus>(resp)?
@@ -1032,7 +1121,8 @@ priv fn format_human(op: str, resp: str) -> Result<str, str> {
                         for p in data.panes {
                             if p.id != pid { continue }
                             let pm = if p.active { "*" } else { " " }
-                            let fg = if p.foreground.is_empty() { "" } else { " [${p.foreground}]" }
+                            let front = if p.foreground.is_empty() { p.program.clone() } else { p.foreground.clone() }
+                            let fg = if front.is_empty() { "" } else { " [$front]" }
                             let sh = if p.shader_override { " {shader:${p.shader}}" } else { "" }
                             let st = if p.ended { " (ended:${p.status})" } else { "" }
                             out.push("\n    $pm pane ${p.id}  ${p.cols}x${p.rows}  ${p.cwd}$fg$sh$st")
@@ -1098,4 +1188,35 @@ test "ctl unix socket server and client roundtrip" {
         let _ = Sys.wait(mut ptys, 0)
         Sys.ctl_stop()
     }
+}
+
+test "ctl options" {
+    assert option_needs_value("split", "pane") is .Some(true)
+    assert option_needs_value("send", "paste") is .Some(false)
+    assert option_needs_value("zoom", "pane") is .None
+    assert unknown_option("send", "x") == "`kaiju ctl send` has no option `--x`. It has --pane, --enter, --raw, --paste"
+    assert unknown_option("zoom", "pane") == "`kaiju ctl zoom` has no options, but got `--pane`"
+    assert unknown_option("resize", "pane") == "`kaiju ctl resize` has no option `--pane`. It has --direction"
+    for op in OWN_PANE_COMMANDS { assert options_of(op) is .Some(_) }
+    // The help shows each command, and each option except the short forms.
+    for (name, options) in COMMANDS {
+        if name != "help" { assert has_line_with(CTL_HELP, "  $name") }
+        for option in options.split(" ") {
+            if option.is_empty() || one_of(SHORT_OPTIONS, option) || name == "focus" && option == "direction=" || name == "title" && option == "title=" { continue }
+            assert CTL_HELP.contains("--${option.replace("=", "")}")
+        }
+    }
+}
+
+priv fn has_line_with(text: str, start: str) -> bool {
+    for line in text.split("\n") { if line == start || line.starts_with("$start ") { return true } }
+    false
+}
+
+test "ctl reads the pane" {
+    let req = CtlRequest { op: "send", pane: 7, cmd: [], items: [] }
+    assert read_pane("focused", mut req) is .Ok(true) && req.pane == 0
+    assert read_pane("3", mut req) is .Ok(false) && req.pane == 3
+    assert read_pane("x", mut req) is .Err(_)
+    assert read_pane("0", mut req) is .Err(_)
 }

@@ -120,8 +120,8 @@ Kaiju finds the panes with a coding agent, and it shows the state of each one. T
 |---|---|
 | `working` | The agent writes text |
 | `waiting` | The agent asks a question, or the bell rang |
-| `idle` | The agent has no output for 3 seconds |
-| `done` | The agent ended |
+| `idle` | The agent has no output for 3 seconds, and it does not ask a question |
+| `done` | The agent ended, or it reported the end of its work |
 
 Press `ctrl+shift+alt+a` to go to the next agent that waits. Press `ctrl+shift+a` for the menu of all agents. If an agent waits in a pane without focus, Kaiju sends a notification.
 
@@ -134,7 +134,37 @@ idle-seconds = 3
 notify = true
 ```
 
-`kaiju ctl agents` prints the list, and `kaiju ctl --json agents` prints it as JSON.
+`kaiju ctl agents` prints the list, and `kaiju ctl --json agents` prints it as JSON. These commands work also when the plugin is off.
+
+### Let the agent report its state
+
+Kaiju guesses the state from the text on the screen. An agent with hooks can tell Kaiju the exact state:
+
+```sh
+kaiju ctl agent-state working    # or waiting, idle or done
+kaiju ctl agent-state clear      # remove the report, and guess again
+```
+
+The command reports for the pane that it runs in. For Claude Code, add these hooks to `~/.claude/settings.json`:
+
+```json
+{
+  "hooks": {
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "kaiju ctl agent-state working || true" }] }],
+    "PostToolUse": [{ "hooks": [{ "type": "command", "command": "kaiju ctl agent-state working || true" }] }],
+    "Notification": [{ "matcher": "permission_prompt|elicitation_dialog", "hooks": [{ "type": "command", "command": "kaiju ctl agent-state waiting || true" }] }],
+    "Stop": [{ "hooks": [{ "type": "command", "command": "kaiju ctl agent-state done || true" }] }],
+    "Interrupt": [{ "hooks": [{ "type": "command", "command": "kaiju ctl agent-state idle || true" }] }],
+    "SessionEnd": [{ "hooks": [{ "type": "command", "command": "kaiju ctl agent-state clear || true" }] }]
+  }
+}
+```
+
+- The command prints nothing. Outside Kaiju it does nothing, and its exit code is 0.
+- `|| true` protects the prompt when an older Kaiju does not know the command. Claude Code stops a prompt when a hook ends with the exit code 2.
+- `working`, `waiting` and `done` end when you type in the pane. Kaiju then guesses until the next report. `idle` stays until the next report.
+- A report ends when the agent ends.
+- To report for an agent that Kaiju does not know, add its name: `kaiju ctl agent-state --agent=mybot working`.
 
 ## `reactive`
 

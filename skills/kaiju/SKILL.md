@@ -27,18 +27,19 @@ kaiju ctl --socket=/run/user/1000/kaiju/kaiju-12345.sock --json ls
 
 - `--json` gives the answer as JSON. Use it when you parse the answer.
 - The exit code is 0, or 2 with a message when the command fails.
+- Without `--pane`, the commands `get-text`, `send`, `split`, `close`, `badge`, `new-tab` and `agent-state` use the pane that they run in, `$KAIJU_PANE`. `--pane=focused` is the pane with the keyboard.
 
 ## Read
 
 ```sh
 kaiju ctl --json status                   # shader, opacity, layout, tab, pane, title
-kaiju ctl --json ls                       # all tabs and panes: id, cwd, title, foreground, cols, rows, ended, status
+kaiju ctl --json ls                       # all tabs and panes: id, cwd, title, program, foreground, cols, rows, ended, status
 kaiju ctl get-text --pane=2               # the screen of pane 2
 kaiju ctl get-text --pane=2 --lines=80    # the last 80 lines
 kaiju ctl get-text --pane=2 --all         # the screen and the scrollback
 ```
 
-`foreground` is empty while the first program of the pane is in front. For a shell, this means that the shell waits for a command.
+`program` is the first program of the pane, such as the shell. `foreground` is the program that the shell started. It is empty while the shell waits for a command.
 
 ## Tabs and panes
 
@@ -66,6 +67,7 @@ kaiju ctl send --pane=2 --enter "make test"      # type the text and press Enter
 kaiju ctl send --pane=2 '\x03'                   # ctrl+c
 kaiju ctl send --pane=2 --raw 'literal \n text'  # do not change \n, \r, \t and \xNN
 printf 'echo hi\n' | kaiju ctl send --pane=2     # read standard input
+kaiju ctl send --pane=2 --paste --enter < prompt.md   # a text with 2 or more lines, as one paste
 kaiju ctl action fullscreen                      # run an action of the settings
 ```
 
@@ -139,11 +141,13 @@ kaiju ctl session restore NAME    # add the tabs of the session to the window
 kaiju ctl session list
 kaiju ctl session delete NAME
 kaiju ctl broadcast               # print on or off
-kaiju ctl --json agents           # the coding agents in the panes: pane, agent, status, cwd, summary
+kaiju ctl --json agents           # the coding agents in the panes: pane, agent, status, cwd, summary, reported
+kaiju ctl agent-state waiting     # tell Kaiju your own state: working, waiting, idle, done or clear
 ```
 
 - `session restore` starts a shell in each pane. It does not start the old programs again.
-- `agents` needs the plugin `agent-monitor`. The states are `working`, `waiting`, `idle` and `done`.
+- The states of an agent are `working`, `waiting`, `idle` and `done`. `reported` is true when the agent gave the state itself with `agent-state`. If not, Kaiju guessed the state from the screen.
+- The plugin `agent-monitor` shows these states in the window. To connect the hooks of Claude Code to `agent-state`, see https://github.com/bjarneo/kaiju/blob/main/docs/plugins.md#let-the-agent-report-its-state.
 
 ## Plugins
 
@@ -211,7 +215,7 @@ Send one JSON object and a line feed. The answer is one JSON object with `"ok": 
 printf '{"op":"split","direction":"right"}\n' | socat - UNIX-CONNECT:"$KAIJU_SOCKET"
 ```
 
-`op` is the name of the command. The other fields are `pane`, `tab`, `lines`, `all`, `fill`, `enter`, `raw`, `direction`, `cwd`, `layout`, `title`, `value`, `text`, `id`, `color`, `bg`, `index`, `float_val`, `cmd` and `items`.
+`op` is the name of the command. The other fields are `pane`, `tab`, `lines`, `all`, `fill`, `enter`, `raw`, `paste`, `agent`, `direction`, `cwd`, `layout`, `title`, `value`, `text`, `id`, `color`, `bg`, `index`, `float_val`, `cmd` and `items`. `pane` 0 is the pane with the keyboard.
 
 ## Rules
 

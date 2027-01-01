@@ -368,6 +368,18 @@ pub struct AgentInfo {
     pub cwd: str = ""
     pub title: str = ""
     pub summary: str = ""
+    /// The agent reported this state with `kaiju ctl agent-state`. If not, Kaiju guessed it from the screen.
+    pub reported: bool = false
+}
+
+/// The state that an agent reported with `kaiju ctl agent-state`.
+pub struct AgentReport {
+    pub pane: u64
+    /// The process group that had the keyboard of the pane. The report ends when another group has it.
+    pub group: i32
+    pub agent: str = ""
+    pub state: str
+    pub at: f64 = 0.0
 }
 
 @derive(std.Json)
@@ -483,6 +495,7 @@ pub struct PluginState {
     // Agent monitor state
     pub agents: Vec<AgentInfo>
     pub agent_notified: Vec<u64>
+    pub agent_reports: Vec<AgentReport>
     pub last_agent_scan: f64 = 0.0
     // Reactive shader state
     pub reactive_state: ReactiveState = ReactiveState {}
@@ -500,7 +513,7 @@ pub struct PluginState {
 
 pub fn PluginState.new() -> PluginState {
     PluginState {
-        agents: [], agent_notified: [], pills: [], badges: [], palette_kinds: [], started_daemons: []
+        agents: [], agent_notified: [], agent_reports: [], pills: [], badges: [], palette_kinds: [], started_daemons: []
     }
 }
 
@@ -629,16 +642,50 @@ pub fn detect_agent_name(names: [str], fg: str, title: str) -> str {
     ""
 }
 
-pub fn screen_looks_waiting(tail: str) -> bool {
-    let lo = tail.lower()
-    if lo.contains("(y/n)") || lo.contains("[y/n]") || lo.contains("allow") || lo.contains("approve") || lo.contains("proceed?") || lo.contains("continue?") || lo.contains("waiting for") || lo.contains("press enter") || lo.contains("confirm") {
-        return true
-    }
-    for raw in tail.split("\n") {
-        let t = raw.trim()
-        if t.ends_with("?") || t == ">" || t == "❯" || t.starts_with("❯ ") || t.starts_with("? ") { return true }
+/// Whether a row is the selected line of a menu, such as `❯ 1. Yes`.
+priv fn is_menu_row(row: str) -> bool {
+    for mark in ["❯", "›", ">"] {
+        if !row.starts_with(mark) { continue }
+        let rest = row[mark.len()..].trim()
+        let n: u64 = 0
+        while n < rest.len() && rest.byte(n) >= '0' && rest.byte(n) <= '9' { n += 1 }
+        return n > 0 && n < rest.len() && (rest.byte(n) == '.' || rest.byte(n) == ')')
     }
     false
+}
+
+/// Guess from the last rows of an agent if it asks the user for an answer. An empty prompt is not a question.
+pub fn screen_looks_waiting(tail: str) -> bool {
+    let lo = tail.lower()
+    for ask in ["(y/n)", "[y/n]", "proceed?", "continue?", "waiting for", "press enter"] { if lo.contains(ask) { return true } }
+    for ask in ["allow", "approve", "confirm"] { if has_word(lo, ask) { return true } }
+    for raw in tail.split("\n") {
+        let row = raw.trim()
+        // An older menu has a frame around it.
+        if row.starts_with("│") { row = row["│".len()..].trim() }
+        if row.ends_with("│") { row = row[..row.len() - "│".len()].trim() }
+        if row.ends_with("?") || is_menu_row(row) { return true }
+        if row.starts_with("? ") && !row.starts_with("? for ") { return true }
+    }
+    false
+}
+
+pub const AGENT_STATES: [str; 4] = ["working", "waiting", "idle", "done"]
+
+/// Whether a report still counts. Input from the user answers a question and can stop the work,
+/// so after it only `idle` stays.
+pub fn report_counts(r: AgentReport, group: i32, typed_at: f64) -> bool {
+    r.group == group && (r.state == "idle" || typed_at <= r.at)
+}
+
+/// The state of an agent. What the agent says counts more than the bell, the output and the screen.
+priv fn agent_state(ended: bool, report: str, bell: bool, busy: bool, tail: str) -> str {
+    if ended { "done" }
+    else if !report.is_empty() { report.clone() }
+    else if bell { "waiting" }
+    else if busy { "working" }
+    else if screen_looks_waiting(tail) { "waiting" }
+    else { "idle" }
 }
 
 // ---- App Integration Methods ----
@@ -902,61 +949,76 @@ pub fn App.plugin_update_context(mut a: App, now: f64) needs { Host } {
 
 // ---- Plugin 3: AI Coding Agent Monitor ----
 
+/// The name of the first program of a pane, such as the shell.
+pub fn App.pane_program(a: App, i: u64) -> str needs { Host } {
+    if a.panes[i].ended { return "" }
+    let to: Vec<u8> = Vec.filled(256, 0u8)
+    let n = Sys.process_name(a.panes[i].child, mut to)
+    std.text.from_utf8_lossy(to[..n])
+}
+
+/// Take the report of an agent about itself. The state `clear` removes the last report.
+pub fn App.report_agent(mut a: App, i: u64, agent: str, state: str) needs { Host } {
+    let pane = a.panes[i].id
+    a.plugins.agent_reports.retain { r => r.pane != pane }
+    if state != "clear" {
+        a.plugins.agent_reports.push(AgentReport { pane, group: Sys.front_group(a.panes[i].pty), agent: agent.clone(), state: state.clone(), at: Sys.now() })
+    }
+    a.plugin_scan_agents(Sys.now())
+}
+
+/// The coding agent of a pane and its state, or none.
+pub fn App.agent_in(a: App, i: u64, names: [str], idle_sec: f64, now: f64) -> Option<AgentInfo> needs { Host } {
+    let pid = a.panes[i].id
+    let title = a.panes[i].term.title.clone()
+    let front = a.pane_fg(i)
+    if front.is_empty() { front = a.pane_program(i) }
+    let agent = detect_agent_name(names, front, title)
+    let report = ""
+    for r in a.plugins.agent_reports {
+        if r.pane != pid || !report_counts(r, Sys.front_group(a.panes[i].pty), a.panes[i].typed_at) { continue }
+        report = r.state.clone()
+        if !r.agent.is_empty() { agent = r.agent.clone() } else if agent.is_empty() { agent = front.clone() }
+    }
+    if agent.is_empty() { return .None }
+    let tail = a.panes[i].term.last_text(6)
+    let summary = ""
+    for raw in tail.split("\n") {
+        let t = raw.trim()
+        if !t.is_empty() { summary = t.clone() }
+    }
+    let status = agent_state(a.panes[i].ended, report, a.panes[i].bell, now - a.panes[i].last_output < idle_sec, tail)
+    .Some(AgentInfo { pane: pid, tab: a.tab_of_pane(pid), agent, status, cwd: a.pane_cwd(i), title, summary, reported: !report.is_empty() && !a.panes[i].ended })
+}
+
+pub fn App.find_agents(a: App, now: f64) -> Vec<AgentInfo> needs { Host } {
+    let names = default_agent_names(a.cfg)
+    let idle_sec = std.num.parse_f64(a.cfg.plugin_opt("agent-monitor", "idle-seconds", "3.0")) ?? 3.0
+    let out: Vec<AgentInfo> = []
+    for i in 0..a.panes.len() { if a.agent_in(i, names, idle_sec, now) is .Some(info) { out.push(info.clone()) } }
+    out
+}
+
 pub fn App.plugin_scan_agents(mut a: App, now: f64) needs { Host } {
     if !a.plugins.agent_monitor { return }
     a.plugins.last_agent_scan = now
-    let names = default_agent_names(a.cfg)
-    let idle_sec = (std.num.parse_f64(a.cfg.plugin_opt("agent-monitor", "idle-seconds", "3.0")) ?? 3.0)
     let notify_on = a.cfg.plugin_opt_bool("agent-monitor", "notify", true)
-    let next: Vec<AgentInfo> = []
-    let changed = false
-    for i in 0..a.panes.len() {
-        let pid = a.panes[i].id
-        let p_ended = a.panes[i].ended
-        let p_bell = a.panes[i].bell
-        let p_last = a.panes[i].last_output
-        let title = a.panes[i].term.title.clone()
-        let fg = a.pane_fg(i)
-        let agent = detect_agent_name(names, fg, title)
-        if agent.is_empty() { continue }
-        let tab_idx = a.tab_of_pane(pid)
-        let cwd = a.pane_cwd(i)
-        let tail = a.panes[i].term.last_text(6)
-        let summary = ""
-        for raw in tail.split("\n") {
-            let t = raw.trim()
-            if !t.is_empty() { summary = t.clone() }
+    let next = a.find_agents(now)
+    for info in next {
+        if info.status != "waiting" { let pane = info.pane; a.plugins.agent_notified.retain { x => x != pane }; continue }
+        if a.plugins.agent_notified.contains(info.pane) { continue }
+        a.plugins.agent_notified.push(info.pane)
+        let Some(i) = a.index(info.pane) else { continue }
+        if notify_on && (!a.focus || i != a.at) {
+            a.spawn_notification(i, NotifyReq {
+                title: "Kaiju AI: ${info.agent} waiting"
+                body: if info.summary.is_empty() { "Pane ${info.pane} (tab ${info.tab}) needs input" } else { info.summary.clone() }
+                occasion: 0, buttons: []
+            })
         }
-        let status = if p_ended {
-            "done"
-        } else if p_bell {
-            "waiting"
-        } else if now - p_last < idle_sec {
-            "working"
-        } else if screen_looks_waiting(tail) {
-            "waiting"
-        } else {
-            "idle"
-        }
-        if status == "waiting" {
-            let already_notified = a.plugins.agent_notified.contains(pid)
-            if !already_notified {
-                a.plugins.agent_notified.push(pid)
-                if notify_on && (!a.focus || i != a.at) {
-                    a.spawn_notification(i, NotifyReq {
-                        title: "Kaiju AI: $agent waiting"
-                        body: if summary.is_empty() { "Pane $pid (tab $tab_idx) needs input" } else { summary.clone() }
-                        occasion: 0, buttons: []
-                    })
-                }
-            }
-        } else {
-            a.plugins.agent_notified.retain { x => x != pid }
-        }
-        next.push(AgentInfo { pane: pid, tab: tab_idx, agent, status, cwd, title, summary })
     }
-    if next.len() != a.plugins.agents.len() { changed = true }
-    else {
+    let changed = next.len() != a.plugins.agents.len()
+    if !changed {
         for k in 0..next.len() {
             if next[k].pane != a.plugins.agents[k].pane || next[k].status != a.plugins.agents[k].status { changed = true; break }
         }

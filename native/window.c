@@ -893,6 +893,9 @@ static void on_signal(int fd, void *data) {
 }
 
 void kj_start(void) {
+    // These name the window that started this one.
+    unsetenv("KAIJU_SOCKET");
+    unsetenv("KAIJU_PANE");
     sigset_t set;
     sigemptyset(&set);
     sigaddset(&set, SIGCHLD); sigaddset(&set, SIGUSR1); sigaddset(&set, SIGUSR2); sigaddset(&set, SIGHUP);

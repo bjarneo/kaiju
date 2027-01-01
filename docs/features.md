@@ -57,7 +57,7 @@ All plugins are off at the start. Turn one on with `kaiju plugin enable NAME`.
 - **`workspace`.** Save the tabs, folders and layouts as a session, and open the session later. It also lists your projects.
 - **`broadcast`.** Type in all panes of a tab at the same time. Press `ctrl+shift+i`.
 - **`context`.** The window changes when you work on a production server, as root or over SSH.
-- **`agent-monitor`.** Shows the coding agents that work and the agents that wait for you. A key goes to the next agent that waits.
+- **`agent-monitor`.** Shows the coding agents that work and the agents that wait for you. A key goes to the next agent that waits. An agent with hooks can report its exact state.
 - **`reactive`.** The shader reacts to the load of the computer and to your typing.
 - **Packs.** A plugin pack is a folder with shaders, layouts, themes, commands, keys and scripts.
 

@@ -14,7 +14,7 @@ kaiju ctl get-text --pane=$pane --lines=5
 - `kaiju shader matrix` changes the settings file, so all windows follow.
 - `kaiju shader --window matrix` (or `kaiju ctl shader matrix`) changes one window, and `--pane` (or `--pane=ID`) changes one split pane.
 - `--json` gives the answer as JSON.
-- The exit code is 0, or 2 with a message when the command fails.
+- The exit code is 0, or 2 with a message when the command fails. An option that the command does not have is an error.
 
 ## Which window
 
@@ -26,17 +26,27 @@ kaiju ctl get-text --pane=$pane --lines=5
 
 `kaiju ctl windows` lists the windows. To choose the socket yourself, start Kaiju with `--socket=PATH`. Only your user can open the socket.
 
+## Which pane
+
+A command with `--pane=ID` uses this pane. Without `--pane`, these commands use the pane that they run in: `get-text`, `send`, `split`, `close`, `badge`, `new-tab`, `agent-state` and `shader --pane`. Kaiju writes the ID of this pane to `$KAIJU_PANE`.
+
+- `--pane=focused` is the pane with the keyboard. A command that does not run in a pane also uses it.
+- `focus`, `layout`, `resize`, `swap`, `zoom`, `even` and `broadcast` change the tab in front.
+- `title` without `--pane` sets the title of the window.
+
 ## Read
 
 | Command | Effect |
 |---|---|
-| `kaiju ctl ls` | List the tabs and panes, with the size, the folder and the program |
+| `kaiju ctl ls` | List the tabs and panes, with the size, the folder and the program in front |
 | `kaiju ctl status` | Show the shader, background, opacity, layout, tab, pane and title |
 | `kaiju ctl windows` | List the open windows |
 | `kaiju ctl get-text [--pane=ID] [--lines=N]` | Print the screen, or the last lines |
 | `kaiju ctl get-text --all` | Print the screen and the scrollback |
-| `kaiju ctl agents` | List the coding agents. The plugin `agent-monitor` must be on |
+| `kaiju ctl agents` | List the coding agents and their states |
 | `kaiju ctl plugins` | List the plugins |
+
+In the JSON of `ls`, `program` is the first program of the pane, such as the shell. `foreground` is the program that the shell started. It is empty while the shell waits for a command.
 
 ## Tabs and panes
 
@@ -61,6 +71,7 @@ kaiju ctl get-text --pane=$pane --lines=5
 |---|---|
 | `kaiju ctl send [--pane=ID] [--enter] [TEXT...]` | Send text to a pane. Without text, the command reads standard input |
 | `kaiju ctl send --raw TEXT` | Send the text without a change to `\n`, `\t` or `\x03` |
+| `kaiju ctl send --paste TEXT` | Send the text as a paste, without a change. Add `--enter` to press Enter after it |
 | `kaiju ctl action NAME` | Run an action from [Keys](keys.md) |
 | `kaiju ctl broadcast [on\|off\|toggle]` | Send your keys to all panes of the tab |
 
@@ -69,6 +80,14 @@ To stop a program, send `ctrl+c`:
 ```sh
 kaiju ctl send --pane=2 '\x03'
 ```
+
+Use `--paste` for a text with 2 or more lines. A program such as an editor or a coding agent then gets one text, and the end of a line does not send it:
+
+```sh
+kaiju ctl send --pane=2 --paste --enter < prompt.md
+```
+
+To tell Kaiju the state of a coding agent, run `kaiju ctl agent-state` in a hook of the agent. See [Let the agent report its state](plugins.md#let-the-agent-report-its-state).
 
 ## Look
 
@@ -142,7 +161,7 @@ A program can also use the socket without `kaiju ctl`. Send one JSON object and 
 printf '{"op":"status"}\n' | socat - UNIX-CONNECT:"$KAIJU_SOCKET"
 ```
 
-`op` has the name of the command. The other fields are `pane`, `tab`, `lines`, `all`, `fill`, `enter`, `raw`, `direction`, `cwd`, `layout`, `title`, `value`, `text`, `id`, `color`, `bg`, `index`, `float_val`, `cmd` and `items`.
+`op` has the name of the command. The other fields are `pane`, `tab`, `lines`, `all`, `fill`, `enter`, `raw`, `paste`, `agent`, `direction`, `cwd`, `layout`, `title`, `value`, `text`, `id`, `color`, `bg`, `index`, `float_val`, `cmd` and `items`. `pane` 0 is the pane with the keyboard.
 
 ## A script in Blood
 

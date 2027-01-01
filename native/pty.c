@@ -527,17 +527,28 @@ void kj_close_pty(int32_t fd) {
 
 void kj_hangup(int32_t child) { if (child > 0) kill(child, SIGHUP); }
 
-size_t kj_foreground(int32_t fd, int32_t child, uint8_t *to, size_t room) {
-    pid_t group = tcgetpgrp(fd);
-    if (group <= 0 || group == child) return 0;
+// The name of a process, as the kernel has it.
+size_t kj_process_name(int32_t pid, uint8_t *to, size_t room) {
+    if (pid <= 0) return 0;
     char path[64];
-    snprintf(path, sizeof path, "/proc/%d/comm", group);
+    snprintf(path, sizeof path, "/proc/%d/comm", pid);
     int f = open(path, O_RDONLY | O_CLOEXEC);
     if (f < 0) return 0;
     ssize_t n = read(f, to, room);
     close(f);
     while (n > 0 && (to[n - 1] == '\n' || to[n - 1] == '\0')) n--;
     return n > 0 ? (size_t)n : 0;
+}
+
+// The process group that reads the keys of a terminal, or 0.
+int32_t kj_front_group(int32_t fd) {
+    pid_t group = tcgetpgrp(fd);
+    return group > 0 ? group : 0;
+}
+
+size_t kj_foreground(int32_t fd, int32_t child, uint8_t *to, size_t room) {
+    int32_t group = kj_front_group(fd);
+    return group == child ? 0 : kj_process_name(group, to, room);
 }
 
 size_t kj_folder(int32_t fd, int32_t child, uint8_t *to, size_t room) {
@@ -547,6 +558,13 @@ size_t kj_folder(int32_t fd, int32_t child, uint8_t *to, size_t room) {
     ssize_t n = readlink(path, (char *)to, room);
     if (n < 0 && child > 0) { snprintf(path, sizeof path, "/proc/%d/cwd", child); n = readlink(path, (char *)to, room); }
     return n > 0 ? n : 0;
+}
+
+// A program that the window starts outside a pane gets the socket of this window, and no pane.
+static void set_window_env(void) {
+    const char *sock = kj_ctl_path();
+    if (sock) setenv("KAIJU_SOCKET", sock, 1); else unsetenv("KAIJU_SOCKET");
+    unsetenv("KAIJU_PANE");
 }
 
 bool kj_launch(const uint8_t *args, size_t len, const uint8_t *cwd, size_t cwd_len) {
@@ -567,6 +585,7 @@ bool kj_launch(const uint8_t *args, size_t len, const uint8_t *cwd, size_t cwd_l
         int null = open("/dev/null", O_RDWR);
         dup2(null, 0); dup2(null, 1); dup2(null, 2);
         if (dir[0] && chdir(dir)) {}
+        set_window_env();
         execvp(argv[0], argv);
         _exit(127);
     }
@@ -601,6 +620,7 @@ bool kj_pipe_cmd(const uint8_t *args, size_t len, const uint8_t *cwd, size_t cwd
             if (null >= 0) { dup2(null, 1); dup2(null, 2); if (null > 2) close(null); }
             signal(SIGPIPE, SIG_DFL);
             if (dir[0] && chdir(dir)) {}
+            set_window_env();
             execvp(argv[0], argv);
             _exit(127);
         }
@@ -702,6 +722,7 @@ bool kj_notify_spawn(uint32_t win, uint32_t id, const uint8_t *args, size_t len)
         close(p[1]);
         sigset_t none; sigemptyset(&none); sigprocmask(SIG_SETMASK, &none, NULL);
         signal(SIGPIPE, SIG_DFL);
+        set_window_env();
         execvp(argv[0], argv);
         _exit(127);
     }

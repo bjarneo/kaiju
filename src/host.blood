@@ -170,6 +170,8 @@ pub shareable extern service Sys {
     fn gl_version() -> i32 = "kj_gl_version"
     fn now() -> f64 = "kj_now"
     fn foreground(fd: i32, child: i32, mut to: [u8]) -> u64 = "kj_foreground"
+    fn front_group(fd: i32) -> i32 = "kj_front_group"
+    fn process_name(pid: i32, mut to: [u8]) -> u64 = "kj_process_name"
     fn picture(path: [u8], tag: u32) = "kj_picture"
     fn picture_texture(texture: u32, w: u32, h: u32) = "kj_picture_texture"
     fn png(data: [u8], mut w: u32, mut h: u32) -> bool = "kj_png"
