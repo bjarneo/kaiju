@@ -481,6 +481,7 @@ pub fn Term.tab(mut t: Term, n: u64) {
         while t.cur.x < stop && !t.tabs[t.cur.x] { t.cur.x += 1 }
         n -= 1
     }
+    t.cur.wrap = false
 }
 
 pub fn Term.back_tab(mut t: Term, n: u64) {
@@ -543,6 +544,7 @@ priv fn Term.shift_box(mut t: Term, top: u64, bottom: u64, n: u64, up: bool) {
                 let dbase = dw * t.cols
                 let sbase = sw * t.cols
                 for x in t.left..t.right + 1 { t.grid.cells[dbase + x] = t.grid.cells[sbase + x] }
+                if (t.grid.info[from].flags & HAS_COMPLEX) != 0 { t.grid.info[slot].flags |= HAS_COMPLEX }
             }
             t.grid.touch(slot)
         } else {
@@ -754,7 +756,7 @@ priv fn Term.attach(mut t: Term, cp: u32) -> bool {
         if x + 1 <= t.edge_right() && !t.cur.wrap {
             t.split(slot, x + 1, x + 2)
             t.grid.cells[at] = t.grid.cells[at] | WIDE
-            t.grid.cells[at + 1] = (c & (std.u64.MAX ^ CP_MASK)) | TAIL
+            t.grid.cells[at + 1] = (c & (std.u64.MAX ^ CP_MASK ^ CLUSTER)) | TAIL
             if x + 1 == t.edge_right() { t.cur.x = x + 1; t.cur.wrap = true } else { t.cur.x = x + 2 }
         }
     }
@@ -786,7 +788,17 @@ pub fn Term.print(mut t: Term, cp: u32) {
         if t.before() is .Some((bslot, bx)) {
             let c = t.grid.cell(bslot, bx)
             if class & W_MODIFIER != 0 {
-                if c & CLUSTER != 0 || width_class(cell_cp(c)) & W_EMOJI != 0 { let _ = t.attach(cp); return }
+                let is_emoji_cluster = if c & CLUSTER != 0 {
+                    let cid = c & CP_MASK
+                    if cid < t.clusters.list.len() {
+                        let first_cp: u32 = 0
+                        for ch in t.clusters.list[cid].chars() { first_cp = ch + 0; break }
+                        (width_class(first_cp) & W_EMOJI) != 0
+                    } else { false }
+                } else {
+                    (width_class(cell_cp(c)) & W_EMOJI) != 0
+                }
+                if is_emoji_cluster { let _ = t.attach(cp); return }
             } else if class & W_REGIONAL != 0 {
                 if c & CLUSTER == 0 && width_class(cell_cp(c)) & W_REGIONAL != 0 { let _ = t.attach(cp); return }
             } else if c & CLUSTER != 0 && t.clusters.list[c & CP_MASK].ends_with("\u{200d}") {
@@ -865,7 +877,9 @@ pub fn Term.erase_cells(mut t: Term, y: u64, from: u64, to: u64, keep: bool) {
         if fill_to > from { t.grid.fill(slot, from, fill_to, t.blank) }
         if t.blank == 0 && to == t.cols { t.grid.info[slot].used = from.to_u16() }
     }
-    if to == t.cols { t.grid.info[slot].flags &= PROMPT | OUTPUT | OUTPUT_END }
+    if to == t.cols {
+        t.grid.info[slot].flags &= if from == 0 { PROMPT | OUTPUT | OUTPUT_END } else { PROMPT | OUTPUT | OUTPUT_END | HAS_COMPLEX }
+    }
 }
 
 pub fn Term.erase_line(mut t: Term, how: u32, keep: bool) {
@@ -1002,6 +1016,8 @@ pub fn Term.soft_reset(mut t: Term) {
     t.cur = Cursor { x: t.cur.x, y: t.cur.y }
     t.saved = Cursor {}
     t.blank = 0
+    t.single_shift = 0
+    t.last = 0
     t.kitty = Kitty {}
     t.reset_margins()
 }

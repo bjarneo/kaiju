@@ -14,7 +14,7 @@ pub struct Glyph { pub x: i32 = 0, pub y: i32 = 0, pub w: u32 = 0, pub h: u32 = 
 
 /// One glyph of a shaped text: its number in `Fonts.list`, and its place in pixels from the first cell.
 @derive(Copy)
-pub struct Placed { pub glyph: u32, pub x: i32 }
+pub struct Placed { pub glyph: u32, pub x: i32, pub y: i32 = 0 }
 
 /// A texture that fills in rows, from the top to the bottom.
 priv struct Atlas { texture: u32 = 0, x: u64 = 0, y: u64 = 0, tall: u64 = 0 }
@@ -276,20 +276,36 @@ pub fn Fonts.shape(mut f: Fonts, style: u64, text: str, cells: u64) -> Vec<Place
     for ch in text.chars() { points.push(ch + 0) }
     let out: Vec<Placed> = []
     if !points.is_empty() {
-        let color = points[0] >= 0x80 && (width_class(points[0]) & (W_EMOJI | W_REGIONAL) != 0) && (cells == 2 || points.len() > 1)
-        let found = Sys.find(style.to_u32(), points[0], color)
+        let has_vs15 = false
+        let has_vs16 = false
+        let has_keycap = false
+        let has_zwj = false
+        for cp in points {
+            if cp == 0xfe0e { has_vs15 = true }
+            else if cp == 0xfe0f { has_vs16 = true }
+            else if cp == 0x20e3 { has_keycap = true }
+            else if cp == 0x200d { has_zwj = true }
+        }
+        let color = if has_vs15 { false }
+            else if has_vs16 || has_keycap { true }
+            else { points[0] >= 0x80 && (width_class(points[0]) & (W_EMOJI | W_REGIONAL) != 0) && (cells == 2 || points.len() > 1 || has_zwj) }
+        let lookup_cp = if has_keycap { 0x20e3u32 } else { points[0] }
+        let found = Sys.find(style.to_u32(), lookup_cp, color)
         let font = (found >> 32).to_u32()
-        let glyphs: Vec<u32> = Vec.filled(points.len() * 2 + 8, 0u32)
-        let clusters: Vec<u32> = Vec.filled(points.len() * 2 + 8, 0u32)
-        let xs: Vec<f32> = Vec.filled(points.len() * 2 + 8, 0.0f32)
-        let n = Sys.shape(font, points, mut glyphs, mut clusters, mut xs).to_u64()
+        let cap_n = points.len() * 2 + 8
+        let glyphs: Vec<u32> = Vec.filled(cap_n, 0u32)
+        let clusters: Vec<u32> = Vec.filled(cap_n, 0u32)
+        let xs: Vec<f32> = Vec.filled(cap_n, 0.0f32)
+        let ys: Vec<f32> = Vec.filled(cap_n, 0.0f32)
+        let n = Sys.shape(font, points, mut glyphs, mut clusters, mut xs, mut ys).to_u64()
         for i in 0..n {
             let at = clusters[i].to_u64()
             if glyphs[i] == 0 {
+                if at >= points.len() { continue }
                 let cp = points[at]
                 if cp == 0x200d || (cp >= 0xfe00 && cp <= 0xfe0f) { continue }
                 let g = f.make(style, cp, cells, false)
-                out.push(Placed { glyph: g, x: 0 })
+                out.push(Placed { glyph: g, x: std.f32.round(xs[i]).to_i32(), y: std.f32.round(ys[i]).to_i32() })
                 continue
             }
             let slow_key = glyphs[i].to_u64() | (font.to_u64() << 32) | (cells << 41) | (1u64 << 63)
@@ -298,7 +314,9 @@ pub fn Fonts.shape(mut f: Fonts, style: u64, text: str, cells: u64) -> Vec<Place
                 f.slow.insert(slow_key, g)
                 g
             }
-            if f.list[g].w > 0 { out.push(Placed { glyph: g, x: std.f32.round(xs[i]).to_i32() }) }
+            if f.list[g].w > 0 {
+                out.push(Placed { glyph: g, x: std.f32.round(xs[i]).to_i32(), y: std.f32.round(ys[i]).to_i32() })
+            }
         }
     }
     if f.shapes.len() > 8192 { f.shapes.clear() }

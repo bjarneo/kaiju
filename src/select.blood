@@ -820,7 +820,21 @@ priv fn Term.step(t: Term, p: Point, n: u64) -> Point {
 
 // ---- Multi-line & Cluster-aware Search ----
 
-priv fn fold(c: u32) -> u32 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+priv fn is_upper_cp(c: u32) -> bool {
+    (c >= 'A' && c <= 'Z')
+        || (c >= 0x00c0 && c <= 0x00d6) || (c >= 0x00d8 && c <= 0x00de)
+        || (c >= 0x0391 && c <= 0x03a1) || (c >= 0x03a3 && c <= 0x03ab)
+        || (c >= 0x0410 && c <= 0x042f) || c == 0x0401
+}
+
+priv fn fold(c: u32) -> u32 {
+    if c >= 'A' && c <= 'Z' { return c + 32 }
+    if (c >= 0x00c0 && c <= 0x00d6) || (c >= 0x00d8 && c <= 0x00de) { return c + 32 }
+    if (c >= 0x0391 && c <= 0x03a1) || (c >= 0x03a3 && c <= 0x03ab) { return c + 32 }
+    if c >= 0x0410 && c <= 0x042f { return c + 32 }
+    if c == 0x0401 { return 0x0451 }
+    c
+}
 
 /// Extract one logical line (joining WRAPPED rows) into codepoints and their exact cell points.
 priv fn Term.logical_line(t: Term, r0: u64, r1: u64, mut cps: Vec<u32>, mut pts: Vec<Point>) {
@@ -1702,7 +1716,8 @@ pub fn Term.find(t: Term, query: str, from: Point, back: bool) -> Option<Range> 
             let all_ascii = t.grid.ascii.view_of()
             let r = from_row
             let steps: u64 = 0
-            let limit_steps = std.num.min(count, 9u64)
+            // Allow `count + 1` steps so small grids (`count <= 8`) wrap back and check the other half of `from_row`.
+            let limit_steps = std.num.min(count + 1, 10u64)
             while steps < limit_steps {
                 let idx = head + (r - first)
                 if idx >= cap { idx -= cap }
@@ -1710,12 +1725,13 @@ pub fn Term.find(t: Term, query: str, from: Point, back: bool) -> Option<Range> 
                 let used = std.num.min(cols, info[slot].used.to_u64())
                 if used >= qn {
                     let base = slot * cols
-                    if find_ascii_bytes_row(all_ascii[base..base + used], r, qb, q_exact, from, steps == 0, back) is .Some(h) {
+                    let fp = steps == 0 && r == from.row
+                    if find_ascii_bytes_row(all_ascii[base..base + used], r, qb, q_exact, from, fp, back) is .Some(h) {
                         return .Some(h)
                     }
                 }
                 steps += 1
-                if steps >= count { return .None }
+                if steps > count { return .None }
                 r = if back { if r == first { last } else { r - 1 } } else { if r == last { first } else { r + 1 } }
             }
             if qn >= 2 {
@@ -1736,7 +1752,7 @@ pub fn Term.find(t: Term, query: str, from: Point, back: bool) -> Option<Range> 
     }
     let want: Vec<u32> = []
     let exact = false
-    for c in query.chars() { let u: u32 = c + 0; if u >= 'A' && u <= 'Z' { exact = true }; want.push(u) }
+    for c in query.chars() { let u: u32 = c + 0; if is_upper_cp(u) { exact = true }; want.push(u) }
     if want.is_empty() { return .None }
     let want_space = false
     if !exact {
@@ -1919,7 +1935,9 @@ pub fn Term.find(t: Term, query: str, from: Point, back: bool) -> Option<Range> 
             let slot = order_slot(order, idx)
             let rinfo = info[slot]
             let used = std.num.min(cols, rinfo.used.to_u64())
-            if used >= n {
+            // Complex rows may hold multi-codepoint grapheme clusters whose codepoint length exceeds cell count `used`.
+            let row_may_match = used >= n || (!is_compact_ascii(rinfo.wide) && (rinfo.flags & HAS_COMPLEX) != 0 && used > 0)
+            if row_may_match {
                 if is_compact_ascii(rinfo.wide) {
                     let base = slot * cols
                     if use_bmh {
@@ -1932,6 +1950,8 @@ pub fn Term.find(t: Term, query: str, from: Point, back: bool) -> Option<Range> 
                     } else if find_ascii_slice(all_ascii[base..base + used], r0, want, exact, w0, fold_bit.to_u32(), from, first_pass, back) is .Some(h) {
                         return .Some(h)
                     }
+                } else if used < n || (!exact && w0 >= 128) {
+                    if t.find_line_slow(r0, r1, want, exact, from, first_pass, back, mut cps, mut pts) is .Some(hit) { return .Some(hit) }
                 } else {
                     let base = wide_index(rinfo.wide) * cols
                     if use_bmh && (rinfo.flags & HAS_COMPLEX) == 0 {

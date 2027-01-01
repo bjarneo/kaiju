@@ -662,7 +662,7 @@ priv fn Renderer.build(mut r: Renderer, k: u64, mut pane: Pane, v: View, cfg: Co
             if cell & CLUSTER != 0 {
                 let cid = cell & CP_MASK
                 if cid < t.clusters.list.len() {
-                    for g in r.fonts.shape(style, t.clusters.list[cid], wide) { r.now.over[row].push(glyph_quad(r.fonts.list[g.glyph], px + g.x.to_i64(), y, p.fg)) }
+                    for g in r.fonts.shape(style, t.clusters.list[cid], wide) { r.now.over[row].push(glyph_quad(r.fonts.list[g.glyph], px + g.x.to_i64(), y + g.y.to_i64(), p.fg)) }
                 }
                 continue
             }
@@ -677,7 +677,7 @@ priv fn Renderer.build(mut r: Renderer, k: u64, mut pane: Pane, v: View, cfg: Co
                     r.run_buf.push_scalar(cell_cp(next))
                     end += 1
                 }
-                for g in r.fonts.shape(style, r.run_buf, 1) { r.now.over[row].push(glyph_quad(r.fonts.list[g.glyph], px + g.x.to_i64(), y, p.fg)) }
+                for g in r.fonts.shape(style, r.run_buf, 1) { r.now.over[row].push(glyph_quad(r.fonts.list[g.glyph], px + g.x.to_i64(), y + g.y.to_i64(), p.fg)) }
                 skip = end
                 continue
             }
@@ -872,7 +872,7 @@ priv fn Renderer.add_cursor(mut r: Renderer, mut pane: Pane, s: Scene, l: Layout
                 if cell & CLUSTER != 0 {
                     let cid = cell & CP_MASK
                     if cid < t.clusters.list.len() {
-                        for g in r.fonts.shape(style, t.clusters.list[cid], wide) { out.push(glyph_quad(r.fonts.list[g.glyph], x + g.x.to_i64(), y, ink)) }
+                        for g in r.fonts.shape(style, t.clusters.list[cid], wide) { out.push(glyph_quad(r.fonts.list[g.glyph], x + g.x.to_i64(), y + g.y.to_i64(), ink)) }
                     }
                 } else {
                     let room = if cp >= 0xe000 && col + 1 < t.cols {

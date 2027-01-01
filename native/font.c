@@ -452,11 +452,12 @@ uint64_t kj_find(uint32_t style, uint32_t cp, bool want_color) {
 }
 
 // Shape text with one font using its OpenType fontfeatures + global features.
-uint32_t kj_shape(uint32_t font, const uint32_t *text, size_t len, uint32_t *glyphs, size_t room, uint32_t *clusters, size_t room2, float *xs, size_t room3) {
-    if (font >= font_count || !fonts[font] || !glyphs || !clusters || !xs) return 0;
+uint32_t kj_shape(uint32_t font, const uint32_t *text, size_t len, uint32_t *glyphs, size_t room, uint32_t *clusters, size_t room2, float *xs, size_t room3, float *ys, size_t room4) {
+    if (font >= font_count || !fonts[font] || !glyphs || !clusters || !xs || !ys) return 0;
     size_t max_out = room;
     if (room2 < max_out) max_out = room2;
     if (room3 < max_out) max_out = room3;
+    if (room4 < max_out) max_out = room4;
     if (max_out == 0) return 0;
     if (!shape_buffer) shape_buffer = hb_buffer_create();
     hb_buffer_clear_contents(shape_buffer);
@@ -478,12 +479,14 @@ uint32_t kj_shape(uint32_t font, const uint32_t *text, size_t len, uint32_t *gly
     hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(shape_buffer, &n);
     if (n > max_out) n = (unsigned)max_out;
     float sc = FT_IS_SCALABLE(f->face) ? 1.0f : f->scale;
-    float x = 0;
+    float x = 0, y = 0;
     for (unsigned i = 0; i < n; i++) {
         glyphs[i] = info[i].codepoint;
         clusters[i] = info[i].cluster;
         xs[i] = x + pos[i].x_offset / 64.f * sc;
+        ys[i] = y - pos[i].y_offset / 64.f * sc;
         x += pos[i].x_advance / 64.f * sc;
+        y -= pos[i].y_advance / 64.f * sc;
     }
     return n;
 }

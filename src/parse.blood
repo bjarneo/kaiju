@@ -365,6 +365,7 @@ priv fn Term.write_styled_lines(mut t: Term, d: [u8], from: u64) -> u64 {
             continue
         }
         if status == 2 {
+            let prev_pen = pen
             let (mi, msid, mpen, mblank, ok) = t.styled_sgr_miss(d, i + 2, miss_k, miss_slot, cur_sid, pen, blank, style_dirty)
             if msid != cur_sid && x > span_start {
                 if span_n < SPAN_STRIDE {
@@ -373,6 +374,18 @@ priv fn Term.write_styled_lines(mut t: Term, d: [u8], from: u64) -> u64 {
                     span_start = x
                 } else {
                     promote_wide = true
+                    // Preserve the old pen for uncommitted cells in `span_start..x` before switching to `mpen`.
+                    let base = slot * cols
+                    if dirty_end > x { std.slice.fill(mut t.grid.ascii.slice_mut(base + x, base + dirty_end), 0u8) }
+                    t.grid.clock += 1
+                    t.grid.info[slot] = RowInfo { gen: t.grid.clock, wide: styled_wide_word(sblock, span_n), used: x.to_u16(), flags: 0 }
+                    let w = t.grid.ensure_wide(slot)
+                    let wbase = w * cols
+                    for k in span_start..x {
+                        if t.grid.cells[wbase + k] != 0 { t.grid.cells[wbase + k] |= prev_pen }
+                    }
+                    dirty_row = false
+                    span_start = x
                 }
             }
             i = mi; cur_sid = msid; pen = mpen; blank = mblank; style_dirty = false
@@ -440,7 +453,8 @@ pub fn Term.feed_some(mut t: Term, d: [u8]) -> u64 {
                 if b >= 32 && b < 127 {
                     let run = ascii_run(d, i)
                     // Fast path: full `\r\n`-terminated ASCII lines scrolling on a clean bottom row.
-                    if i + run + 1 < n && d[i + run] == 13 && d[i + run + 1] == 10 && run < t.cols && t.single_shift == 0 && t.cur.x == 0 && !t.cur.wrap && t.cur.sets[t.cur.gl] == 'B' && !t.modes.insert && t.left == 0 && t.right + 1 == t.cols && t.top == 0 && t.bottom + 1 == t.rows && t.cur.y == t.bottom && t.view == 0 && t.blank == 0 && t.grid.max > t.grid.rows && t.grid.info[t.grid.line(t.cur.y)].used == 0 {
+                    let cur_slot_info = t.grid.info[t.grid.line(t.cur.y)]
+                    if i + run + 1 < n && d[i + run] == 13 && d[i + run + 1] == 10 && run < t.cols && t.single_shift == 0 && t.cur.x == 0 && !t.cur.wrap && t.cur.sets[t.cur.gl] == 'B' && !t.modes.insert && t.left == 0 && t.right + 1 == t.cols && t.top == 0 && t.bottom + 1 == t.rows && t.cur.y == t.bottom && t.view == 0 && t.blank == 0 && t.grid.max > t.grid.rows && cur_slot_info.used == 0 && cur_slot_info.flags == 0 {
                         let (next, last_ch) = t.grid.write_ascii_lines(d, i, t.cur.pen)
                         if next > i {
                             t.last = last_ch
@@ -453,7 +467,8 @@ pub fn Term.feed_some(mut t: Term, d: [u8]) -> u64 {
                 } else if b == 27 {
                     if i + 2 < n && d[i + 1] == '[' {
                         // Fast path: multi-line styled ASCII + SGR streams on clean bottom row.
-                        if t.single_shift == 0 && t.cur.x == 0 && !t.cur.wrap && t.cur.sets[t.cur.gl] == 'B' && !t.modes.insert && t.left == 0 && t.right + 1 == t.cols && t.top == 0 && t.bottom + 1 == t.rows && t.cur.y == t.bottom && t.view == 0 && t.grid.max > t.grid.rows && t.cur.link == 0 && !t.cur.protect && d[i + 2] != '?' && d[i + 2] != '>' && t.grid.info[t.grid.line(t.cur.y)].used == 0 {
+                        let cur_slot_info = t.grid.info[t.grid.line(t.cur.y)]
+                        if t.single_shift == 0 && t.cur.x == 0 && !t.cur.wrap && t.cur.sets[t.cur.gl] == 'B' && !t.modes.insert && t.left == 0 && t.right + 1 == t.cols && t.top == 0 && t.bottom + 1 == t.rows && t.cur.y == t.bottom && t.view == 0 && t.grid.max > t.grid.rows && t.cur.link == 0 && !t.cur.protect && d[i + 2] != '?' && d[i + 2] != '>' && cur_slot_info.used == 0 && cur_slot_info.flags == 0 {
                             let next = t.write_styled_lines(d, i)
                             if next > i { i = next; continue }
                         }
@@ -1710,13 +1725,19 @@ priv fn Term.rect_attr(mut t: Term, invert: bool) {
             } else {
                 let s = t.styles.list[old_sid]
                 if count <= 4 {
-                    if invert { s.attr ^= BOLD | BLINK | INVERSE | (1u32 << UNDERLINE_SHIFT) } else { s = Style {} }
+                    if invert {
+                        s.attr ^= BOLD | BLINK | INVERSE
+                        s.attr = if s.underline() != 0 { s.attr & (UNDERLINE_MASK ^ 0xffffffff) } else { s.attr | (1u32 << UNDERLINE_SHIFT) }
+                    } else { s = Style {} }
                 } else {
                     for i in 4..count {
                         let v = t.p.params[i]
                         if invert {
                             match v {
-                                0 => { s.attr ^= BOLD | BLINK | INVERSE | (1u32 << UNDERLINE_SHIFT) }
+                                0 => {
+                                    s.attr ^= BOLD | BLINK | INVERSE
+                                    s.attr = if s.underline() != 0 { s.attr & (UNDERLINE_MASK ^ 0xffffffff) } else { s.attr | (1u32 << UNDERLINE_SHIFT) }
+                                }
                                 1 => { s.attr ^= BOLD }
                                 2 => { s.attr ^= DIM }
                                 3 => { s.attr ^= ITALIC }

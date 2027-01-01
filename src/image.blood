@@ -364,7 +364,16 @@ priv fn Term.finish_job(mut t: Term, move work: Job) needs { Host, std.sys.Fs } 
         let known = c.medium == 'f' || c.medium == 't' || shared
         let real = try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => "" }
         let system = real.starts_with("/proc/") || real.starts_with("/sys/") || (real.starts_with("/dev/") && !real.starts_with("/dev/shm/"))
-        if !known || real.is_empty() || system || (shared && path.contains("..")) { t.graphics_reply(c, "EBADF:Kaiju cannot read the file"); return }
+        if !known || real.is_empty() || system || (shared && (path.contains("..") || !real.starts_with("/dev/shm/"))) {
+            t.graphics_reply(c, "EBADF:Kaiju cannot read the file")
+            return
+        }
+        // Check regular file size before reading to avoid hanging on FIFOs or OOM on huge files.
+        let fsz = Sys.file_size(real)
+        if fsz <= 0 || fsz > 64 * 1024 * 1024 {
+            t.graphics_reply(c, "EBADF:Kaiju cannot read the file")
+            return
+        }
         let bytes = try { std.sys.Fs.read(real)? } catch { std.sys.IoError { .. } => { t.graphics_reply(c, "EBADF:Kaiju cannot read the file"); return } }
         // Only a file that the program made for this purpose goes away.
         if shared || (c.medium == 't' && real.contains("tty-graphics-protocol") && (real.starts_with("/tmp/") || real.starts_with("/dev/shm/"))) {

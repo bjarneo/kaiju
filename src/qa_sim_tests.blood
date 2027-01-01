@@ -513,3 +513,44 @@ test "qa: cluster ID 32 at end of line is preserved in text extraction" {
     assert txt.contains("END32:$s32")
     check_invariants(t)
 }
+
+test "qa: search finds clusters after reflow, wraps small grid, folds Unicode, and keeps HAS_COMPLEX/OSC 133" {
+    // 1. Multi-codepoint ZWJ emoji cluster on short row after reflow
+    let t = Term.new(20, 4, 10)
+    t.feed_str("👨‍👩‍👧‍👦\r\n")
+    t.resize(10, 4)
+    assert t.find("👨‍👩‍👧‍👦", Point { row: 3, col: 9 }, true) is .Some(_)
+    // 2. Small grid (count <= 9) wraps to match on same row after cursor
+    let ts = Term.new(20, 4, 10)
+    ts.feed_str("alpha beta alpha")
+    let h = ts.find("beta", Point { row: 0, col: 2 }, true)
+    assert h is .Some(_)
+    if h is .Some(r) { assert r.from.row == 0 && r.from.col == 6 }
+    // 3. Unicode case folding (Cyrillic, Greek, Latin-1)
+    let tu = Term.new(30, 4, 10)
+    tu.feed_str("Привет мир\r\nΑλφα Éclair")
+    assert tu.find("привет", Point { row: 3, col: 29 }, true) is .Some(_)
+    assert tu.find("αλφα", Point { row: 3, col: 29 }, true) is .Some(_)
+    assert tu.find("éclair", Point { row: 3, col: 29 }, true) is .Some(_)
+    // 4. Partial CSI 0K preserves HAS_COMPLEX so search still finds preceding cluster
+    let te = Term.new(20, 3, 10)
+    te.feed_str("👩\u{200d}🚀 hello world\x1b[1;6H\x1b[0K")
+    assert te.find("👩\u{200d}🚀", Point { row: 2, col: 19 }, true) is .Some(_)
+    // 5. OSC 133 prompt flag on bottom row survives subsequent ASCII lines
+    let tp = Term.new(20, 3, 10)
+    tp.feed_str("a\r\nb\r\n\x1b]133;A\x07prompt\r\nnext\r\n")
+    let found_prompt = false
+    for r in 0..tp.grid.count {
+        if (tp.grid.info[tp.grid.slot(r)].flags & PROMPT) != 0 { found_prompt = true }
+    }
+    assert found_prompt
+    // 6. DECRARA toggles curly underline cleanly off (not to double underline)
+    let td = Term.new(10, 2, 0)
+    td.feed_str("\x1b[4:3mX\x1b[0m\x1b[1;1;1;1;0$$t")
+    let sid = cell_style(td.grid.cell(td.grid.line(0), 0))
+    assert td.styles.list[sid].underline() == 0
+    check_invariants(t)
+    check_invariants(te)
+    check_invariants(tp)
+    check_invariants(td)
+}

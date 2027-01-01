@@ -1732,7 +1732,7 @@ priv fn App.activate_hint(mut a: App, h: Hint, upper_final: bool) needs { Host }
     let is_copy = a.hint_mode == 2 || a.hint_mode == 4
     if is_copy {
         Sys.copy(h.text, false)
-        if upper_final && a.cfg.uppercase_regex_insert { a.send(h.text) }
+        if upper_final && a.cfg.uppercase_regex_insert { a.paste(h.text) }
         a.say("copied")
     } else {
         let cmd = a.hint_launch.clone()
@@ -1761,18 +1761,26 @@ priv fn App.hint_key(mut a: App, k: Key) needs { Host } {
         return
     }
     if k.sym == 0xff08 {
-        if !a.hint_input.is_empty() { a.hint_input = a.hint_input[..a.hint_input.len() - 1].clone(); a.dirty = true }
+        if !a.hint_input.is_empty() {
+            let prev = search_prev_char(a.hint_input, a.hint_input.len())
+            a.hint_input = a.hint_input[..prev].clone()
+            a.dirty = true
+        }
         return
     }
-    if !ctrl && k.mods & (ALT | SUPER) == 0 && (k.plain == a.cfg.url_toggle_sym || k.sym == a.cfg.url_toggle_sym) {
+    if !ctrl && k.mods & (ALT | SUPER) == 0 && (k.plain == a.cfg.url_toggle_sym || k.sym == a.cfg.url_toggle_sym || (is_non_ascii_key(k.plain) && k.us == a.cfg.url_toggle_sym)) {
         a.hint_show_uri = !a.hint_show_uri
         a.dirty = true
         return
     }
-    if ctrl || k.mods & (ALT | SUPER) != 0 || k.text.is_empty() { return }
-    let ch = k.text.lower()
-    if !a.cfg.url_label_letters.lower().contains(ch) { return }
-    let upper = k.mods & SHIFT != 0 || (k.text != ch)
+    if ctrl || k.mods & (ALT | SUPER) != 0 { return }
+    let ch = if !k.text.is_empty() { k.text.lower() } else { "" }
+    let alpha = a.cfg.url_label_letters.lower()
+    if (ch.is_empty() || !alpha.contains(ch)) && is_non_ascii_key(k.plain) && is_ascii_sym(k.us) {
+        ch = std.text.from_scalar(k.us).lower()
+    }
+    if ch.is_empty() || !alpha.contains(ch) { return }
+    let upper = k.mods & SHIFT != 0
     a.hint_input.push(ch)
     a.dirty = true
     let any_prefix = false
@@ -1806,7 +1814,7 @@ priv fn App.unicode_key(mut a: App, k: Key) needs { Host, std.sys.Fs } {
     if k.action == 0 { return }
     let ctrl = k.mods & CTRL != 0
     let c = latin(k)
-    if k.sym == 0xff1b || c == 'q' || (ctrl && (c == 'c' || c == 'd' || c == 'g')) {
+    if k.sym == 0xff1b || c == 'q' || c == 'Q' || (ctrl && (c == 'c' || c == 'd' || c == 'g')) {
         a.unicode_hex = ""
         a.menu = if a.unicode_in_search { .Search } else { .None }
         a.dirty = true
@@ -1818,12 +1826,13 @@ priv fn App.unicode_key(mut a: App, k: Key) needs { Host, std.sys.Fs } {
         for ch in a.unicode_hex.chars() {
             let d = hex_char(ch + 0)
             if d > 15 { valid = false; break }
+            if cp > 0x10ffff { valid = false; break }
             cp = (cp << 4) | d
         }
         let back_search = a.unicode_in_search
         a.unicode_hex = ""
         a.menu = if back_search { .Search } else { .None }
-        if valid && cp <= 0x10ffff && (cp < 0xd800 || cp >= 0xe000) {
+        if valid && cp >= 32 && cp != 127 && cp <= 0x10ffff && (cp < 0xd800 || cp >= 0xe000) {
             let s = std.text.from_scalar(cp)
             if back_search {
                 let (nq, nc) = search_insert(a.query, a.search_cursor, s)
@@ -1833,6 +1842,8 @@ priv fn App.unicode_key(mut a: App, k: Key) needs { Host, std.sys.Fs } {
                 a.typed()
                 a.send(s)
             }
+        } else if !back_search {
+            a.say("Invalid Unicode code point")
         }
         a.dirty = true
         return
@@ -1841,10 +1852,12 @@ priv fn App.unicode_key(mut a: App, k: Key) needs { Host, std.sys.Fs } {
         if !a.unicode_hex.is_empty() { a.unicode_hex = a.unicode_hex[..a.unicode_hex.len() - 1].clone(); a.dirty = true }
         return
     }
-    if !ctrl && k.mods & (ALT | SUPER) == 0 && !k.text.is_empty() && a.unicode_hex.len() < 6 {
-        let b = k.text.byte(0)
-        if (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') {
-            a.unicode_hex.push(k.text.lower())
+    if !ctrl && k.mods & (ALT | SUPER) == 0 && a.unicode_hex.len() < 8 {
+        let h = if !k.text.is_empty() && k.text.len() == 1 { k.text.byte(0).to_u32() } else { c }
+        let d = hex_char(h)
+        if d <= 15 {
+            let out_b = if d < 10 { ('0' + d.to_u8()) } else { ('a' + (d - 10).to_u8()) }
+            a.unicode_hex.push_byte(out_b)
             a.dirty = true
         }
     }
@@ -2083,7 +2096,7 @@ priv fn App.search_extend(mut a: App, kind: SearchAction) {
 
 priv fn App.search_key(mut a: App, k: Key) needs { Host, std.sys.Fs } {
     let mods = k.mods & (SHIFT | ALT | CTRL | SUPER)
-    let us = if sym_char(k.plain) >= 128 { k.us } else { 0 }
+    let us = if is_non_ascii_key(k.plain) { k.us } else { 0 }
     let act: Option<SearchAction> = .None
     for sb in a.cfg.search_keys {
         if sb.mods == mods && (sb.sym == k.plain || sb.sym == k.sym || (us != 0 && sb.sym == us)) { act = .Some(sb.action) }
@@ -3086,7 +3099,7 @@ priv fn App.key(mut a: App, k: Key, code: u32) needs { Host, std.sys.Fs } {
     if a.cfg.hide_when_typing && k.action != 0 && !is_modifier(k.sym) { Sys.pointer_hide(true) }
     let mods = k.mods & (SHIFT | ALT | CTRL | SUPER)
     if k.action != 0 && a.menu != .Hints && a.menu != .Unicode {
-        let us = if sym_char(k.plain) >= 128 { k.us } else { 0 }
+        let us = if is_non_ascii_key(k.plain) { k.us } else { 0 }
         let found: Option<u64> = .None
         for i in 0..a.cfg.keys.len() {
             let b = a.cfg.keys[i].sym

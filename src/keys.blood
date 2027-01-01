@@ -19,6 +19,16 @@ pub struct Key {
     pub text: str = ""
 }
 
+/// True when an XKB keysym is a printable ASCII character.
+pub fn is_ascii_sym(sym: u32) -> bool { sym >= 0x20 && sym <= 0x7e }
+
+/// True when an XKB keysym represents a non-ASCII character (including legacy Cyrillic/Greek/Arabic/Hebrew keysyms).
+pub fn is_non_ascii_key(sym: u32) -> bool {
+    if sym == 0 || is_ascii_sym(sym) { return false }
+    if sym >= 0xfe00 && sym <= 0xffff { return false }
+    true
+}
+
 /// The Unicode character of an XKB symbol, or 0.
 pub fn sym_char(sym: u32) -> u32 {
     if (sym >= 0x20 && sym <= 0x7e) || (sym >= 0xa0 && sym <= 0xff) { return sym }
@@ -180,8 +190,11 @@ priv fn kitty_key(k: Key, m: Modes, flags: u8, mut out: std.bytes.Bytes) {
     let field = if mods != 0 || kind.len() > 0 { "${mods + 1}$kind" } else { "" }
     if named == 13 || named == 9 || named == 127 {
         if !all {
-            if k.action == 0 { return }
-            if real == 0 { out.push_byte(if named == 13 { 13 } else if named == 9 { 9 } else { 127 }); return }
+            if real == 0 {
+                if k.action == 0 { return }
+                out.push_byte(if named == 13 { 13 } else if named == 9 { 9 } else { 127 })
+                return
+            }
         }
     }
     // The keypad sends its own numbers, but only a program that asks for all keys gets them for text.
@@ -192,13 +205,21 @@ priv fn kitty_key(k: Key, m: Modes, flags: u8, mut out: std.bytes.Bytes) {
             // F3 has a number here, because `ESC [ R` is also a cursor report.
             let number = if last == 'R' { 13u32 } else { number }
             let last = if last == 'R' { '~' } else { last }
-            if field.is_empty() && number == 1 { out.push_str(if m.app_cursor && last < 'P' && flags & 1 == 0 { "\x1bO" } else { "\x1b[" }) }
+            if field.is_empty() && number == 1 { out.push_str(if last >= 'P' || (m.app_cursor && flags & 1 == 0) { "\x1bO" } else { "\x1b[" }) }
             else if field.is_empty() { out.push_str("\x1b[$number") } else { out.push_str("\x1b[$number;$field") }
             out.push_byte(last)
             return
         }
     }
-    let code = if named != 0 { named } else if sym_char(k.plain) != 0 { lower(sym_char(k.plain)) } else { sym_char(k.sym) }
+    let code = if named != 0 { named }
+        else if sym_char(k.plain) != 0 { lower(sym_char(k.plain)) }
+        else if sym_char(k.sym) != 0 { sym_char(k.sym) }
+        else if real & (CTRL | ALT | SUPER) != 0 && sym_char(k.us) != 0 { lower(sym_char(k.us)) }
+        else {
+            let first: u32 = 0
+            for ch in k.text.chars() { first = ch + 0; break }
+            if first >= 32 && first != 127 { first } else if sym_char(k.us) != 0 { lower(sym_char(k.us)) } else { 0 }
+        }
     if code == 0 {
         if k.action != 0 { push_text(k.text, mut out) }
         return
@@ -290,6 +311,11 @@ test "keys in the kitty protocol" {
     assert sent(Key { sym: 0xffe1, mods: SHIFT }, Modes {}, 8) == "\x1b[57441;2u"
     assert sent(Key { sym: 'A', plain: 'a', text: "A", mods: SHIFT }, Modes {}, 24) == "\x1b[97;2;65u"
     assert sent(Key { sym: 'a', plain: 'a', text: "a" }, Modes {}, 24) == "\x1b[97;;97u"
+    // Non-Latin (Cyrillic) Ctrl+C falls back to US key in Kitty protocol, modified Enter reports release, F1 sends SS3.
+    assert sent(Key { sym: 0x06d3, plain: 0x06d3, us: 'c', text: "с", mods: CTRL }, Modes {}, 1) == "\x1b[99;5u"
+    assert sent(Key { sym: 0xff0d, mods: CTRL, action: 0 }, Modes {}, 3) == "\x1b[13;5:3u"
+    assert sent(Key { sym: 0xffbe }, Modes {}, 1) == "\x1bOP"
+    assert is_non_ascii_key(0x06d3) && is_non_ascii_key(0x07e1) && !is_non_ascii_key('c') && !is_non_ascii_key(0xff0d)
 }
 
 test "mouse reports" {
