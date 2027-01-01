@@ -4,8 +4,8 @@ name: Site
 on:
   push:
     branches: [main]
-    # The page reads the shaders, the version and the help text from these files of the terminal.
-    paths: [site/**, src/shaders.blood, src/osc.blood, src/main.blood, .github/workflows/site.yml]
+    # The site reads the documents, and the shaders, the version and the help text from the code of the terminal.
+    paths: [site/**, docs/**, skills/**, assets/**, AGENTS.md, src/shaders.blood, src/osc.blood, src/main.blood, .github/workflows/site.yml]
   workflow_dispatch:
 
 permissions:

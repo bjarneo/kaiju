@@ -61,6 +61,7 @@ For a shader or a look, use `build/kaiju-dev --config=/dev/null --shader=neon --
 | An escape sequence | `docs/compatibility.md` |
 | A source file | `docs/development.md` |
 | A feature | `docs/features.md`, and `README.md` if many people need it |
+| A new document in `docs/` | The table in `docs/README.md`. The site reads this table |
 
 - The tests in `src/docs_tests.blood` compare the documents with the program.
 - Write Simplified Technical English (ASD-STE100): short sentences, the active voice, and one word for one thing.

@@ -10,7 +10,7 @@ make test                     # run all tests
 
 The path `.toolchain/blood` works if you put Blood in that folder. If not, use the `blood` command of your `PATH`.
 
-The tests also compare the documents with the program. Each command of `kaiju ctl` in a document must exist, and [Scripts](scripting.md) and the agent skill must have each command.
+The tests also compare the documents with the program. Each command of `kaiju ctl` in a document must exist, and [Scripts](scripting.md) and the agent skill must have each command. Each link must lead to a file and a title.
 
 ## Coding agents
 
@@ -68,6 +68,10 @@ The site uses Astro and Tailwind CSS. The build reads the shaders, the version a
 | https://bjarneo.github.io/kaiju/ | The manual page with the monster |
 | https://bjarneo.github.io/kaiju/try/ | The live terminal. It runs the shaders of Kaiju in WebGL 2 |
 | https://bjarneo.github.io/kaiju/film/ | The film |
+| https://bjarneo.github.io/kaiju/docs/ | This documentation |
+| https://bjarneo.github.io/kaiju/llms.txt | The list of the documents for coding agents |
+
+The pages of the documentation come from `docs/`. A new document needs a row in the table of `docs/README.md`, because the site reads its title and its content there. Each document is also on the site as Markdown, such as https://bjarneo.github.io/kaiju/docs/keys.md.
 
 The monster is in 3 places: the shader `monster` in `src/shaders.blood`, `site/src/live/monster.js`, and the icon `assets/org.omarchy.kaiju.svg`. The favicon `site/public/favicon.svg` is a copy of the icon. After a change of the icon, run `python3 tools/icon.py`. It writes the templates for Omarchy in `src/icon_data.blood`.
 

@@ -102,6 +102,8 @@ kaiju ctl get-text --pane=$pane --lines=5
 
 ## Documentation
 
+These pages are also on [the site](https://bjarneo.github.io/kaiju/docs/).
+
 - [Features](docs/features.md)
 - [Install](docs/install.md)
 - [Plugins](docs/plugins.md)
@@ -121,7 +123,7 @@ The [agent skill](skills/kaiju/SKILL.md) teaches your coding agent to open panes
 npx skills add bjarneo/kaiju
 ```
 
-Without the skill, tell your agent to read `kaiju --skill`. [AGENTS.md](AGENTS.md) is for agents that change the code of Kaiju.
+Without the skill, tell your agent to read `kaiju --skill`. [llms.txt](https://bjarneo.github.io/kaiju/llms.txt) lists the documentation for agents, and [AGENTS.md](AGENTS.md) is for agents that change the code of Kaiju.
 
 ## License
 

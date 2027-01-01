@@ -1,0 +1,42 @@
+---
+import { place } from '../../../docs.js'
+import End from '../../components/End.astro'
+import Section from '../../components/Section.astro'
+import Top from '../../components/Top.astro'
+import { DOCUMENTS } from '../../documents.js'
+import Page from '../../layouts/Page.astro'
+
+export const getStaticPaths = () => DOCUMENTS.map((doc) => ({ params: { page: doc.name === 'README' ? undefined : doc.name }, props: doc }))
+
+const { name, title, about, Content, headings } = Astro.props
+const base = import.meta.env.BASE_URL
+const first = name === 'README'
+const command = first ? 'kaiju-docs' : `kaiju-${name}`
+const sections = headings.filter(({ depth, slug }) => depth === 2 && slug !== 'description')
+---
+
+<Page title={`Kaiju: ${title}`} description={`${about.replaceAll('`', '')}. Kaiju is a terminal for Linux only.`} path={`docs/${place(name)}`}>
+  <link slot="head" rel="alternate" type="text/markdown" href={`${base}docs/${name}.md`} />
+  <Top name={`${command}(1)`} />
+  <main class="mx-auto w-column space-y-10 pt-8">
+    <Section title="NAME">
+      <p class="max-w-[78ch]"><b>{command}</b> - {(about[0].toLowerCase() + about.slice(1)).split('`').map((part, i) => (i % 2 ? <b>{part}</b> : part))}</p>
+    </Section>
+    {sections.length > 4 && (
+      <Section title="SECTIONS">
+        <ul class="flex flex-wrap gap-x-7">
+          {sections.map(({ slug, text }) => <li><a class="inline-block py-1" href={`#${slug}`}>{text}</a></li>)}
+        </ul>
+      </Section>
+    )}
+    <article class="manual"><Content /></article>
+    {!first && (
+      <Section title="SEE ALSO">
+        <ul class="flex flex-wrap gap-x-7">
+          {DOCUMENTS.filter((doc) => doc.name !== name).map((doc) => <li><a class="inline-block py-1" href={`${base}docs/${place(doc.name)}`}>{doc.title}</a></li>)}
+        </ul>
+      </Section>
+    )}
+  </main>
+  <End name={`${command}(1)`} />
+</Page>

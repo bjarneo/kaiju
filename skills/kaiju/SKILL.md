@@ -204,7 +204,7 @@ kaiju ctl agent-state waiting     # tell Kaiju your own state: working, waiting,
 
 - `session restore` starts a shell in each pane. It does not start the old programs again.
 - The states of an agent are `working`, `waiting`, `idle` and `done`. `reported` is true when the agent gave the state itself with `agent-state`. If not, Kaiju guessed the state from the screen.
-- The plugin `agent-monitor` shows these states in the window. To connect the hooks of Claude Code to `agent-state`, see https://github.com/bjarneo/kaiju/blob/main/docs/plugins.md#let-the-agent-report-its-state.
+- The plugin `agent-monitor` shows these states in the window. To connect the hooks of Claude Code to `agent-state`, see https://bjarneo.github.io/kaiju/docs/plugins.md#let-the-agent-report-its-state.
 
 ## Plugins
 
@@ -303,4 +303,4 @@ printf '{"op":"split","direction":"right"}\n' | socat - UNIX-CONNECT:"$KAIJU_SOC
 - Do not install or turn on a plugin pack from the internet unless the user asks for it. A pack runs programs with the rights of the user.
 - Do not set `osc52` to `paste-enabled` or `enabled` unless the user asks for it. A program can then read the clipboard.
 
-The complete documentation is at https://github.com/bjarneo/kaiju/tree/main/docs.
+The complete documentation is at https://bjarneo.github.io/kaiju/llms.txt. It lists each document as Markdown.

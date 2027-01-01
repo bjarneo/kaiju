@@ -51,6 +51,38 @@
   &::-moz-range-thumb { width: .875rem; height: .875rem; border: 0; border-radius: 50%; background: var(--color-bone) }
 }
 
+/* A document of docs/ looks like a manual page. A section starts at the left, and its text moves to the right. */
+@layer components {
+  .manual {
+    --step: clamp(0px, 4vw, 5ch);
+    overflow-wrap: break-word;
+    & > * { margin: 1rem 0 0 var(--step) }
+    & > h2 { @apply mt-12 mb-1.5 ml-0 scroll-mt-8 uppercase; code { color: inherit; text-transform: none } }
+    & > h3 { @apply mt-8 scroll-mt-8 font-bold text-bone; margin-left: calc(var(--step) / 2); & + * { margin-top: .375rem } }
+    & > h2:first-child, & > h2 + * { margin-top: 0 }
+    p, li { max-width: 78ch }
+    ul { list-style: "•"; padding-left: 2ch; li { padding-left: 1ch } }
+    ol { list-style: decimal; padding-left: 3ch }
+    li > * { margin-top: .75rem }
+    li > :first-child { margin-top: 0 }
+    strong, code { @apply text-bone }
+    @media (width >= 24rem) { .name { white-space: nowrap } }
+    pre { overflow-x: auto; padding-left: var(--step) }
+    table { max-width: calc(100% - var(--step)); text-align: left }
+    th, td { @apply py-0.5 pr-[3ch] align-top font-normal }
+    td:first-child { min-width: 21ch; & > code { @apply font-bold } }
+    img { @apply h-auto w-full }
+    /* On a narrow screen, the last cell of a row is below the other cells. */
+    @media (width < 60rem) {
+      table, tbody, tr { display: block; max-width: none }
+      thead { @apply sr-only }
+      tr { @apply mt-2.5 }
+      td { display: inline; padding-right: 2ch }
+      td:last-child { display: block; padding: 0 0 0 4ch }
+    }
+  }
+}
+
 @layer base {
   html { color-scheme: dark; scroll-behavior: smooth; scrollbar-color: #6b3532 var(--color-paper) }
   body { @apply overflow-x-clip bg-paper text-[17px] leading-[1.6] text-ash caret-bone }

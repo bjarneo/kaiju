@@ -15,6 +15,8 @@ Kaiju is a terminal for Linux with Wayland. These pages describe version 0.8.
 | [Compatibility](compatibility.md) | The escape sequences and protocols that Kaiju supports |
 | [Development](development.md) | Build, test, source files, the web page and releases |
 
+Coding agents can read these pages as Markdown. The list is at https://bjarneo.github.io/kaiju/llms.txt.
+
 ## Start here
 
 ```sh

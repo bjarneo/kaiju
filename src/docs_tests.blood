@@ -58,6 +58,60 @@ test "the words of a command in a document" {
     assert ctl_problem("close --all").starts_with("`kaiju ctl close` has no option `--all`")
 }
 
+/// The text between 2 marks, for each pair of marks in a line.
+priv fn texts_between(line: str, start: str, end: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let rest = line.clone()
+    loop {
+        let at = rest.find(start) ?? break
+        rest = rest[at + start.len()..].clone()
+        out.push(rest[..rest.find(end) ?? rest.len()].clone())
+    }
+    move out
+}
+
+/// The lines of a document that are not in a block of code.
+priv fn lines_without_code(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let code = false
+    for line in text.split("\n") {
+        if line.trim().starts_with("```") { code = !code } else if !code { out.push(line.clone()) }
+    }
+    move out
+}
+
+/// The address of a title in its page, as GitHub and the site make it: `## Run a command` has `run-a-command`.
+priv fn address_of(title: str) -> str {
+    let out: Vec<u8> = []
+    let name = title.lower()
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == ' ' { out.push('-') } else if b == '-' || b == '_' || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || b >= 128 { out.push(b) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// What is wrong with a link in the document `path`, or an empty text.
+priv fn link_problem(path: str, link: str) -> str needs { std.sys.Fs } {
+    if link.starts_with("http") { return "" }
+    let at = link.find("#") ?? link.len()
+    let folder = parent_dir_of(path)
+    let file = if at == 0 { path.clone() } else if folder.is_empty() { link[..at].clone() } else { "$folder/${link[..at]}" }
+    let Some(text) = read_file(file) else { return "The link `$link` leads to no file" }
+    if at >= link.len() { return "" }
+    for line in lines_without_code(text) {
+        if line.starts_with("#") && address_of(line.replace("#", "").trim()) == link[at + 1..] { return "" }
+    }
+    "The link `$link` leads to no title"
+}
+
+/// All documents that a person or an agent reads.
+priv fn documents() -> Vec<str> needs { std.sys.Fs } {
+    let paths = files_in("docs", [".md"])
+    for path in [SKILL_FILE, "AGENTS.md", "README.md"] { paths.push(path.clone()) }
+    move paths
+}
+
 /// Print a problem of a document, because a test shows only its line.
 priv fn is_fine(path: str, problem: str) -> bool needs { std.sys.Stdio } {
     if !problem.is_empty() { std.sys.Stdio.eprintln("$path: $problem") }
@@ -66,17 +120,35 @@ priv fn is_fine(path: str, problem: str) -> bool needs { std.sys.Stdio } {
 
 test "the documents use only commands and options that exist" {
     provide { std.sys.Host } {
-        let paths = files_in("docs", [".md"])
-        assert paths.contains(GUIDE)
-        for path in [SKILL_FILE, "AGENTS.md", "README.md"] { paths.push(path.clone()) }
         let uses: u64 = 0
-        for path in paths {
+        for path in documents() {
             for words in ctl_uses(read_file(path) ?? "") {
                 assert is_fine(path, ctl_problem(words))
                 uses += 1
             }
         }
         assert uses > 100     // the test reads the documents
+    }
+}
+
+test "the links of the documents lead to a file and a title" {
+    assert texts_between("a](b) and ](c#d)", "](", ")") == ["b", "c#d"]
+    assert lines_without_code("a\n```sh\n# b\n```\nc") == ["a", "c"]
+    assert address_of("Use a newer Blood, on `this` computer") == "use-a-newer-blood-on-this-computer"
+    provide { std.sys.Host } {
+        assert link_problem("docs/README.md", "../README.md#agent-skill") == "" && link_problem("README.md", "docs/keys.md") == ""
+        assert link_problem("docs/README.md", "no.md") == "The link `no.md` leads to no file"
+        assert link_problem("docs/README.md", "#no") == "The link `#no` leads to no title"
+        let links: u64 = 0
+        for path in documents() {
+            for line in lines_without_code(read_file(path) ?? "") {
+                for link in texts_between(line, "](", ")") {
+                    assert is_fine(path, link_problem(path, link))
+                    links += 1
+                }
+            }
+        }
+        assert links > 50
     }
 }
 
