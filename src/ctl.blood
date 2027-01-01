@@ -358,7 +358,16 @@ pub fn App.tab_of_pane(a: App, pane_id: u64) -> u64 {
     0
 }
 
+priv fn App.ctl_active_ids(a: App) -> (u64, u64) {
+    let pid = if a.at < a.panes.len() { a.panes[a.at].id } else { 0 }
+    let tid = if a.tab < a.tabs.len() { a.tab + 1 } else { 0 }
+    (pid, tid)
+}
+
 priv fn App.ctl_run(mut a: App, req: CtlRequest) -> str needs { Host, std.sys.Fs } {
+    if a.panes.is_empty() && req.op != "status" && req.op != "ls" && req.op != "plugins" && req.op != "agents" {
+        return ctl_err("Window is closing")
+    }
     match req.op {
         "ls" => a.ctl_ls(),
         "status" => a.ctl_status(),
@@ -377,38 +386,43 @@ priv fn App.ctl_run(mut a: App, req: CtlRequest) -> str needs { Host, std.sys.Fs
         "resize" => {
             let .Some(side) = parse_side(req.direction) else { return ctl_err("Give a direction: left, right, up, or down") }
             a.act(.GrowPane(side))
-            ctl_ok(a.panes[a.at].id, a.tab + 1, req.direction)
+            let (pid, tid) = a.ctl_active_ids()
+            ctl_ok(pid, tid, req.direction)
         }
         "swap" => {
             let .Some(side) = parse_side(req.direction) else { return ctl_err("Give a direction: left, right, up, or down") }
             a.act(.SwapPane(side))
-            ctl_ok(a.panes[a.at].id, a.tab + 1, req.direction)
+            let (pid, tid) = a.ctl_active_ids()
+            ctl_ok(pid, tid, req.direction)
         }
         "zoom" => {
             a.act(.ZoomPane)
-            ctl_ok(a.panes[a.at].id, a.tab + 1, if a.tabs[a.tab].zoom { "zoomed" } else { "normal" })
+            let (pid, tid) = a.ctl_active_ids()
+            let z = a.tab < a.tabs.len() && a.tabs[a.tab].zoom
+            ctl_ok(pid, tid, if z { "zoomed" } else { "normal" })
         }
         "even" => {
             a.act(.EvenPanes)
-            ctl_ok(a.panes[a.at].id, a.tab + 1, "even")
+            let (pid, tid) = a.ctl_active_ids()
+            ctl_ok(pid, tid, "even")
         }
         "send" => a.ctl_send(req),
         "key" => a.ctl_key(req),
         "action" => {
             let .Some(act) = parse_action(req.value) else { return ctl_err("There is no action `${req.value}`") }
             a.act(act)
-            let pid = if a.panes.is_empty() { 0 } else { a.panes[a.at].id }
-            let tid = if a.tabs.is_empty() { 0 } else { a.tab + 1 }
+            let (pid, tid) = a.ctl_active_ids()
             ctl_ok(pid, tid, req.value)
         }
         "shader" => a.ctl_shader(req),
         "background" => a.ctl_background(req.value),
         "opacity" => a.ctl_opacity(req.value),
         "title" => a.ctl_title(req),
-        "toast" => { a.say(req.text); ctl_ok(a.panes[a.at].id, a.tab + 1, req.text) }
+        "toast" => { a.say(req.text); let (pid, tid) = a.ctl_active_ids(); ctl_ok(pid, tid, req.text) }
         "reload" => {
             if a.gl_ready { a.reload() }
-            ctl_ok(a.panes[a.at].id, a.tab + 1, "reloaded")
+            let (pid, tid) = a.ctl_active_ids()
+            ctl_ok(pid, tid, "reloaded")
         }
         "status-item" => a.ctl_status_item(req),
         "badge" => a.ctl_badge(req),
@@ -424,7 +438,8 @@ priv fn App.ctl_run(mut a: App, req: CtlRequest) -> str needs { Host, std.sys.Fs
                 "" => {}
                 _ => return ctl_err("Use `on`, `off`, or `toggle`")
             }
-            ctl_ok(a.panes[a.at].id, a.tab + 1, if a.plugins.broadcast_on { "on" } else { "off" })
+            let (pid, tid) = a.ctl_active_ids()
+            ctl_ok(pid, tid, if a.plugins.broadcast_on { "on" } else { "off" })
         }
         "plugins" => {
             let list: Vec<CtlPluginItem> = []
@@ -448,11 +463,19 @@ priv fn App.ctl_open_picker(mut a: App, req_id: u32, req: CtlRequest) -> bool ne
     }
     if a.menu != .None { a.close_menu(false) }
     a.items.clear()
-    for raw in req.items {
-        let parts = raw.split("|")
-        let label = parts[0].clone()
-        let note = if parts.len() >= 2 { parts[1].clone() } else { "" }
-        let val = if parts.len() >= 3 { parts[2].clone() } else { label.clone() }
+    let max_items = std.num.min(req.items.len(), 2000)
+    for ii in 0..max_items {
+        let raw = req.items[ii]
+        let p1 = raw.find("|") ?? raw.len()
+        let label = raw[..p1].clone()
+        let note = ""
+        let val = label.clone()
+        if p1 < raw.len() {
+            let rest = raw[p1 + 1..]
+            let p2 = rest.find("|") ?? rest.len()
+            note = rest[..p2].clone()
+            if p2 < rest.len() { val = rest[p2 + 1..].clone() }
+        }
         a.items.push(Item { label, note, value: val })
     }
     a.plugins.picker_req_id = req_id
@@ -468,13 +491,16 @@ priv fn App.ctl_status_item(mut a: App, req: CtlRequest) -> str {
     let id = if req.id.is_empty() { "default" } else { req.id.clone() }
     a.plugins.pills.retain { p => p.id != id }
     if !req.text.is_empty() {
-        let pill = StatusPill { id: id.clone(), text: req.text.clone() }
+        if a.plugins.pills.len() >= 32 { return ctl_err("Too many status items (limit 32)") }
+        let txt = if req.text.len() > 256 { req.text[..256].clone() } else { req.text.clone() }
+        let pill = StatusPill { id: id.clone(), text: txt }
         if !req.color.is_empty() { if parse_color(req.color) is .Some(rgb) { pill.fg = rgb; pill.has_fg = true } }
         if !req.bg.is_empty() { if parse_color(req.bg) is .Some(rgb) { pill.bg = rgb; pill.has_bg = true } }
         a.plugins.pills.push(move pill)
     }
     a.dirty = true
-    ctl_ok(a.panes[a.at].id, a.tab + 1, if req.text.is_empty() { "cleared" } else { req.text })
+    let (pid, tid) = a.ctl_active_ids()
+    ctl_ok(pid, tid, if req.text.is_empty() { "cleared" } else { req.text })
 }
 
 priv fn App.ctl_badge(mut a: App, req: CtlRequest) -> str {
@@ -501,32 +527,36 @@ priv fn App.ctl_agent_state(mut a: App, req: CtlRequest) -> str needs { Host } {
 
 priv fn App.ctl_shader_var(mut a: App, req: CtlRequest) -> str {
     if req.index >= 8 { return ctl_err("Index must be 0..7") }
-    a.r.plugin_vars[req.index] = req.float_val
-    if req.index == 3 { a.plugins.reactive_state.audio = req.float_val }
-    else if req.index >= 4 { a.plugins.reactive_state.custom[req.index - 4] = req.float_val }
+    let v = req.float_val
+    if !(v >= -1.0e30 && v <= 1.0e30) { return ctl_err("`shader-var` value must be finite") }
+    a.r.plugin_vars[req.index] = v
+    if req.index == 3 { a.plugins.reactive_state.audio = v }
+    else if req.index >= 4 { a.plugins.reactive_state.custom[req.index - 4] = v }
     a.dirty = true
-    ctl_ok(a.panes[a.at].id, a.tab + 1, "${req.index}=${req.float_val}")
+    let (pid, tid) = a.ctl_active_ids()
+    ctl_ok(pid, tid, "${req.index}=$v")
 }
 
 priv fn App.ctl_session(mut a: App, req: CtlRequest) -> str needs { Host, std.sys.Fs } {
+    let (pid, tid) = a.ctl_active_ids()
     match req.value.lower() {
         "save" => match a.session_save(req.text) {
-            .Ok(path) => ctl_ok(a.panes[a.at].id, a.tab + 1, path)
+            .Ok(path) => ctl_ok(pid, tid, path)
             .Err(e) => ctl_err(e)
         }
         "restore" | "load" => match a.session_restore(req.text) {
-            .Ok(n) => ctl_ok(a.panes[a.at].id, a.tab + 1, n)
+            .Ok(n) => { let (np, nt) = a.ctl_active_ids(); ctl_ok(np, nt, n) }
             .Err(e) => ctl_err(e)
         }
         "delete" | "rm" => {
             if req.text.is_empty() { return ctl_err("Give a session name to delete") }
-            if delete_session(a.paths, req.text) { ctl_ok(a.panes[a.at].id, a.tab + 1, "deleted") }
+            if delete_session(a.paths, req.text) { ctl_ok(pid, tid, "deleted") }
             else { ctl_err("No saved session `${req.text}`") }
         }
         "list" | "" => {
             let names: Vec<str> = []
             for s in list_sessions(a.paths) { names.push("${s.name} (${s.tabs.len()} tabs)") }
-            ctl_ok(a.panes[a.at].id, a.tab + 1, if names.is_empty() { "No saved sessions." } else { std.text.join(names, "\n") })
+            ctl_ok(pid, tid, if names.is_empty() { "No saved sessions." } else { std.text.join(names, "\n") })
         }
         _ => ctl_err("Use `session save|restore|list|delete [NAME]`")
     }
@@ -848,21 +878,24 @@ priv fn App.ctl_background(mut a: App, value: str) -> str needs { Host, std.sys.
     }
     a.cfg.background = what.clone()
     if a.gl_ready { a.use_background(what) }
-    ctl_ok(a.panes[a.at].id, a.tab + 1, what)
+    let (pid, tid) = a.ctl_active_ids()
+    ctl_ok(pid, tid, what)
 }
 
 priv fn App.ctl_opacity(mut a: App, value: str) -> str needs { Host } {
+    let (pid, tid) = a.ctl_active_ids()
     if value == "toggle" {
         a.see_through = !a.see_through
         if a.gl_ready { a.show_opacity() }
-        return ctl_ok(a.panes[a.at].id, a.tab + 1, "${a.opacity()}")
+        return ctl_ok(pid, tid, "${a.opacity()}")
     }
     let v = std.num.parse_f32(value) ?? return ctl_err("`opacity = $value` is not valid")
-    if v < 0.0 || v > 1.0 { return ctl_err("`opacity` must be between 0 and 1") }
+    // Guard against NaN (`NaN < 0.0 || NaN > 1.0` is false in IEEE-754).
+    if !(v >= 0.0 && v <= 1.0) { return ctl_err("`opacity` must be between 0 and 1") }
     a.cfg.opacity = v
     a.see_through = false
     if a.gl_ready { a.show_opacity() }
-    ctl_ok(a.panes[a.at].id, a.tab + 1, "${a.opacity()}")
+    ctl_ok(pid, tid, "${a.opacity()}")
 }
 
 priv fn App.ctl_title(mut a: App, req: CtlRequest) -> str needs { Host } {
@@ -876,7 +909,8 @@ priv fn App.ctl_title(mut a: App, req: CtlRequest) -> str needs { Host } {
     a.start.title = req.title.clone()
     a.show_title()
     a.dirty = true
-    ctl_ok(a.panes[a.at].id, a.tab + 1, req.title)
+    let (pid, tid) = a.ctl_active_ids()
+    ctl_ok(pid, tid, req.title)
 }
 
 // ---- Client side (`kaiju ctl ...`) ----
@@ -884,7 +918,8 @@ priv fn App.ctl_title(mut a: App, req: CtlRequest) -> str needs { Host } {
 priv fn ctl_dir_path() -> str needs { Sys } {
     let buf: Vec<u8> = Vec.filled(256, 0u8)
     let n = Sys.ctl_dir(mut buf)
-    std.text.from_utf8_lossy(buf[..n])
+    let capped = std.num.min(n, buf.len())
+    std.text.from_utf8_lossy(buf[..capped])
 }
 
 priv fn ctl_rpc(socket: str, req_json: str) -> Result<str, str> needs { Sys } {

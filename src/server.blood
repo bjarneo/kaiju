@@ -216,6 +216,7 @@ pub fn start_server(base_start: Start, sock_path: str, inherited_fd: i32, print_
                 let sig = event.b
                 for wi in 0..hosted.len() {
                     if hosted[wi].client_id == cid {
+                        if hosted[wi].app.quit { break }
                         let _ = Sys.win_use(hosted[wi].app.win_id)
                         hosted[wi].app.handle_signal(sig)
                         break
@@ -227,6 +228,7 @@ pub fn start_server(base_start: Start, sock_path: str, inherited_fd: i32, print_
                 if event.a == 1 { default_dark = true }
                 else if event.a == 2 { default_dark = false }
                 for wi in 0..hosted.len() {
+                    if hosted[wi].app.quit { continue }
                     let _ = Sys.win_use(hosted[wi].app.win_id)
                     hosted[wi].app.handle_signal(event.a)
                 }
@@ -235,6 +237,7 @@ pub fn start_server(base_start: Start, sock_path: str, inherited_fd: i32, print_
             if event.kind == EV_CHANGED || event.kind == EV_RELOAD {
                 let fc = event.kind == EV_CHANGED && event.a != 0
                 for wi in 0..hosted.len() {
+                    if hosted[wi].app.quit { continue }
                     hosted[wi].app.reload_at = Sys.now() + 0.08
                     if fc { hosted[wi].app.reload_fonts = true }
                 }
@@ -244,6 +247,7 @@ pub fn start_server(base_start: Start, sock_path: str, inherited_fd: i32, print_
             let wid = event.win
             for wi in 0..hosted.len() {
                 if hosted[wi].app.win_id == wid {
+                    if hosted[wi].app.quit { break }
                     let _ = Sys.win_use(wid)
                     hosted[wi].app.event(event)
                     break
@@ -256,13 +260,21 @@ pub fn start_server(base_start: Start, sock_path: str, inherited_fd: i32, print_
         let wi: u64 = 0
         while wi < hosted.len() {
             let _ = Sys.win_use(hosted[wi].app.win_id)
-            if bits & 1 != 0 { hosted[wi].app.reap(mut buffer) }
+            if bits & 1 != 0 && !hosted[wi].app.quit { hosted[wi].app.reap(mut buffer) }
             if !hosted[wi].app.quit { hosted[wi].app.tick(now2) }
             if hosted[wi].app.quit {
                 let gone = hosted.remove(wi) ?? break
                 let wid = gone.app.win_id
                 let code = gone.app.code
-                for pane in gone.app.panes { Sys.hangup(pane.child); Sys.close_pty(pane.pty) }
+                if gone.app.plugins.workspace && gone.app.cfg.plugin_opt_bool("workspace", "auto-save", false) {
+                    let _ = gone.app.session_save("autosave")
+                }
+                for pane in gone.app.panes {
+                    gone.app.r.free_pictures(pane.term)
+                    Sys.hangup(pane.child)
+                    Sys.close_pty(pane.pty)
+                }
+                gone.app.r.drop_gl()
                 Sys.win_destroy(wid)
                 if gone.wait_client { Sys.server_reply(gone.client_id, "exit:${code & 255}", true) }
                 continue

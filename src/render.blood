@@ -340,6 +340,26 @@ pub fn Renderer.clear_compiled(mut r: Renderer) {
     for i in 0..r.pane_targets.len() { r.pane_targets[i].look = std.u64.MAX }
 }
 
+/// Free all GPU objects owned by this window's renderer (used when a server-hosted window closes).
+pub fn Renderer.drop_gl(mut r: Renderer) needs { Host } {
+    r.front.drop_gl()
+    r.back.drop_gl()
+    r.glow.drop_gl()
+    r.wide.drop_gl()
+    r.wide_half.drop_gl()
+    r.fade.drop_gl()
+    r.fade_next.drop_gl()
+    r.signs.drop_gl()
+    r.flat.drop_gl()
+    for i in 0..r.pane_targets.len() { r.pane_targets[i].drop_gl() }
+    r.pane_targets.clear()
+    if r.picture != 0 { Gl.delete_textures(1, r.picture); r.picture = 0; r.picture_w = 0; r.picture_h = 0 }
+    if r.plain_array != 0 { Gl.delete_arrays(1, r.plain_array); r.plain_array = 0 }
+    if r.quad_array != 0 { Gl.delete_arrays(1, r.quad_array); r.quad_array = 0 }
+    if r.quad_buffer != 0 { Gl.delete_buffers(1, r.quad_buffer); r.quad_buffer = 0 }
+    r.fonts.drop_gl()
+}
+
 /// Free GPU targets allocated for a pane that closed.
 pub fn Renderer.free_pane_targets(mut r: Renderer, pane_id: u64) needs { Host } {
     if r.quad_program == 0 { return }

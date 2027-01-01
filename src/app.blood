@@ -617,6 +617,7 @@ priv fn App.arrange(mut a: App) needs { Host } {
     a.views.clear()
     a.holes.clear()
     a.edges.clear()
+    if a.grip is .Some(_) { a.grip = .None }
     for i in 0..a.panes.len() { a.panes[i].shown = false }
     let defer_fit = (a.state_bits & WIN_RESIZING) != 0 && a.cfg.resize_delay_ms > 0
     if defer_fit { a.resize_due = Sys.now() + a.cfg.resize_delay_ms.to_f64() / 1000.0 } else { a.resize_due = 0.0 }
@@ -2692,6 +2693,7 @@ priv fn App.edge_under(a: App) -> Option<u64> {
 }
 
 priv fn App.move_grip(mut a: App, g: u64, snap: bool) needs { Host } {
+    if g >= a.edges.len() || a.tab >= a.tabs.len() { a.grip = .None; return }
     let (x, y) = a.pointer()
     let to = (if a.edges[g].across { x } else { y }) - a.grip_at
     let gap = a.gap()
@@ -4073,7 +4075,7 @@ priv fn App.take(mut a: App, s: Shot) -> Result<u8, str> needs { Host, std.sys.F
         let ptys = Vec.from_fn(a.panes.len()) { i => Pty { fd: if a.panes[i].ended { -1 } else { a.panes[i].pty } } }
         let bits = Sys.wait(mut ptys, 10)
         for i in 0..ptys.len() { if ptys[i].ready & 1 != 0 { while a.pull(i, mut buffer) > 0 {} } }
-        while Sys.next(mut event) { a.event(event) }
+        while Sys.next(mut event) { a.event(event); if a.quit { break } }
         if bits & 1 != 0 { a.start.hold = true; a.reap(mut buffer) }
         if sent < s.keys.len() && Sys.now() - start > s.wait * 0.6 * (sent + 1).to_f64() / (s.keys.len() + 1).to_f64() {
             let key = s.keys[sent].clone()

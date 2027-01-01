@@ -359,6 +359,7 @@ pub fn Term.visible_text(t: Term) -> str {
 
 /// The history and the screen, for an editor or a pager.
 pub fn Term.all_text(t: Term) -> str {
+    if t.grid.count == 0 || t.cols == 0 { return "" }
     let first = t.grid.dropped
     t.text_of(Range { from: Point { row: first, col: 0 }, to: Point { row: first + t.grid.count - 1, col: t.cols - 1 } }).trim_end()
 }

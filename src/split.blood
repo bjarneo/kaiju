@@ -133,15 +133,18 @@ priv fn Part.divide_at(p: Part, area: Area, gap: u64, path: [u64], mut places: V
     let n = p.parts.len()
     if n == 0 { places.push(Place { pane: p.pane, area }); return }
     let start = if p.across { area.x } else { area.y }
-    let room = (if p.across { area.w } else { area.h }).saturating_sub(gap * (n - 1))
     let total = p.total()
+    if total <= 0.0 { total = n.to_f32() }
+    let eff_gap = if gap * (n - 1) >= (if p.across { area.w } else { area.h }) { 0 } else { gap }
+    let room = (if p.across { area.w } else { area.h }).saturating_sub(eff_gap * (n - 1))
     let sum: f32 = 0.0
     for i in 0..n {
         // The ends come from the sums, so the parts fill the room without a rest.
         let from = std.f32.round(room.to_f32() * sum / total).to_u64()
-        sum += p.parts[i].size
+        let w_i = if p.parts[i].size > 0.0 { p.parts[i].size } else { 1.0 }
+        sum += w_i
         let to = std.num.min(std.f32.round(room.to_f32() * sum / total).to_u64(), room)
-        let at = start + from + gap * i
+        let at = start + from + eff_gap * i
         let size = to.saturating_sub(from)
         let way = path.to_vec()
         way.push(i)
@@ -149,7 +152,7 @@ priv fn Part.divide_at(p: Part, area: Area, gap: u64, path: [u64], mut places: V
         if i + 1 == n { break }
         edges.push(Edge {
             path: path.to_vec(), at: i, across: p.across, start, room
-            area: if p.across { Area { x: at + size, y: area.y, w: gap, h: area.h } } else { Area { x: area.x, y: at + size, w: area.w, h: gap } }
+            area: if p.across { Area { x: at + size, y: area.y, w: eff_gap, h: area.h } } else { Area { x: area.x, y: at + size, w: area.w, h: eff_gap } }
         })
     }
 }
@@ -167,12 +170,18 @@ pub fn Part.move_edge(mut p: Part, e: Edge, to: f32, snap: bool, gap: u64) -> f3
 }
 
 priv fn Part.move_at(mut p: Part, e: Edge, depth: u64, percent: f32) -> f32 {
-    if depth < e.path.len() { return p.parts[e.path[depth]].move_at(e, depth + 1, percent) }
+    if depth < e.path.len() {
+        let idx = e.path[depth]
+        if idx >= p.parts.len() { return 0.0 }
+        return p.parts[idx].move_at(e, depth + 1, percent)
+    }
+    if e.at + 1 >= p.parts.len() { return 0.0 }
     let total = p.total()
+    if total <= 0.0 { return 0.0 }
     let before: f32 = 0.0
     for i in 0..e.at { before += p.parts[i].size }
     let pair = p.parts[e.at].size + p.parts[e.at + 1].size
-    let least = std.f32.min(total * LEAST / 100.0, pair / 2.0)
+    let least = std.f32.min(total * LEAST / 100.0, pair * 0.25)
     let size = std.f32.clamp(percent / 100.0 * total - before, least, pair - least)
     p.parts[e.at].size = size
     p.parts[e.at + 1].size = pair - size
@@ -181,7 +190,13 @@ priv fn Part.move_at(mut p: Part, e: Edge, depth: u64, percent: f32) -> f32 {
 
 /// Give the two parts next to a gap the same size.
 pub fn Part.even_edge(mut p: Part, e: Edge, depth: u64) {
-    if depth < e.path.len() { p.parts[e.path[depth]].even_edge(e, depth + 1); return }
+    if depth < e.path.len() {
+        let idx = e.path[depth]
+        if idx >= p.parts.len() { return }
+        p.parts[idx].even_edge(e, depth + 1)
+        return
+    }
+    if e.at + 1 >= p.parts.len() { return }
     let half = (p.parts[e.at].size + p.parts[e.at + 1].size) / 2.0
     p.parts[e.at].size = half
     p.parts[e.at + 1].size = half
@@ -229,6 +244,7 @@ pub fn panes_at(places: [Place], pane: u64, side: Side) -> Vec<u64> {
         if me.pane != pane { continue }
         let a = me.area
         for other in places {
+            if other.pane == pane { continue }
             let b = other.area
             let level = a.y < b.y + b.h && b.y < a.y + a.h
             let above = a.x < b.x + b.w && b.x < a.x + a.w
@@ -478,7 +494,10 @@ pub fn Preset.tree(p: Preset, panes: [u64]) -> Part {
         if panes.len() > leaves {
             for k in leaves..panes.len() {
                 if p.more == .Next && !base.parts.is_empty() {
-                    base.parts.push(one_pane(panes[k]))
+                    let avg = base.total() / base.parts.len().to_f32()
+                    let extra = one_pane(panes[k])
+                    extra.size = if avg > 0.0 { avg } else { 1.0 }
+                    base.parts.push(move extra)
                 } else {
                     let target = if p.more == .First { panes[0] } else { panes[k - 1] }
                     let pa = base.parent_across(target, base.across) ?? base.across
@@ -572,8 +591,12 @@ pub fn Tab.add(mut t: Tab, pane: u64, across: bool) {
         t.tree = p.tree(t.order)
         return
     }
-    let _ = t.tree.split(t.focus, pane, across)
-    let at = t.order.find_index { id => id == t.focus } ?? t.order.len() - 1
+    if !t.tree.split(t.focus, pane, across) {
+        if t.order.is_empty() { t.tree = one_pane(pane); t.focus = pane }
+        else { let _ = t.tree.split(t.order[t.order.len() - 1], pane, across) }
+    }
+    if t.order.is_empty() { t.order.push(pane); return }
+    let at = t.order.find_index { id => id == t.focus } ?? (t.order.len() - 1)
     t.order.insert(at + 1, pane) ?? ()
 }
 

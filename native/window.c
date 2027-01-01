@@ -46,50 +46,91 @@ typedef struct { KjEvent e; char *text; } Queued;
 static Queued *queue;
 static size_t queue_len, queue_cap, queue_at;
 static char *given;
+static size_t given_len;
 
 void kj_push(KjEvent e, const char *text, size_t len) {
     if (queue_len == queue_cap) {
-        queue_cap = queue_cap ? queue_cap * 2 : 64;
-        queue = realloc(queue, queue_cap * sizeof *queue);
+        size_t next_cap = queue_cap ? queue_cap * 2 : 64;
+        Queued *next = realloc(queue, next_cap * sizeof *queue);
+        if (!next) return;
+        queue = next;
+        queue_cap = next_cap;
     }
     char *copy = NULL;
-    if (len) { copy = malloc(len); memcpy(copy, text, len); }
-    e.text_len = len;
+    if (len) {
+        copy = malloc(len);
+        if (!copy) return;
+        memcpy(copy, text, len);
+    }
+    e.text_len = (uint32_t)(len > UINT32_MAX ? UINT32_MAX : len);
     queue[queue_len++] = (Queued){e, copy};
 }
 
 void kj_push_owned(KjEvent e, char *data) {
-    kj_push(e, NULL, 0);
-    queue[queue_len - 1].text = data;
+    if (queue_len == queue_cap) {
+        size_t next_cap = queue_cap ? queue_cap * 2 : 64;
+        Queued *next = realloc(queue, next_cap * sizeof *queue);
+        if (!next) { free(data); return; }
+        queue = next;
+        queue_cap = next_cap;
+    }
+    queue[queue_len++] = (Queued){e, data};
 }
 const void *kj_given(void) { return given; }
 
 bool kj_next(KjEvent *e) {
     free(given);
     given = NULL;
+    given_len = 0;
     if (queue_at == queue_len) { queue_at = queue_len = 0; return false; }
     *e = queue[queue_at].e;
-    given = queue[queue_at++].text;
+    given = queue[queue_at].text;
+    given_len = e->text_len;
+    queue_at++;
     return true;
 }
 
-void kj_text(uint8_t *to, size_t room) { if (given) memcpy(to, given, room); }
+void kj_text(uint8_t *to, size_t room) {
+    if (given && room > 0) {
+        size_t n = room < given_len ? room : given_len;
+        memcpy(to, given, n);
+    }
+}
 
 // ---- Files to wait for ----
 
-typedef struct { int fd; short events; void (*ready)(int fd, void *data); void *data; } Watch;
-static Watch watches[128];
+#define MAX_WATCHES 256
+
+typedef struct { int fd; short events; void (*ready)(int fd, void *data); void *data; uint64_t gen; } Watch;
+static Watch watches[MAX_WATCHES];
 static size_t watch_count;
+static uint64_t next_watch_gen = 1;
 
 static void watch(int fd, short events, void (*ready)(int, void *), void *data) {
-    if (watch_count < 128) watches[watch_count++] = (Watch){fd, events, ready, data};
+    if (fd < 0) return;
+    for (size_t i = 0; i < watch_count; i++) {
+        if (watches[i].fd == fd) {
+            watches[i] = (Watch){fd, events, ready, data, next_watch_gen++};
+            return;
+        }
+    }
+    if (watch_count < MAX_WATCHES) watches[watch_count++] = (Watch){fd, events, ready, data, next_watch_gen++};
 }
 void kj_watch_fd(int fd, void (*ready)(int, void *), void *data) { watch(fd, POLLIN, ready, data); }
 void kj_watch_fd_events(int fd, short events, void (*ready)(int, void *), void *data) { watch(fd, events, ready, data); }
 static void unwatch(int fd) {
-    for (size_t i = 0; i < watch_count; i++) if (watches[i].fd == fd) { watches[i] = watches[--watch_count]; return; }
+    for (size_t i = 0; i < watch_count; i++) {
+        if (watches[i].fd == fd) { watches[i] = watches[--watch_count]; return; }
+    }
 }
 void kj_unwatch_fd(int fd) { unwatch(fd); }
+
+static bool watch_active(int fd, uint64_t gen) {
+    for (size_t i = 0; i < watch_count; i++) {
+        if (watches[i].fd == fd && watches[i].gen == gen) return true;
+    }
+    return false;
+}
 
 // ---- Outputs (for DPI and monitor size queries) ----
 
@@ -98,6 +139,7 @@ typedef struct {
     uint32_t name;
     int32_t phys_w, phys_h;
     int32_t mode_w, mode_h;
+    int32_t scale;
     float dpi;
 } OutputInfo;
 
@@ -117,7 +159,10 @@ static void on_out_mode(void *d, struct wl_output *out, uint32_t flags, int32_t 
     if (flags & WL_OUTPUT_MODE_CURRENT) { o->mode_w = w; o->mode_h = h; update_output_dpi(o); }
 }
 static void on_out_done(void *d, struct wl_output *out) {}
-static void on_out_scale(void *d, struct wl_output *out, int32_t factor) {}
+static void on_out_scale(void *d, struct wl_output *out, int32_t factor) {
+    OutputInfo *o = d;
+    if (o && factor > 0) o->scale = factor;
+}
 static void on_out_name(void *d, struct wl_output *out, const char *name) {}
 static void on_out_desc(void *d, struct wl_output *out, const char *desc) {}
 static const struct wl_output_listener output_listener = {on_out_geom, on_out_mode, on_out_done, on_out_scale, on_out_name, on_out_desc};
@@ -233,7 +278,11 @@ static void apply_size(Win *w) {
     if (pw < 1) pw = 1;
     if (ph < 1) ph = 1;
     if (w->egl_window) wl_egl_window_resize(w->egl_window, pw, ph, 0, 0);
-    if (w->viewport) wp_viewport_set_destination(w->viewport, w->width, w->height);
+    if (w->viewport) {
+        wp_viewport_set_destination(w->viewport, w->width, w->height);
+    } else if (w->surface && wl_surface_get_version(w->surface) >= 3 && w->scale >= 120 && w->scale % 120 == 0) {
+        wl_surface_set_buffer_scale(w->surface, (int32_t)(w->scale / 120));
+    }
     kj_push((KjEvent){.kind = EV_RESIZE, .win = w->id, .a = (uint32_t)pw, .b = (uint32_t)ph, .c = w->scale, .d = (w->state_bits & WIN_FULLSCREEN) ? 1 : 0}, NULL, 0);
 }
 
@@ -304,9 +353,20 @@ static const struct wp_fractional_scale_v1_listener scale_listener = {on_scale};
 
 static void on_surface_enter(void *d, struct wl_surface *s, struct wl_output *o) {
     Win *w = d;
-    for (int i = 0; i < MAX_OUTPUTS; i++) if (outputs[i] && outputs[i]->output == o) { w->output = outputs[i]; break; }
+    for (int i = 0; i < MAX_OUTPUTS; i++) {
+        if (outputs[i] && outputs[i]->output == o) {
+            w->output = outputs[i];
+            if (!scales && wl_surface_get_version(s) < 6 && outputs[i]->scale > 0) {
+                on_scale(w, NULL, (uint32_t)outputs[i]->scale * 120);
+            }
+            break;
+        }
+    }
 }
-static void on_surface_leave(void *d, struct wl_surface *s, struct wl_output *o) {}
+static void on_surface_leave(void *d, struct wl_surface *s, struct wl_output *o) {
+    Win *w = d;
+    if (w && w->output && w->output->output == o) w->output = NULL;
+}
 static void on_buffer_scale(void *d, struct wl_surface *s, int32_t factor) {
     Win *w = d;
     if (!scales && w && factor > 0) on_scale(w, NULL, (uint32_t)factor * 120);
@@ -425,6 +485,7 @@ static void send_key(uint32_t key, uint32_t action) {
         case XKB_COMPOSE_CANCELLED: xkb_compose_state_reset(compose); return;
         case XKB_COMPOSE_COMPOSED:
             len = xkb_compose_state_get_utf8(compose, text, sizeof text);
+            if (len >= (int)sizeof text) len = (int)sizeof text - 1;
             sym = xkb_compose_state_get_one_sym(compose);
             xkb_compose_state_reset(compose);
             break;
@@ -432,8 +493,13 @@ static void send_key(uint32_t key, uint32_t action) {
         }
     }
     if (!len) {
-        len = xkb_keysym_to_utf8(sym, text, sizeof text);
-        if (len > 0) len--;
+        if (sym != XKB_KEY_NoSymbol) {
+            len = xkb_keysym_to_utf8(sym, text, sizeof text);
+            if (len > 0) len--;
+        } else {
+            len = xkb_state_key_get_utf8(keys, code, text, sizeof text);
+            if (len >= (int)sizeof text) len = (int)sizeof text - 1;
+        }
     }
     kj_push((KjEvent){.kind = EV_KEY, .win = key_win->id, .a = action, .b = sym,
                       .c = plain_sym(keymap, code, xkb_state_key_get_layout(keys, code)),
@@ -477,7 +543,10 @@ static void on_mods(void *d, struct wl_keyboard *k, uint32_t s, uint32_t down, u
         kj_push((KjEvent){.kind = EV_MOTION, .win = ptr_win->id, .x = pointer_x * ptr_win->scale / 120, .y = pointer_y * ptr_win->scale / 120, .mods = mods, .a = 1}, NULL, 0);
     }
 }
-static void on_repeat_info(void *d, struct wl_keyboard *k, int32_t rate, int32_t delay) { repeat_rate = rate; repeat_delay = delay; }
+static void on_repeat_info(void *d, struct wl_keyboard *k, int32_t rate, int32_t delay) {
+    repeat_rate = rate > 0 ? rate : 0;
+    repeat_delay = delay >= 0 ? delay : 0;
+}
 static const struct wl_keyboard_listener keyboard_listener = {on_keymap, on_key_enter, on_key_leave, on_key, on_mods, on_repeat_info};
 
 uint32_t kj_keysym(const uint8_t *name, size_t len) {
@@ -494,12 +563,11 @@ uint32_t kj_keysym(const uint8_t *name, size_t len) {
 static struct { double x, y; int32_t steps_x, steps_y; bool any; } scroll;
 
 static void apply_pointer(Win *w) {
-    if (!w || !pointer || !pointer_serial || ptr_win != w) return;
+    if (!w || !pointer || !pointer_serial || ptr_win != w || !shapes) return;
     if (w->pointer_hidden) {
         wl_pointer_set_cursor(pointer, pointer_serial, NULL, 0, 0);
         return;
     }
-    if (!shapes) return;
     if (!shape_device) shape_device = wp_cursor_shape_manager_v1_get_pointer(shapes, pointer);
     wp_cursor_shape_device_v1_set_shape(shape_device, pointer_serial, w->pointer_shape);
 }
@@ -621,6 +689,7 @@ static Win *ime_win;
 
 static void on_input_enter(void *d, struct zwp_text_input_v3 *t, struct wl_surface *s) {
     ime_win = win_by_surface(s);
+    if (ime_win) memset(ime_win->ime_rect, 0, sizeof ime_win->ime_rect);
     if (ime_user_enabled) {
         zwp_text_input_v3_enable(t);
         zwp_text_input_v3_set_content_type(t, ZWP_TEXT_INPUT_V3_CONTENT_HINT_NONE, ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_TERMINAL);
@@ -630,6 +699,9 @@ static void on_input_enter(void *d, struct zwp_text_input_v3 *t, struct wl_surfa
 static void on_input_leave(void *d, struct zwp_text_input_v3 *t, struct wl_surface *s) {
     zwp_text_input_v3_disable(t);
     zwp_text_input_v3_commit(t);
+    free(preedit); free(commit);
+    preedit = commit = NULL;
+    preedit_at = -1;
     if (ime_win) kj_push((KjEvent){.kind = EV_PREEDIT, .win = ime_win->id}, NULL, 0);
     ime_win = NULL;
 }
@@ -653,6 +725,7 @@ void kj_ime_enable(bool on) {
     ime_user_enabled = on;
     if (!text_input || egl_pending) return;
     if (on && ime_win) {
+        memset(ime_win->ime_rect, 0, sizeof ime_win->ime_rect);
         zwp_text_input_v3_enable(text_input);
         zwp_text_input_v3_set_content_type(text_input, ZWP_TEXT_INPUT_V3_CONTENT_HINT_NONE, ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_TERMINAL);
     } else {
@@ -673,18 +746,31 @@ void kj_input_at(int32_t x, int32_t y, int32_t w, int32_t h) {
 
 // ---- Clipboard ----
 
-typedef struct { bool text, utf8, files; } Offer;
+typedef struct { bool text, utf8, utf8_upper, utf8_string, files; } Offer;
 typedef struct { char *text; size_t len; } Source;
 typedef struct { char *text; size_t len, at; } Sending;
-typedef struct { char *text; size_t len, cap; uint32_t kind, win, primary; } Receiving;
+typedef struct { char *text; size_t len, cap; uint32_t kind, win, primary; struct wl_data_offer *dnd_offer; } Receiving;
 
 static struct wl_data_offer *selection, *drag;
 static struct zwp_primary_selection_offer_v1 *primary;
 
+static void drop_offer(struct wl_data_offer *o);
+
 static void note_mime(Offer *o, const char *mime) {
+    if (!o || !mime) return;
     if (!strcmp(mime, "text/plain;charset=utf-8")) o->utf8 = true;
-    if (!strcmp(mime, "text/plain") || !strcmp(mime, "UTF8_STRING")) o->text = true;
-    if (!strcmp(mime, "text/uri-list")) o->files = true;
+    else if (!strcmp(mime, "text/plain;charset=UTF-8")) o->utf8_upper = true;
+    else if (!strcmp(mime, "UTF8_STRING")) o->utf8_string = true;
+    else if (!strcmp(mime, "text/plain")) o->text = true;
+    else if (!strcmp(mime, "text/uri-list")) o->files = true;
+}
+static const char *pick_text_mime(const Offer *o) {
+    if (!o) return NULL;
+    if (o->utf8) return "text/plain;charset=utf-8";
+    if (o->utf8_upper) return "text/plain;charset=UTF-8";
+    if (o->utf8_string) return "UTF8_STRING";
+    if (o->text) return "text/plain";
+    return NULL;
 }
 static void on_offer_mime(void *d, struct wl_data_offer *o, const char *mime) { note_mime(d, mime); }
 static void on_offer_actions(void *d, struct wl_data_offer *o, uint32_t a) {}
@@ -696,24 +782,37 @@ static const struct zwp_primary_selection_offer_v1_listener primary_offer_listen
 static void receive_more(int fd, void *data) {
     Receiving *r = data;
     while (true) {
-        if (r->cap - r->len < 65536) { r->cap = r->cap ? r->cap * 2 : 131072; r->text = realloc(r->text, r->cap); }
+        if (r->len >= (256u << 20)) break;
+        if (r->cap - r->len < 65536) {
+            size_t next_cap = r->cap ? r->cap * 2 : 131072;
+            if (next_cap > (256u << 20)) next_cap = (256u << 20);
+            char *next = realloc(r->text, next_cap);
+            if (!next) break;
+            r->text = next;
+            r->cap = next_cap;
+        }
         ssize_t n = read(fd, r->text + r->len, r->cap - r->len);
-        if (n > 0 && r->len < 256u << 20) { r->len += n; continue; }
+        if (n > 0) { r->len += (size_t)n; continue; }
         if (n < 0 && (errno == EAGAIN || errno == EINTR)) return;
         break;
     }
-    kj_push((KjEvent){.kind = r->kind, .win = r->win, .a = r->primary}, r->text, r->len);
+    if (r->dnd_offer) {
+        if (wl_data_offer_get_version(r->dnd_offer) >= 3) wl_data_offer_finish(r->dnd_offer);
+        if (r->dnd_offer != selection) drop_offer(r->dnd_offer);
+    }
+    KjEvent ev = {.kind = r->kind, .win = r->win, .a = r->primary, .text_len = (uint32_t)(r->len > UINT32_MAX ? UINT32_MAX : r->len)};
+    kj_push_owned(ev, r->text);
     unwatch(fd);
     close(fd);
-    free(r->text);
     free(r);
 }
-static int receive(uint32_t kind, uint32_t win, uint32_t is_primary, int *write_end) {
+static int receive(uint32_t kind, uint32_t win, uint32_t is_primary, struct wl_data_offer *dnd_offer, int *write_end) {
     int p[2];
     if (pipe2(p, O_CLOEXEC)) return -1;
     fcntl(p[0], F_SETFL, O_NONBLOCK);
     Receiving *r = calloc(1, sizeof *r);
-    r->kind = kind; r->win = win; r->primary = is_primary;
+    if (!r) { close(p[0]); close(p[1]); return -1; }
+    r->kind = kind; r->win = win; r->primary = is_primary; r->dnd_offer = dnd_offer;
     kj_watch_fd(p[0], receive_more, r);
     *write_end = p[1];
     return p[0];
@@ -727,25 +826,35 @@ static void drop_offer(struct wl_data_offer *o) {
 static void on_data_offer(void *d, struct wl_data_device *v, struct wl_data_offer *o) { wl_data_offer_add_listener(o, &offer_listener, calloc(1, sizeof(Offer))); }
 static void on_selection(void *d, struct wl_data_device *v, struct wl_data_offer *o) { drop_offer(selection); selection = o; }
 static void on_drag_enter(void *d, struct wl_data_device *v, uint32_t s, struct wl_surface *f, wl_fixed_t x, wl_fixed_t y, struct wl_data_offer *o) {
+    if (drag && drag != o && drag != selection) drop_offer(drag);
     drag = o;
     dnd_win = win_by_surface(f);
     if (!o) return;
     Offer *mimes = wl_data_offer_get_user_data(o);
-    wl_data_offer_accept(o, s, mimes->files ? "text/uri-list" : mimes->utf8 ? "text/plain;charset=utf-8" : mimes->text ? "text/plain" : NULL);
-    wl_data_offer_set_actions(o, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
+    const char *mime = (mimes && mimes->files) ? "text/uri-list" : pick_text_mime(mimes);
+    wl_data_offer_accept(o, s, mime);
+    if (wl_data_offer_get_version(o) >= 3) {
+        uint32_t act = mime ? WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY : WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE;
+        wl_data_offer_set_actions(o, act, act);
+    }
 }
 static void on_drag_leave(void *d, struct wl_data_device *v) { if (drag != selection) drop_offer(drag); drag = NULL; dnd_win = NULL; }
 static void on_drag_motion(void *d, struct wl_data_device *v, uint32_t t, wl_fixed_t x, wl_fixed_t y) {}
 static void on_drop(void *d, struct wl_data_device *v) {
-    if (!drag) return;
-    Offer *mimes = wl_data_offer_get_user_data(drag);
+    struct wl_data_offer *o = drag;
+    drag = NULL;
+    if (!o) return;
+    Offer *mimes = wl_data_offer_get_user_data(o);
     uint32_t wid = dnd_win ? dnd_win->id : (cur_win ? cur_win->id : 0);
-    int to;
-    if ((mimes->files || mimes->utf8 || mimes->text) && receive(mimes->files ? EV_DROP : EV_PASTE, wid, 0, &to) >= 0) {
-        wl_data_offer_receive(drag, mimes->files ? "text/uri-list" : mimes->utf8 ? "text/plain;charset=utf-8" : "text/plain", to);
+    const char *mime = (mimes && mimes->files) ? "text/uri-list" : pick_text_mime(mimes);
+    int to = -1;
+    if (mime && receive(mimes->files ? EV_DROP : EV_PASTE, wid, 0, o, &to) >= 0) {
+        wl_data_offer_receive(o, mime, to);
         close(to);
-        wl_data_offer_finish(drag);
+        return;
     }
+    if (wl_data_offer_get_version(o) >= 3) wl_data_offer_finish(o);
+    if (o != selection) drop_offer(o);
 }
 static const struct wl_data_device_listener data_listener = {on_data_offer, on_drag_enter, on_drag_leave, on_drag_motion, on_drop, on_selection};
 
@@ -761,10 +870,10 @@ static const struct zwp_primary_selection_device_v1_listener primary_listener = 
 bool kj_paste(bool from_primary) {
     if (egl_pending || !cur_win) return false;
     Offer *mimes = from_primary ? (primary ? zwp_primary_selection_offer_v1_get_user_data(primary) : NULL) : (selection ? wl_data_offer_get_user_data(selection) : NULL);
-    if (!mimes || !(mimes->utf8 || mimes->text)) return false;
-    const char *mime = mimes->utf8 ? "text/plain;charset=utf-8" : "text/plain";
+    const char *mime = pick_text_mime(mimes);
+    if (!mime) return false;
     int to;
-    if (receive(EV_PASTE, cur_win->id, from_primary, &to) < 0) return false;
+    if (receive(EV_PASTE, cur_win->id, from_primary, NULL, &to) < 0) return false;
     if (from_primary) zwp_primary_selection_offer_v1_receive(primary, mime, to); else wl_data_offer_receive(selection, mime, to);
     close(to);
     return true;
@@ -885,7 +994,7 @@ static const struct wl_registry_listener registry_listener = {on_global, on_glob
 static void on_signal(int fd, void *data) {
     struct signalfd_siginfo s;
     while (read(fd, &s, sizeof s) == sizeof s) {
-        if (s.ssi_signo == SIGCHLD) child_ended = true;
+        if (s.ssi_signo == SIGCHLD) { child_ended = true; kj_reap_notifies(); }
         else if (s.ssi_signo == SIGUSR1) kj_push((KjEvent){.kind = EV_SIGNAL, .a = 1}, NULL, 0);
         else if (s.ssi_signo == SIGUSR2) kj_push((KjEvent){.kind = EV_SIGNAL, .a = 2}, NULL, 0);
         else if (s.ssi_signo == SIGHUP) kj_push((KjEvent){.kind = EV_SIGNAL, .a = 3}, NULL, 0);
@@ -916,7 +1025,7 @@ bool kj_connect(void) {
     display = wl_display_connect(NULL);
     if (!display) return false;
     repeat_fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
-    kj_watch_fd(repeat_fd, on_repeat, NULL);
+    if (repeat_fd >= 0) kj_watch_fd(repeat_fd, on_repeat, NULL);
     wl_registry_add_listener(wl_display_get_registry(display), &registry_listener, NULL);
     wl_display_roundtrip(display);
     if (wm) xdg_wm_base_add_listener(wm, &wm_listener, NULL);
@@ -943,15 +1052,16 @@ static bool make_context(EGLConfig config) {
 }
 
 static bool choose_with_bits(EGLConfig *config, EGLint kind, EGLint rgb, EGLint alpha) {
-    EGLint want[] = {EGL_SURFACE_TYPE, kind, EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT, EGL_RED_SIZE, rgb, EGL_GREEN_SIZE, rgb, EGL_BLUE_SIZE, rgb, EGL_ALPHA_SIZE, alpha, EGL_NONE};
+    EGLint want[] = {EGL_SURFACE_TYPE, kind, EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT, EGL_SAMPLES, 0, EGL_RED_SIZE, rgb, EGL_GREEN_SIZE, rgb, EGL_BLUE_SIZE, rgb, EGL_ALPHA_SIZE, alpha, EGL_NONE};
     EGLConfig all[128];
     EGLint n = 0;
     if (!eglChooseConfig(egl, want, all, 128, &n) || n < 1) return false;
     *config = all[0];
     for (EGLint i = 0; i < n; i++) {
-        EGLint r;
+        EGLint r = 0, a = 0;
         eglGetConfigAttrib(egl, all[i], EGL_RED_SIZE, &r);
-        if (r == rgb) { *config = all[i]; break; }
+        eglGetConfigAttrib(egl, all[i], EGL_ALPHA_SIZE, &a);
+        if (r == rgb && a == alpha) { *config = all[i]; break; }
     }
     return true;
 }
@@ -960,7 +1070,8 @@ static bool choose(EGLConfig *config, EGLint kind) {
     if (!eglInitialize(egl, NULL, NULL) || !eglBindAPI(EGL_OPENGL_API)) return false;
     if (preferred_depth == 16 && choose_with_bits(config, kind, 16, 16)) return true;
     if ((preferred_depth == 10 || preferred_depth == 16) && choose_with_bits(config, kind, 10, 2)) return true;
-    return choose_with_bits(config, kind, 8, 8);
+    if (choose_with_bits(config, kind, 8, 8)) return true;
+    return choose_with_bits(config, kind, 8, 0);
 }
 
 static void *egl_init_worker(void *arg) {
@@ -1044,6 +1155,8 @@ int32_t kj_init_gl_headless(void) {
     return 0;
 }
 
+void kj_win_destroy(uint32_t id);
+
 // Create a new window (for server mode or multi-window). Returns win_id (0 on failure).
 uint32_t kj_win_create(const uint8_t *title, size_t title_len, const uint8_t *app_id, size_t app_len,
                        const uint8_t *tag, size_t tag_len, int32_t w, int32_t h,
@@ -1057,18 +1170,7 @@ uint32_t kj_win_create(const uint8_t *title, size_t title_len, const uint8_t *ap
     bool ok = init_wl_window(win, name, id, t, csd_pref, maximized, fullscreen);
     free(name); free(id); free(t);
     if (!ok || !attach_win_egl(win)) {
-        // Cleanup failed window.
-        for (int i = 0; i < MAX_WINDOWS; i++) if (wins[i] == win) { wins[i] = NULL; break; }
-        if (win->egl_surface != EGL_NO_SURFACE) eglDestroySurface(egl, win->egl_surface);
-        if (win->egl_window) wl_egl_window_destroy(win->egl_window);
-        if (win->bg_effect) ext_background_effect_surface_v1_destroy(win->bg_effect);
-        if (win->decoration) zxdg_toplevel_decoration_v1_destroy(win->decoration);
-        if (win->frac_scale) wp_fractional_scale_v1_destroy(win->frac_scale);
-        if (win->viewport) wp_viewport_destroy(win->viewport);
-        if (win->toplevel) xdg_toplevel_destroy(win->toplevel);
-        if (win->shell_surface) xdg_surface_destroy(win->shell_surface);
-        if (win->surface) wl_surface_destroy(win->surface);
-        free(win);
+        kj_win_destroy(win->id);
         return 0;
     }
     cur_win = win;
@@ -1079,7 +1181,7 @@ void kj_win_destroy(uint32_t id) {
     Win *w = win_by_id(id);
     if (!w) return;
     for (int i = 0; i < MAX_WINDOWS; i++) if (wins[i] == w) { wins[i] = NULL; break; }
-    if (key_win == w) key_win = NULL;
+    if (key_win == w) { stop_repeat(); key_win = NULL; }
     if (ptr_win == w) ptr_win = NULL;
     if (dnd_win == w) dnd_win = NULL;
     if (ime_win == w) ime_win = NULL;
@@ -1140,7 +1242,7 @@ int32_t kj_open_surface(const uint8_t *title, size_t title_len, const uint8_t *a
     char *name = strndup((const char *)title, title_len), *id = strndup((const char *)app_id, app_len);
     bool ok = init_wl_window(win, name, id, open_tag, open_csd_pref, open_maximized, open_fullscreen);
     free(name); free(id);
-    if (!ok) return 3;
+    if (!ok) { kj_win_destroy(win->id); return 3; }
 
     egl_done_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     atomic_store_explicit(&egl_done, false, memory_order_relaxed);
@@ -1200,7 +1302,8 @@ void kj_size(int32_t *w, int32_t *h, uint32_t *s) {
 }
 
 void kj_win_metrics(float *dpi, uint32_t *screen_w, uint32_t *screen_h, uint32_t *state_bits) {
-    OutputInfo *o = (cur_win && cur_win->output) ? cur_win->output : outputs[0];
+    OutputInfo *o = (cur_win && cur_win->output) ? cur_win->output : NULL;
+    if (!o) for (int i = 0; i < MAX_OUTPUTS; i++) if (outputs[i]) { o = outputs[i]; break; }
     *dpi = o ? o->dpi : 96.0f;
     *screen_w = (o && o->mode_w > 0) ? (uint32_t)o->mode_w : 1920;
     *screen_h = (o && o->mode_h > 0) ? (uint32_t)o->mode_h : 1080;
@@ -1215,7 +1318,13 @@ uint32_t kj_wait(KjPty *ptys, size_t pty_count, int32_t timeout) {
     static struct pollfd *fds;
     static size_t room;
     size_t n = watch_count, first = 1 + pty_count * 2;
-    if (room < first + n) { room = first + n + 16; fds = realloc(fds, room * sizeof *fds); }
+    if (room < first + n) {
+        size_t next_room = first + n + 16;
+        struct pollfd *next_fds = realloc(fds, next_room * sizeof *fds);
+        if (!next_fds) return 0;
+        fds = next_fds;
+        room = next_room;
+    }
     if (queue_at < queue_len) timeout = 0;
     for (size_t i = 0; i < pty_count; i++) if (kj_pty_has_data(ptys[i].fd)) timeout = 0;
     bool use_wl = display && !egl_pending;
@@ -1231,7 +1340,7 @@ uint32_t kj_wait(KjPty *ptys, size_t pty_count, int32_t timeout) {
         fds[1 + i * 2] = (struct pollfd){rfd, POLLIN, 0};
         fds[1 + i * 2 + 1] = (struct pollfd){ptys[i].want_write ? ptys[i].fd : -1, POLLOUT, 0};
     }
-    Watch now[128];
+    Watch now[MAX_WATCHES];
     memcpy(now, watches, n * sizeof *now);
     for (size_t i = 0; i < n; i++) fds[first + i] = (struct pollfd){now[i].fd, now[i].events, 0};
     int got = poll(fds, first + n, timeout);
@@ -1246,7 +1355,13 @@ uint32_t kj_wait(KjPty *ptys, size_t pty_count, int32_t timeout) {
         bool has = kj_pty_has_data(ptys[i].fd);
         ptys[i].ready = ((rr & POLLIN) || has ? 1 : 0) | (rw & POLLOUT ? 2 : 0) | ((rr | rw) & (POLLHUP | POLLERR | POLLNVAL) ? 4 : 0);
     }
-    if (got > 0) for (size_t i = 0; i < n; i++) if (fds[first + i].revents) now[i].ready(now[i].fd, now[i].data);
+    if (got > 0) {
+        for (size_t i = 0; i < n; i++) {
+            if (fds[first + i].revents && watch_active(now[i].fd, now[i].gen)) {
+                now[i].ready(now[i].fd, now[i].data);
+            }
+        }
+    }
     uint32_t out = child_ended ? 1 : 0;
     if (egl_pending && ((got > 0 && (fds[0].revents & POLLIN)) || atomic_load_explicit(&egl_done, memory_order_acquire))) out |= 4;
     child_ended = false;
@@ -1280,21 +1395,56 @@ void *kj_gl(const char *name) { return eglGetProcAddress(name); }
 
 // ---- Window requests to compositor ----
 
+// Copy valid UTF-8 truncated cleanly on a character boundary (Wayland requires valid UTF-8 strings).
+static char *dup_valid_utf8(const uint8_t *src, size_t len, size_t max_len) {
+    if (!src) return strdup("");
+    if (len > max_len) len = max_len;
+    char *out = malloc(len + 1);
+    if (!out) return NULL;
+    size_t i = 0, w = 0;
+    while (i < len) {
+        uint8_t b = src[i];
+        if (b == 0) break;
+        if (b < 0x80) { out[w++] = (char)b; i += 1; continue; }
+        if (b >= 0xc2 && b <= 0xdf && i + 1 < len && (src[i + 1] & 0xc0) == 0x80) {
+            out[w++] = (char)b; out[w++] = (char)src[i + 1]; i += 2; continue;
+        }
+        if (b >= 0xe0 && b <= 0xef && i + 2 < len && (src[i + 1] & 0xc0) == 0x80 && (src[i + 2] & 0xc0) == 0x80) {
+            uint32_t cp = ((uint32_t)(b & 0x0f) << 12) | ((uint32_t)(src[i + 1] & 0x3f) << 6) | (uint32_t)(src[i + 2] & 0x3f);
+            if (cp >= 0x800 && !(cp >= 0xd800 && cp <= 0xdfff)) {
+                out[w++] = (char)b; out[w++] = (char)src[i + 1]; out[w++] = (char)src[i + 2]; i += 3; continue;
+            }
+        }
+        if (b >= 0xf0 && b <= 0xf4 && i + 3 < len && (src[i + 1] & 0xc0) == 0x80 && (src[i + 2] & 0xc0) == 0x80 && (src[i + 3] & 0xc0) == 0x80) {
+            uint32_t cp = ((uint32_t)(b & 0x07) << 18) | ((uint32_t)(src[i + 1] & 0x3f) << 12) | ((uint32_t)(src[i + 2] & 0x3f) << 6) | (uint32_t)(src[i + 3] & 0x3f);
+            if (cp >= 0x10000 && cp <= 0x10ffff) {
+                out[w++] = (char)b; out[w++] = (char)src[i + 1]; out[w++] = (char)src[i + 2]; out[w++] = (char)src[i + 3]; i += 4; continue;
+            }
+        }
+        i++;
+    }
+    out[w] = 0;
+    return out;
+}
+
 void kj_title(const uint8_t *title, size_t len) {
     if (!cur_win || !cur_win->toplevel || egl_pending) return;
-    char *t = strndup((const char *)title, len > 1024 ? 1024 : len);
+    char *t = dup_valid_utf8(title, len, 1024);
+    if (!t) return;
     xdg_toplevel_set_title(cur_win->toplevel, t);
     free(t);
 }
 void kj_set_app_id(const uint8_t *app_id, size_t len) {
     if (!cur_win || !cur_win->toplevel || egl_pending) return;
-    char *id = strndup((const char *)app_id, len > 512 ? 512 : len);
+    char *id = dup_valid_utf8(app_id, len, 512);
+    if (!id) return;
     xdg_toplevel_set_app_id(cur_win->toplevel, id);
     free(id);
 }
 void kj_set_tag(const uint8_t *tag, size_t len) {
     if (!cur_win || !cur_win->toplevel || !tag_mgr || egl_pending) return;
-    char *t = strndup((const char *)tag, len > 512 ? 512 : len);
+    char *t = dup_valid_utf8(tag, len, 512);
+    if (!t) return;
     xdg_toplevel_tag_manager_v1_set_toplevel_tag(tag_mgr, cur_win->toplevel, t);
     free(t);
 }
@@ -1323,8 +1473,11 @@ void kj_win_resize_edge(uint32_t edge) {
 void kj_win_resize_request(int32_t pix_w, int32_t pix_h) {
     if (!cur_win || egl_pending || pix_w < 16 || pix_h < 16) return;
     if (cur_win->state_bits & (WIN_FULLSCREEN | WIN_MAXIMIZED | WIN_TILED)) return;
-    int32_t lw = (int32_t)((int64_t)pix_w * 120 / cur_win->scale);
-    int32_t lh = (int32_t)((int64_t)pix_h * 120 / cur_win->scale);
+    int32_t sc = cur_win->scale > 0 ? (int32_t)cur_win->scale : 120;
+    int32_t lw = (int32_t)(((int64_t)pix_w * 120 + sc / 2) / sc);
+    int32_t lh = (int32_t)(((int64_t)pix_h * 120 + sc / 2) / sc);
+    if (lw < 1) lw = 1;
+    if (lh < 1) lh = 1;
     if (lw == cur_win->width && lh == cur_win->height) return;
     cur_win->width = lw; cur_win->height = lh;
     apply_size(cur_win);
@@ -1363,8 +1516,9 @@ void kj_system_bell(void) {
 bool kj_has_activation(void) { return activation != NULL; }
 
 static void on_token(void *d, struct xdg_activation_token_v1 *t, const char *token) {
-    Win *w = d;
-    if (w && w->surface) xdg_activation_v1_activate(activation, token, w->surface);
+    uint32_t wid = (uint32_t)(uintptr_t)d;
+    Win *w = win_by_id(wid);
+    if (w && w->surface && activation) xdg_activation_v1_activate(activation, token, w->surface);
     xdg_activation_token_v1_destroy(t);
 }
 static const struct xdg_activation_token_v1_listener token_listener = {on_token};
@@ -1372,7 +1526,7 @@ static const struct xdg_activation_token_v1_listener token_listener = {on_token}
 void kj_urgent(void) {
     if (!activation || !cur_win || !cur_win->surface || egl_pending) return;
     struct xdg_activation_token_v1 *t = xdg_activation_v1_get_activation_token(activation);
-    xdg_activation_token_v1_add_listener(t, &token_listener, cur_win);
+    xdg_activation_token_v1_add_listener(t, &token_listener, (void *)(uintptr_t)cur_win->id);
     xdg_activation_token_v1_set_surface(t, cur_win->surface);
     xdg_activation_token_v1_commit(t);
 }
@@ -1380,6 +1534,7 @@ void kj_urgent(void) {
 void kj_activate_token(const uint8_t *token, size_t len) {
     if (!activation || !cur_win || !cur_win->surface || len == 0 || egl_pending) return;
     char *tok = strndup((const char *)token, len);
+    if (!tok) return;
     xdg_activation_v1_activate(activation, tok, cur_win->surface);
     free(tok);
 }
@@ -1391,6 +1546,7 @@ void kj_close(void) {
     if (egl_done_fd >= 0) { close(egl_done_fd); egl_done_fd = -1; }
     free(pending_keymap); pending_keymap = NULL; pending_keymap_len = 0; pending_keymap_dirty = false;
     for (int i = 0; i < MAX_WINDOWS; i++) if (wins[i]) kj_win_destroy(wins[i]->id);
+    kj_gl_clear_cache();
     if (egl != EGL_NO_DISPLAY) {
         eglMakeCurrent(egl, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         if (context != EGL_NO_CONTEXT) { eglDestroyContext(egl, context); context = EGL_NO_CONTEXT; }

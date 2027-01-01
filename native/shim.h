@@ -48,4 +48,6 @@ bool kj_pty_has_data(int32_t fd);
 const char *kj_ctl_path(void);
 void kj_ctl_stop(void);
 void kj_server_stop(void);
+void kj_gl_clear_cache(void);
+void kj_reap_notifies(void);
 void kj_log_msg(int level, const char *msg, size_t len);

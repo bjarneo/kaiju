@@ -69,6 +69,10 @@ pub struct Fonts {
 
 pub fn Fonts.mask_texture(f: Fonts) -> u32 { f.mask.texture }
 pub fn Fonts.color_texture(f: Fonts) -> u32 { f.color.texture }
+pub fn Fonts.drop_gl(mut f: Fonts) needs { Host } {
+    if f.mask.texture != 0 { Gl.delete_textures(1, f.mask.texture); f.mask.texture = 0 }
+    if f.color.texture != 0 { Gl.delete_textures(1, f.color.texture); f.color.texture = 0 }
+}
 
 priv fn new_atlas(color: bool) -> Atlas needs { Host } {
     let t: u32 = 0

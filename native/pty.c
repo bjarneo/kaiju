@@ -71,6 +71,14 @@ static void run_utmp(const char *helper, int master_fd, bool add) {
         cached_utmp_ok = (access(helper, X_OK) == 0) ? 1 : 0;
     }
     if (cached_utmp_ok != 1) return;
+    const char *wl = add ? getenv("WAYLAND_DISPLAY") : NULL;
+    char host_buf[128] = "";
+    if (wl && *wl) {
+        size_t hl = strlen(wl);
+        if (hl >= sizeof host_buf) hl = sizeof host_buf - 1;
+        memcpy(host_buf, wl, hl);
+        host_buf[hl] = 0;
+    }
     int dup_fd = dup(master_fd);
     if (dup_fd < 0) return;
     pid_t pid = fork();
@@ -82,18 +90,14 @@ static void run_utmp(const char *helper, int master_fd, bool add) {
             int null_fd = open("/dev/null", O_RDWR);
             if (null_fd >= 0) { dup2(null_fd, STDOUT_FILENO); dup2(null_fd, STDERR_FILENO); if (null_fd > 2) close(null_fd); }
             sigset_t none; sigemptyset(&none); sigprocmask(SIG_SETMASK, &none, NULL);
-            if (add) {
-                const char *host = getenv("WAYLAND_DISPLAY");
-                execl(helper, helper, "add", (host && *host) ? host : "", (char *)NULL);
-            } else {
-                execl(helper, helper, "del", (char *)NULL);
-            }
+            if (add) execl(helper, helper, "add", host_buf, (char *)NULL);
+            else execl(helper, helper, "del", (char *)NULL);
             _exit(127);
         }
         _exit(0);
     }
     close(dup_fd);
-    if (pid > 0) waitpid(pid, NULL, 0);
+    if (pid > 0) while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
 }
 
 static void *pty_reader_thread(void *arg) {
@@ -191,7 +195,12 @@ static PtyStream *start_stream(int master, const char *utmp_helper) {
         if (buf != MAP_FAILED) munmap(buf, RING_CAP);
         return NULL;
     }
-    PtyStream *s = calloc(1, sizeof *s);
+    PtyStream *s = NULL;
+    if (posix_memalign((void **)&s, 64, sizeof *s) != 0 || !s) {
+        close(ev_fd); close(wake_fd); munmap(buf, RING_CAP);
+        return NULL;
+    }
+    memset(s, 0, sizeof *s);
     s->pty_fd = master;
     s->ev_fd = ev_fd;
     s->wake_fd = wake_fd;
@@ -204,6 +213,93 @@ static PtyStream *start_stream(int master, const char *utmp_helper) {
     streams[slot] = s;
     last_stream = s;
     return s;
+}
+
+extern char **environ;
+
+// Build a child `envp` vector BEFORE `fork()` so the child performs zero async-signal-unsafe calls.
+typedef struct {
+    char **items;
+    size_t len, cap;
+} EnvList;
+
+static bool env_reserve(EnvList *e, size_t need) {
+    if (e->cap >= need) return true;
+    size_t cap = e->cap ? e->cap * 2 : 64;
+    while (cap < need) cap *= 2;
+    char **next = realloc(e->items, cap * sizeof *next);
+    if (!next) return false;
+    e->items = next;
+    e->cap = cap;
+    return true;
+}
+
+static void env_free(EnvList *e) {
+    if (!e || !e->items) return;
+    for (size_t i = 0; i < e->len; i++) free(e->items[i]);
+    free(e->items);
+    e->items = NULL;
+    e->len = e->cap = 0;
+}
+
+static void env_unset_n(EnvList *e, const char *key, size_t klen) {
+    for (size_t i = 0; i < e->len; ) {
+        if (strncmp(e->items[i], key, klen) == 0 && e->items[i][klen] == '=') {
+            free(e->items[i]);
+            e->items[i] = e->items[--e->len];
+        } else {
+            i++;
+        }
+    }
+}
+
+static void env_set_n(EnvList *e, const char *key, size_t klen, const char *val, size_t vlen) {
+    if (klen == 0) return;
+    char *entry = malloc(klen + 1 + vlen + 1);
+    if (!entry) return;
+    memcpy(entry, key, klen);
+    entry[klen] = '=';
+    if (vlen) memcpy(entry + klen + 1, val, vlen);
+    entry[klen + 1 + vlen] = 0;
+    for (size_t i = 0; i < e->len; i++) {
+        if (strncmp(e->items[i], key, klen) == 0 && e->items[i][klen] == '=') {
+            free(e->items[i]);
+            e->items[i] = entry;
+            return;
+        }
+    }
+    if (!env_reserve(e, e->len + 2)) { free(entry); return; }
+    e->items[e->len++] = entry;
+}
+
+static void env_set(EnvList *e, const char *key, const char *val) {
+    env_set_n(e, key, strlen(key), val ? val : "", val ? strlen(val) : 0);
+}
+
+static void env_unset(EnvList *e, const char *key) {
+    env_unset_n(e, key, strlen(key));
+}
+
+static void env_copy_current(EnvList *e) {
+    if (!environ) return;
+    for (char **p = environ; *p; p++) {
+        const char *eq = strchr(*p, '=');
+        if (eq && eq > *p) env_set_n(e, *p, (size_t)(eq - *p), eq + 1, strlen(eq + 1));
+    }
+}
+
+static char **env_finish(EnvList *e) {
+    if (!env_reserve(e, e->len + 1)) return NULL;
+    e->items[e->len] = NULL;
+    return e->items;
+}
+
+static char **build_window_env(EnvList *e) {
+    env_copy_current(e);
+    const char *sock = kj_ctl_path();
+    if (sock && *sock) env_set(e, "KAIJU_SOCKET", sock); else env_unset(e, "KAIJU_SOCKET");
+    env_unset(e, "KAIJU_PANE");
+    return env_finish(e);
 }
 
 int kj_pty_read_fd(int32_t fd) {
@@ -250,11 +346,11 @@ void kj_spawn_config(const uint8_t *term, size_t term_len, bool login_shell,
     if (pty_len > 0 && pty_len < sizeof spawn_existing_pty) { memcpy(spawn_existing_pty, existing_pty, pty_len); spawn_existing_pty[pty_len] = 0; }
     else spawn_existing_pty[0] = 0;
     free(spawn_env_set); spawn_env_set = NULL; spawn_env_set_len = 0;
-    if (env_set_len > 0) { spawn_env_set = malloc(env_set_len); memcpy(spawn_env_set, env_set, env_set_len); spawn_env_set_len = env_set_len; }
+    if (env_set_len > 0) { spawn_env_set = malloc(env_set_len); if (spawn_env_set) { memcpy(spawn_env_set, env_set, env_set_len); spawn_env_set_len = env_set_len; } }
     free(spawn_env_unset); spawn_env_unset = NULL; spawn_env_unset_len = 0;
-    if (env_unset_len > 0) { spawn_env_unset = malloc(env_unset_len); memcpy(spawn_env_unset, env_unset, env_unset_len); spawn_env_unset_len = env_unset_len; }
+    if (env_unset_len > 0) { spawn_env_unset = malloc(env_unset_len); if (spawn_env_unset) { memcpy(spawn_env_unset, env_unset, env_unset_len); spawn_env_unset_len = env_unset_len; } }
     free(spawn_base_env); spawn_base_env = NULL; spawn_base_env_len = 0;
-    if (base_env_len > 0) { spawn_base_env = malloc(base_env_len); memcpy(spawn_base_env, base_env, base_env_len); spawn_base_env_len = base_env_len; }
+    if (base_env_len > 0) { spawn_base_env = malloc(base_env_len); if (spawn_base_env) { memcpy(spawn_base_env, base_env, base_env_len); spawn_base_env_len = base_env_len; } }
 }
 
 // Start a program on a new PTY (or attach to `spawn_existing_pty`).
@@ -276,16 +372,24 @@ int32_t kj_spawn(const uint8_t *args, size_t args_len, const uint8_t *cwd, size_
     }
 
     int master = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
-    if (master < 0 || grantpt(master) || unlockpt(master)) return -1;
+    if (master < 0) return -1;
+    if (grantpt(master) || unlockpt(master)) { close(master); return -1; }
     char name[128];
     if (ptsname_r(master, name, sizeof name)) { close(master); return -1; }
     set_size(master, cols, rows, w, h);
 
     size_t count = 0;
     for (size_t i = 0; i < args_len; i++) count += args[i] == 0;
+    if (args_len > 0 && args[args_len - 1] != 0) count++;
     char **argv = calloc(count + 2, sizeof *argv);
-    char *copy = malloc(args_len + 1), *dir = strndup((const char *)cwd, cwd_len), *ver = strndup((const char *)version, version_len);
-    memcpy(copy, args, args_len);
+    char *copy = malloc(args_len + 1);
+    char *dir = strndup((const char *)cwd, cwd_len);
+    char *ver = strndup((const char *)version, version_len);
+    if (!argv || !copy || !dir || !ver) {
+        close(master); free(argv); free(copy); free(dir); free(ver); return -1;
+    }
+    if (args_len) memcpy(copy, args, args_len);
+    copy[args_len] = 0;
     char *at = copy;
     for (size_t i = 0; i < count; i++) { argv[i] = at; at += strlen(at) + 1; }
     char *exec_path = NULL;
@@ -295,13 +399,18 @@ int32_t kj_spawn(const uint8_t *args, size_t args_len, const uint8_t *cwd, size_
         struct passwd *pw = getpwuid(getuid());
         if (!shell || !*shell) shell = pw && pw->pw_shell && *pw->pw_shell ? pw->pw_shell : "/bin/sh";
         exec_path = strdup(shell);
+        if (!exec_path) { close(master); free(argv); free(copy); free(dir); free(ver); return -1; }
         if (spawn_login) {
             const char *base = strrchr(shell, '/');
             base = base ? base + 1 : shell;
             login_argv0 = malloc(strlen(base) + 2);
-            login_argv0[0] = '-';
-            strcpy(login_argv0 + 1, base);
-            argv[0] = login_argv0;
+            if (login_argv0) {
+                login_argv0[0] = '-';
+                strcpy(login_argv0 + 1, base);
+                argv[0] = login_argv0;
+            } else {
+                argv[0] = exec_path;
+            }
         } else {
             argv[0] = exec_path;
         }
@@ -311,15 +420,78 @@ int32_t kj_spawn(const uint8_t *args, size_t args_len, const uint8_t *cwd, size_
             const char *base = strrchr(argv[0], '/');
             base = base ? base + 1 : argv[0];
             login_argv0 = malloc(strlen(base) + 2);
-            login_argv0[0] = '-';
-            strcpy(login_argv0 + 1, base);
-            argv[0] = login_argv0;
+            if (login_argv0) {
+                login_argv0[0] = '-';
+                strcpy(login_argv0 + 1, base);
+                argv[0] = login_argv0;
+            }
         }
     }
 
+    // Build complete child environment BEFORE fork() so the child does zero allocations.
+    EnvList env = {0};
+    if (spawn_base_env && spawn_base_env_len > 0) {
+        for (size_t i = 0; i < spawn_base_env_len;) {
+            const char *kv = spawn_base_env + i;
+            size_t l = strnlen(kv, spawn_base_env_len - i);
+            if (l > 0) {
+                const char *eq = memchr(kv, '=', l);
+                if (eq && eq > kv) env_set_n(&env, kv, (size_t)(eq - kv), eq + 1, l - (size_t)(eq - kv) - 1);
+            }
+            i += l + 1;
+        }
+    } else {
+        env_copy_current(&env);
+    }
+    struct stat dst;
+    bool has_dir = dir[0] && stat(dir, &dst) == 0 && S_ISDIR(dst.st_mode);
+    if (has_dir) env_set(&env, "PWD", dir);
+    const char *drop[] = {"VTE_VERSION", "WT_SESSION", "WINDOWID", "KITTY_WINDOW_ID", "KITTY_PID", "KITTY_LISTEN_ON", "KITTY_INSTALLATION_DIR",
+                          "KITTY_PUBLIC_KEY", "GHOSTTY_RESOURCES_DIR", "GHOSTTY_BIN_DIR", "GHOSTTY_SHELL_FEATURES", "GHOSTTY_SURFACE_ID", "ALACRITTY_LOG",
+                          "ALACRITTY_SOCKET", "ALACRITTY_WINDOW_ID", "WEZTERM_PANE", "WEZTERM_EXECUTABLE", "KONSOLE_VERSION", "TERMINFO",
+                          "XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID", "COLUMNS", "LINES"};
+    for (size_t i = 0; i < sizeof drop / sizeof *drop; i++) env_unset(&env, drop[i]);
+    for (size_t i = 0; i < spawn_env_unset_len;) {
+        const char *k = spawn_env_unset + i;
+        size_t l = strnlen(k, spawn_env_unset_len - i);
+        if (l > 0) env_unset_n(&env, k, l);
+        i += l + 1;
+    }
+    for (size_t i = 0; i < spawn_env_set_len;) {
+        const char *kv = spawn_env_set + i;
+        size_t l = strnlen(kv, spawn_env_set_len - i);
+        if (l > 0) {
+            const char *eq = memchr(kv, '=', l);
+            if (eq && eq > kv) env_set_n(&env, kv, (size_t)(eq - kv), eq + 1, l - (size_t)(eq - kv) - 1);
+        }
+        i += l + 1;
+    }
+    env_set(&env, "TERM", spawn_term[0] ? spawn_term : "xterm-256color");
+    env_set(&env, "COLORTERM", "truecolor");
+    env_set(&env, "TERM_PROGRAM", "kaiju");
+    env_set(&env, "TERM_PROGRAM_VERSION", ver);
+    const char *sock = kj_ctl_path();
+    if (sock && *sock) env_set(&env, "KAIJU_SOCKET", sock); else env_unset(&env, "KAIJU_SOCKET");
+    if (pane_id > 0) {
+        char pbuf[32];
+        snprintf(pbuf, sizeof pbuf, "%llu", (unsigned long long)pane_id);
+        env_set(&env, "KAIJU_PANE", pbuf);
+    } else {
+        env_unset(&env, "KAIJU_PANE");
+    }
+    char **envp = env_finish(&env);
+    if (!envp) {
+        env_free(&env); close(master); if (count == 0) free(exec_path);
+        free(login_argv0); free(argv); free(copy); free(dir); free(ver); return -1;
+    }
+
     pid_t pid = fork();
-    if (pid < 0) { close(master); if (count == 0) free(exec_path); free(login_argv0); free(argv); free(copy); free(dir); free(ver); return -1; }
+    if (pid < 0) {
+        env_free(&env); close(master); if (count == 0) free(exec_path);
+        free(login_argv0); free(argv); free(copy); free(dir); free(ver); return -1;
+    }
     if (pid == 0) {
+        // Strictly async-signal-safe path after fork().
         setsid();
         int slave = open(name, O_RDWR);
         if (slave < 0) _exit(126);
@@ -335,65 +507,16 @@ int32_t kj_spawn(const uint8_t *args, size_t args_len, const uint8_t *cwd, size_
         sigemptyset(&none);
         sigprocmask(SIG_SETMASK, &none, NULL);
         for (int s = 1; s < 32; s++) if (s != SIGKILL && s != SIGSTOP) signal(s, SIG_DFL);
-        if (spawn_base_env && spawn_base_env_len > 0) {
-            clearenv();
-            for (size_t i = 0; i < spawn_base_env_len;) {
-                const char *kv = spawn_base_env + i;
-                size_t l = strnlen(kv, spawn_base_env_len - i);
-                if (l > 0) {
-                    const char *eq = memchr(kv, '=', l);
-                    if (eq && eq > kv) {
-                        char *k = strndup(kv, (size_t)(eq - kv));
-                        char *v = strndup(eq + 1, l - (size_t)(eq - kv) - 1);
-                        setenv(k, v, 1);
-                        free(k); free(v);
-                    }
-                }
-                i += l + 1;
-            }
-        }
-        if (dir[0] && !chdir(dir)) setenv("PWD", dir, 1);
-        const char *drop[] = {"VTE_VERSION", "WT_SESSION", "WINDOWID", "KITTY_WINDOW_ID", "KITTY_PID", "KITTY_LISTEN_ON", "KITTY_INSTALLATION_DIR",
-                              "KITTY_PUBLIC_KEY", "GHOSTTY_RESOURCES_DIR", "GHOSTTY_BIN_DIR", "GHOSTTY_SHELL_FEATURES", "GHOSTTY_SURFACE_ID", "ALACRITTY_LOG",
-                              "ALACRITTY_SOCKET", "ALACRITTY_WINDOW_ID", "WEZTERM_PANE", "WEZTERM_EXECUTABLE", "KONSOLE_VERSION", "TERMINFO",
-                              "XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID", "COLUMNS", "LINES"};
-        for (size_t i = 0; i < sizeof drop / sizeof *drop; i++) unsetenv(drop[i]);
-        // Apply user env unsets and sets.
-        for (size_t i = 0; i < spawn_env_unset_len;) {
-            const char *k = spawn_env_unset + i;
-            size_t l = strnlen(k, spawn_env_unset_len - i);
-            if (l > 0) { char *kc = strndup(k, l); unsetenv(kc); free(kc); }
-            i += l + 1;
-        }
-        for (size_t i = 0; i < spawn_env_set_len;) {
-            const char *kv = spawn_env_set + i;
-            size_t l = strnlen(kv, spawn_env_set_len - i);
-            if (l > 0) {
-                const char *eq = memchr(kv, '=', l);
-                if (eq && eq > kv) {
-                    char *k = strndup(kv, (size_t)(eq - kv));
-                    char *v = strndup(eq + 1, l - (size_t)(eq - kv) - 1);
-                    setenv(k, v, 1);
-                    free(k); free(v);
-                }
-            }
-            i += l + 1;
-        }
-        setenv("TERM", spawn_term[0] ? spawn_term : "xterm-256color", 1);
-        setenv("COLORTERM", "truecolor", 1);
-        setenv("TERM_PROGRAM", "kaiju", 1);
-        setenv("TERM_PROGRAM_VERSION", ver, 1);
-        const char *sock = kj_ctl_path();
-        if (sock && *sock) setenv("KAIJU_SOCKET", sock, 1); else unsetenv("KAIJU_SOCKET");
-        if (pane_id > 0) {
-            char pbuf[32];
-            snprintf(pbuf, sizeof pbuf, "%llu", (unsigned long long)pane_id);
-            setenv("KAIJU_PANE", pbuf, 1);
-        } else unsetenv("KAIJU_PANE");
+        if (has_dir && chdir(dir) != 0) {}
+        environ = envp;
         execvp(exec_path, argv);
-        fprintf(stderr, "kaiju: cannot start %s: %s\n", exec_path, strerror(errno));
+        const char msg1[] = "kaiju: cannot start ";
+        if (write(STDERR_FILENO, msg1, sizeof msg1 - 1) < 0) {}
+        if (write(STDERR_FILENO, exec_path, strlen(exec_path)) < 0) {}
+        if (write(STDERR_FILENO, "\n", 1) < 0) {}
         _exit(127);
     }
+    env_free(&env);
     *child = pid;
     fcntl(master, F_SETFL, fcntl(master, F_GETFL) | O_NONBLOCK);
     run_utmp(spawn_utmp, master, true);
@@ -513,6 +636,7 @@ void kj_pty_finish(int32_t fd) {
         ssize_t n = read(s->pty_fd, s->buf + pos, chunk);
         if (n > 0) { head += (size_t)n; free_space -= (size_t)n; continue; }
         if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && errno == EAGAIN) break;
         kernel_done = true;
         break;
     }
@@ -560,21 +684,22 @@ size_t kj_folder(int32_t fd, int32_t child, uint8_t *to, size_t room) {
     return n > 0 ? n : 0;
 }
 
-// A program that the window starts outside a pane gets the socket of this window, and no pane.
-static void set_window_env(void) {
-    const char *sock = kj_ctl_path();
-    if (sock) setenv("KAIJU_SOCKET", sock, 1); else unsetenv("KAIJU_SOCKET");
-    unsetenv("KAIJU_PANE");
-}
-
 bool kj_launch(const uint8_t *args, size_t len, const uint8_t *cwd, size_t cwd_len) {
     char *copy = malloc(len + 1), *dir = strndup((const char *)cwd, cwd_len);
-    memcpy(copy, args, len);
+    if (!copy || !dir) { free(copy); free(dir); return false; }
+    if (len) memcpy(copy, args, len);
     copy[len] = 0;
-    char *argv[64] = {0};
     size_t n = 0;
-    for (char *at = copy; at < copy + len && n < 63; at += strlen(at) + 1) argv[n++] = at;
-    pid_t pid = n ? fork() : -1;
+    for (char *at = copy; at < copy + len; at += strlen(at) + 1) n++;
+    if (!n) { free(copy); free(dir); return false; }
+    char **argv = calloc(n + 1, sizeof *argv);
+    if (!argv) { free(copy); free(dir); return false; }
+    size_t k = 0;
+    for (char *at = copy; at < copy + len; at += strlen(at) + 1) argv[k++] = at;
+    EnvList env = {0};
+    char **envp = build_window_env(&env);
+    if (!envp) { env_free(&env); free(argv); free(copy); free(dir); return false; }
+    pid_t pid = fork();
     if (pid == 0) {
         setsid();
         if (fork()) _exit(0);
@@ -583,26 +708,33 @@ bool kj_launch(const uint8_t *args, size_t len, const uint8_t *cwd, size_t cwd_l
         sigprocmask(SIG_SETMASK, &none, NULL);
         signal(SIGPIPE, SIG_DFL);
         int null = open("/dev/null", O_RDWR);
-        dup2(null, 0); dup2(null, 1); dup2(null, 2);
+        if (null >= 0) { dup2(null, 0); dup2(null, 1); dup2(null, 2); if (null > 2) close(null); }
         if (dir[0] && chdir(dir)) {}
-        set_window_env();
+        environ = envp;
         execvp(argv[0], argv);
         _exit(127);
     }
-    if (pid > 0) waitpid(pid, NULL, 0);
-    free(copy); free(dir);
+    if (pid > 0) while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+    env_free(&env); free(argv); free(copy); free(dir);
     return pid > 0;
 }
 
 // Launch an external command and pipe `input` asynchronously to its stdin.
 bool kj_pipe_cmd(const uint8_t *args, size_t len, const uint8_t *cwd, size_t cwd_len, const uint8_t *input, size_t input_len) {
     char *copy = malloc(len + 1), *dir = strndup((const char *)cwd, cwd_len);
-    memcpy(copy, args, len);
+    if (!copy || !dir) { free(copy); free(dir); return false; }
+    if (len) memcpy(copy, args, len);
     copy[len] = 0;
-    char *argv[64] = {0};
     size_t n = 0;
-    for (char *at = copy; at < copy + len && n < 63; at += strlen(at) + 1) argv[n++] = at;
+    for (char *at = copy; at < copy + len; at += strlen(at) + 1) n++;
     if (!n) { free(copy); free(dir); return false; }
+    char **argv = calloc(n + 1, sizeof *argv);
+    if (!argv) { free(copy); free(dir); return false; }
+    size_t k = 0;
+    for (char *at = copy; at < copy + len; at += strlen(at) + 1) argv[k++] = at;
+    EnvList env = {0};
+    char **envp = build_window_env(&env);
+    if (!envp) { env_free(&env); free(argv); free(copy); free(dir); return false; }
     pid_t pid = fork();
     if (pid == 0) {
         setsid();
@@ -620,7 +752,7 @@ bool kj_pipe_cmd(const uint8_t *args, size_t len, const uint8_t *cwd, size_t cwd
             if (null >= 0) { dup2(null, 1); dup2(null, 2); if (null > 2) close(null); }
             signal(SIGPIPE, SIG_DFL);
             if (dir[0] && chdir(dir)) {}
-            set_window_env();
+            environ = envp;
             execvp(argv[0], argv);
             _exit(127);
         }
@@ -635,14 +767,15 @@ bool kj_pipe_cmd(const uint8_t *args, size_t len, const uint8_t *cwd, size_t cwd
         close(p[1]);
         _exit(0);
     }
-    if (pid > 0) waitpid(pid, NULL, 0);
-    free(copy); free(dir);
+    if (pid > 0) while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+    env_free(&env); free(argv); free(copy); free(dir);
     return pid > 0;
 }
 
 // ---- Notification helper watcher (for OSC 99 / 777 / 9 / bell) ----
 
 #define MAX_NOTIFIES 32
+#define MAX_DEAD_NOTIFIES 64
 
 typedef struct {
     uint32_t id;
@@ -654,11 +787,29 @@ typedef struct {
 } NotifyProc;
 
 static NotifyProc *notifies[MAX_NOTIFIES];
+static pid_t dead_notifies[MAX_DEAD_NOTIFIES];
 
-static void drop_notify(NotifyProc *np) {
+void kj_reap_notifies(void) {
+    for (int i = 0; i < MAX_DEAD_NOTIFIES; i++) {
+        if (dead_notifies[i] > 0) {
+            pid_t r = waitpid(dead_notifies[i], NULL, WNOHANG);
+            if (r > 0 || (r < 0 && errno == ECHILD)) dead_notifies[i] = 0;
+        }
+    }
+}
+
+static void drop_notify(NotifyProc *np, bool kill_proc) {
     if (!np) return;
     if (np->fd >= 0) { kj_unwatch_fd(np->fd); close(np->fd); }
-    if (np->pid > 0) waitpid(np->pid, NULL, WNOHANG);
+    if (np->pid > 0) {
+        if (kill_proc) kill(np->pid, SIGTERM);
+        pid_t r = waitpid(np->pid, NULL, WNOHANG);
+        if (r == 0) {
+            for (int i = 0; i < MAX_DEAD_NOTIFIES; i++) {
+                if (dead_notifies[i] == 0) { dead_notifies[i] = np->pid; break; }
+            }
+        }
+    }
     for (int i = 0; i < MAX_NOTIFIES; i++) if (notifies[i] == np) { notifies[i] = NULL; break; }
     free(np->buf);
     free(np);
@@ -666,12 +817,14 @@ static void drop_notify(NotifyProc *np) {
 
 static void on_notify_read(int fd, void *data) {
     NotifyProc *np = data;
-    bool eof = false;
+    bool eof = false, overflow = false;
     while (true) {
         if (np->cap - np->len < 512) {
             size_t cap = np->cap ? np->cap * 2 : 1024;
-            if (cap > 65536) { eof = true; break; }
-            np->buf = realloc(np->buf, cap);
+            if (cap > 65536) { eof = true; overflow = true; break; }
+            char *next = realloc(np->buf, cap);
+            if (!next) { eof = true; overflow = true; break; }
+            np->buf = next;
             np->cap = cap;
         }
         ssize_t n = read(fd, np->buf + np->len, np->cap - np->len);
@@ -695,25 +848,33 @@ static void on_notify_read(int fd, void *data) {
     }
     if (eof) {
         kj_push((KjEvent){.kind = EV_NOTIFY_OUT, .win = np->win, .a = np->id, .b = 1}, NULL, 0);
-        drop_notify(np);
+        drop_notify(np, overflow);
     }
 }
 
 bool kj_notify_spawn(uint32_t win, uint32_t id, const uint8_t *args, size_t len) {
+    kj_reap_notifies();
     int slot = -1;
     for (int i = 0; i < MAX_NOTIFIES; i++) if (!notifies[i]) { slot = i; break; }
     if (slot < 0) return false;
     char *copy = malloc(len + 1);
-    memcpy(copy, args, len);
+    if (!copy) return false;
+    if (len) memcpy(copy, args, len);
     copy[len] = 0;
-    char *argv[128] = {0};
     size_t n = 0;
-    for (char *at = copy; at < copy + len && n < 127; at += strlen(at) + 1) argv[n++] = at;
+    for (char *at = copy; at < copy + len; at += strlen(at) + 1) n++;
     if (!n) { free(copy); return false; }
+    char **argv = calloc(n + 1, sizeof *argv);
+    if (!argv) { free(copy); return false; }
+    size_t k = 0;
+    for (char *at = copy; at < copy + len; at += strlen(at) + 1) argv[k++] = at;
+    EnvList env = {0};
+    char **envp = build_window_env(&env);
+    if (!envp) { env_free(&env); free(argv); free(copy); return false; }
     int p[2];
-    if (pipe2(p, O_CLOEXEC) < 0) { free(copy); return false; }
+    if (pipe2(p, O_CLOEXEC) < 0) { env_free(&env); free(argv); free(copy); return false; }
     pid_t pid = fork();
-    if (pid < 0) { close(p[0]); close(p[1]); free(copy); return false; }
+    if (pid < 0) { close(p[0]); close(p[1]); env_free(&env); free(argv); free(copy); return false; }
     if (pid == 0) {
         close(p[0]);
         int null = open("/dev/null", O_RDWR);
@@ -722,14 +883,15 @@ bool kj_notify_spawn(uint32_t win, uint32_t id, const uint8_t *args, size_t len)
         close(p[1]);
         sigset_t none; sigemptyset(&none); sigprocmask(SIG_SETMASK, &none, NULL);
         signal(SIGPIPE, SIG_DFL);
-        set_window_env();
+        environ = envp;
         execvp(argv[0], argv);
         _exit(127);
     }
     close(p[1]);
-    free(copy);
+    env_free(&env); free(argv); free(copy);
     fcntl(p[0], F_SETFL, O_NONBLOCK);
     NotifyProc *np = calloc(1, sizeof *np);
+    if (!np) { close(p[0]); kill(pid, SIGTERM); waitpid(pid, NULL, WNOHANG); return false; }
     np->id = id;
     np->win = win;
     np->pid = pid;
@@ -763,13 +925,16 @@ static RegexCacheEntry regex_cache[REGEX_CACHE_MAX];
 static size_t regex_cache_next;
 
 static regex_t *get_compiled_regex(const uint8_t *pattern, size_t pat_len) {
+    if (!pattern || pat_len == 0 || memchr(pattern, 0, pat_len) != NULL) return NULL;
     for (size_t i = 0; i < REGEX_CACHE_MAX; i++) {
         if (regex_cache[i].used && regex_cache[i].pat_len == pat_len && !memcmp(regex_cache[i].pat, pattern, pat_len)) {
             return &regex_cache[i].re;
         }
     }
-    char *pat = strndup((const char *)pattern, pat_len);
+    char *pat = malloc(pat_len + 1);
     if (!pat) return NULL;
+    memcpy(pat, pattern, pat_len);
+    pat[pat_len] = 0;
     regex_t re;
     if (regcomp(&re, pat, REG_EXTENDED) != 0) { free(pat); return NULL; }
     size_t slot = regex_cache_next;
@@ -804,7 +969,11 @@ int32_t kj_regex_find(const uint8_t *pattern, size_t pat_len, const uint8_t *tex
     while (off < text_len && (size_t)count < max_matches) {
         if (regexec(re, txt + off, 2, pm, off > 0 ? REG_NOTBOL : 0) != 0) break;
         regmatch_t use = (re->re_nsub >= 1 && pm[1].rm_so >= 0) ? pm[1] : pm[0];
-        if (pm[0].rm_eo <= pm[0].rm_so) { off++; continue; }
+        if (pm[0].rm_eo <= pm[0].rm_so) {
+            off++;
+            while (off < text_len && ((uint8_t)txt[off] & 0xc0) == 0x80) off++;
+            continue;
+        }
         if (use.rm_eo > use.rm_so) {
             out[count * 2] = (uint32_t)(off + (size_t)use.rm_so);
             out[count * 2 + 1] = (uint32_t)(off + (size_t)use.rm_eo);
@@ -819,9 +988,11 @@ int32_t kj_regex_find(const uint8_t *pattern, size_t pat_len, const uint8_t *tex
 // ---- Watched folders ----
 
 static int notify = -1;
-static int fontconfig_wd = -1;
+static int fontconfig_wds[16];
+static size_t fontconfig_wd_count = 0;
 
 static void changed(int fd, void *data) {
+    (void)data;
     char buf[4096] __attribute__((aligned(8)));
     bool any = false;
     bool font_changed = false;
@@ -830,7 +1001,9 @@ static void changed(int fd, void *data) {
         any = true;
         for (ssize_t off = 0; off < n;) {
             const struct inotify_event *ev = (const struct inotify_event *)(buf + off);
-            if (fontconfig_wd >= 0 && ev->wd == fontconfig_wd) font_changed = true;
+            for (size_t i = 0; i < fontconfig_wd_count; i++) {
+                if (ev->wd == fontconfig_wds[i]) { font_changed = true; break; }
+            }
             off += (ssize_t)(sizeof(*ev) + ev->len);
         }
     }
@@ -844,8 +1017,13 @@ void kj_watch(const uint8_t *path, size_t len) {
         kj_watch_fd(notify, changed, NULL);
     }
     char *p = strndup((const char *)path, len);
+    if (!p) return;
     int wd = inotify_add_watch(notify, p, IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_ONLYDIR);
-    if (wd >= 0 && strstr(p, "fontconfig")) fontconfig_wd = wd;
+    if (wd >= 0 && strstr(p, "fontconfig")) {
+        bool exists = false;
+        for (size_t i = 0; i < fontconfig_wd_count; i++) if (fontconfig_wds[i] == wd) { exists = true; break; }
+        if (!exists && fontconfig_wd_count < 16) fontconfig_wds[fontconfig_wd_count++] = wd;
+    }
     free(p);
 }
 
