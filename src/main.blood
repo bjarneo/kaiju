@@ -315,8 +315,13 @@ overflow = last
 "
 
 pub fn valid_custom_name(name: str) -> bool {
-    if name.is_empty() || name == "none" || name == "list" || name == "next" || name == "previous" || name == "new" || name == "toggle" || name == "reset" || name == "inherit" { return false }
+    if name.is_empty() || name.len() > 128 || name == "." || name == ".." || name.starts_with(".") { return false }
+    if name == "none" || name == "list" || name == "next" || name == "previous" || name == "new" || name == "toggle" || name == "reset" || name == "inherit" { return false }
     if name.contains("/") || name.contains("\\") || name.contains("..") { return false }
+    let bytes: [u8] = name
+    for b in bytes {
+        if b <= 32 || b == 127 { return false }
+    }
     true
 }
 

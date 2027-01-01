@@ -939,13 +939,19 @@ bool kj_atomic_install(const uint8_t *src, size_t sn, const uint8_t *dst, size_t
     char *sp = strndup((const char *)src, sn);
     char *dp = strndup((const char *)dst, dn);
     if (!sp || !dp) { free(sp); free(dp); return false; }
-    size_t tcap = dn + 48;
+    size_t tcap = dn + 64;
     char *tp = malloc(tcap);
     if (!tp) { free(sp); free(dp); return false; }
-    snprintf(tp, tcap, "%s.kaiju-new.%ld", dp, (long)getpid());
-    int in_fd = open(sp, O_RDONLY | O_CLOEXEC);
+    static _Atomic uint64_t install_seq = 0;
+    int in_fd = open(sp, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (in_fd < 0) { free(sp); free(dp); free(tp); return false; }
-    int out_fd = open(tp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, (mode_t)mode);
+    int out_fd = -1;
+    for (int attempt = 0; attempt < 32; attempt++) {
+        uint64_t seq = atomic_fetch_add(&install_seq, 1);
+        snprintf(tp, tcap, "%s.kaiju-new.%ld.%llu", dp, (long)getpid(), (unsigned long long)seq);
+        out_fd = open(tp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, (mode_t)mode);
+        if (out_fd >= 0 || errno != EEXIST) break;
+    }
     if (out_fd < 0) { close(in_fd); free(sp); free(dp); free(tp); return false; }
     uint8_t buf[65536];
     bool ok = true;
@@ -964,6 +970,7 @@ bool kj_atomic_install(const uint8_t *src, size_t sn, const uint8_t *dst, size_t
         if (!ok) break;
     }
     if (ok && fchmod(out_fd, (mode_t)mode) != 0) ok = false;
+    if (ok && fsync(out_fd) != 0 && errno != EINVAL && errno != EROFS) ok = false;
     close(in_fd);
     if (close(out_fd) != 0) ok = false;
     if (ok && rename(tp, dp) != 0) ok = false;
@@ -976,15 +983,34 @@ bool kj_symlink_atomic(const uint8_t *target, size_t tn, const uint8_t *linkpath
     char *tg = strndup((const char *)target, tn);
     char *lp = strndup((const char *)linkpath, ln);
     if (!tg || !lp) { free(tg); free(lp); return false; }
-    size_t tcap = ln + 48;
+    size_t tcap = ln + 64;
     char *tp = malloc(tcap);
     if (!tp) { free(tg); free(lp); return false; }
-    snprintf(tp, tcap, "%s.kaiju-sym.%ld", lp, (long)getpid());
-    unlink(tp);
-    bool ok = symlink(tg, tp) == 0 && rename(tp, lp) == 0;
-    if (!ok) unlink(tp);
+    static _Atomic uint64_t sym_seq = 0;
+    bool made = false;
+    for (int attempt = 0; attempt < 32; attempt++) {
+        uint64_t seq = atomic_fetch_add(&sym_seq, 1);
+        snprintf(tp, tcap, "%s.kaiju-sym.%ld.%llu", lp, (long)getpid(), (unsigned long long)seq);
+        if (symlink(tg, tp) == 0) { made = true; break; }
+        if (errno != EEXIST) break;
+    }
+    bool ok = made && rename(tp, lp) == 0;
+    if (!ok && made) unlink(tp);
     free(tg); free(lp); free(tp);
     return ok;
+}
+
+size_t kj_mkdtemp(const uint8_t *prefix, size_t plen, uint8_t *to, size_t room) {
+    char tmpl[256];
+    if (plen == 0 || plen + 7 >= sizeof tmpl) return 0;
+    memcpy(tmpl, prefix, plen);
+    memcpy(tmpl + plen, "XXXXXX", 7);
+    char *made = mkdtemp(tmpl);
+    if (!made) return 0;
+    size_t n = strlen(made);
+    if (n > room) { rmdir(made); return 0; }
+    memcpy(to, made, n);
+    return n;
 }
 
 bool kj_read_line_stdin(uint8_t *to, size_t room, size_t *out_len) {
@@ -994,7 +1020,7 @@ bool kj_read_line_stdin(uint8_t *to, size_t room, size_t *out_len) {
         uint8_t ch = 0;
         ssize_t r = read(STDIN_FILENO, &ch, 1);
         if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) return n > 0;
+        if (r <= 0) { *out_len = n; return n > 0; }
         if (ch == '\n') break;
         if (ch != '\r') to[n++] = ch;
     }

@@ -45,6 +45,12 @@ pub struct UpdateCheckJson {
     pub arch: str = ""
 }
 
+@derive(std.Json)
+priv struct UpdateErrJson {
+    pub ok: bool = false
+    pub error: str = ""
+}
+
 pub struct ReleaseInfo {
     pub version: str = ""
     pub tag: str = ""
@@ -56,17 +62,102 @@ pub struct ReleaseInfo {
     pub sums_url: str = ""
 }
 
-// ---- Semver & Cache Helpers ----
+// ---- Semver, Validation & Cache Helpers ----
 
 pub fn clean_version_tag(raw: str) -> str {
     let s = raw.trim()
     if s.starts_with("v") || s.starts_with("V") { s[1..].trim() } else { s }
 }
 
+/// Validate a version string strictly so it cannot traverse URLs or filesystem paths.
+pub fn is_valid_version_tag(raw: str) -> bool {
+    let s = clean_version_tag(raw)
+    if s.is_empty() || s.len() > 64 { return false }
+    if parse_semver(s) is .None { return false }
+    let bytes: [u8] = s
+    for b in bytes {
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+            || b == '.' || b == '-' || b == '+'
+        if !ok { return false }
+    }
+    if s.contains("..") { return false }
+    true
+}
+
+/// Allow only HTTPS GitHub release URLs (prevents protocol downgrade and untrusted download redirects).
+pub fn is_trusted_github_url(url: str) -> bool {
+    let u = url.trim()
+    if u.is_empty() || u.starts_with("-") { return false }
+    let bytes: [u8] = u
+    for b in bytes { if b <= 32 || b == 127 { return false } }
+    u.starts_with("https://github.com/$UPDATE_REPO/")
+        || u.starts_with("https://objects.githubusercontent.com/")
+        || u.starts_with("https://release-assets.githubusercontent.com/")
+}
+
+/// Strip ANSI/OSC escape sequences and control characters from untrusted remote text.
+pub fn strip_remote_escapes(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let bytes: [u8] = s
+    let n = bytes.len()
+    let i: u64 = 0
+    while i < n {
+        let b = bytes[i]
+        if b == 0x1b {
+            i += 1
+            if i < n && bytes[i] == '[' {
+                i += 1
+                while i < n && (bytes[i] < 0x40 || bytes[i] > 0x7e) { i += 1 }
+                if i < n { i += 1 }
+            } else if i < n && bytes[i] == ']' {
+                i += 1
+                while i < n && bytes[i] != 0x07 {
+                    if bytes[i] == 0x1b && i + 1 < n && bytes[i + 1] == '\\' { i += 2; break }
+                    i += 1
+                }
+                if i < n && bytes[i] == 0x07 { i += 1 }
+            } else if i < n {
+                i += 1
+            }
+            continue
+        }
+        if b == 0xc2 && i + 1 < n && bytes[i + 1] >= 0x80 && bytes[i + 1] <= 0x9f {
+            i += 2
+            continue
+        }
+        if b < 32 || b == 127 { i += 1; continue }
+        out.push_byte(b)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn truncate_chars(s: str, max_chars: u64) -> str {
+    if s.char_count() <= max_chars { return s.clone() }
+    let out = std.text.with_capacity(max_chars * 2)
+    let count: u64 = 0
+    for c in s.chars() {
+        if count >= max_chars { break }
+        out.push_scalar(c)
+        count += 1
+    }
+    move out
+}
+
+priv fn semver_prerelease(raw: str) -> str {
+    let s = clean_version_tag(raw)
+    let plus = s.find("+") ?? s.len()
+    let no_build = s[..plus]
+    let dash = no_build.find("-") ?? return ""
+    no_build[dash + 1..].clone()
+}
+
 pub fn parse_semver(raw: str) -> Option<(u64, u64, u64)> {
     let s = clean_version_tag(raw)
-    let end = s.find("-") ?? s.find("+") ?? s.len()
-    let core = s[..end].clone()
+    let plus = s.find("+") ?? s.len()
+    let no_build = s[..plus]
+    let end = no_build.find("-") ?? no_build.len()
+    let core = no_build[..end].clone()
     let parts: Vec<str> = []
     for p in core.split(".") { parts.push(p.clone()) }
     if parts.len() < 2 || parts.len() > 3 { return .None }
@@ -79,13 +170,19 @@ pub fn parse_semver(raw: str) -> Option<(u64, u64, u64)> {
 }
 
 /// Compare two semver strings: returns -1 if `a < b`, 0 if equal, 1 if `a > b`.
+/// A prerelease (`1.0.0-rc1`) sorts lower than the matching release (`1.0.0`).
 pub fn semver_cmp(a: str, b: str) -> i32 {
     let .Some((a0, a1, a2)) = parse_semver(a) else { return 0 }
     let .Some((b0, b1, b2)) = parse_semver(b) else { return 0 }
     if a0 != b0 { return if a0 > b0 { 1 } else { -1 } }
     if a1 != b1 { return if a1 > b1 { 1 } else { -1 } }
     if a2 != b2 { return if a2 > b2 { 1 } else { -1 } }
-    0
+    let ap = semver_prerelease(a)
+    let bp = semver_prerelease(b)
+    if ap.is_empty() && !bp.is_empty() { return 1 }
+    if !ap.is_empty() && bp.is_empty() { return -1 }
+    if ap == bp { return 0 }
+    if ap > bp { 1 } else { -1 }
 }
 
 pub fn is_newer_version(candidate: str, current: str) -> bool {
@@ -121,6 +218,9 @@ pub fn dismiss_update_version_at(cache_dir: str, version: str) needs { std.sys.F
 /// Infer install prefix from `/proc/self/exe` (e.g. `~/.local/bin/kaiju` -> `~/.local`), defaulting to `$home/.local`.
 pub fn infer_install_prefix(exe_path: str, home: str) -> str {
     let clean = exe_path.trim()
+    if clean.ends_with(" (deleted)") && clean.len() > 10 {
+        clean = clean[..clean.len() - 10].trim()
+    }
     if clean.ends_with("/bin/kaiju") && clean.len() > 10 {
         return clean[..clean.len() - 10].clone()
     }
@@ -267,7 +367,7 @@ pub fn render_download_bar(done: u64, total: u64, bps: f64, elapsed: f64, frame:
     let spinners = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
     let blocks = [" ", "▏", "▎", "▍", "▌", "▋", "▊", "▉", "█"]
     let spin = if finished { "✓" } else { spinners[frame % spinners.len()] }
-    let bar_w: u64 = if cols > 74 { std.num.min(cols - 52, 40) } else if cols > 50 { cols - 34 } else { 14 }
+    let bar_w: u64 = if cols > 74 { std.num.min(cols - 52, 40) } else if cols > 50 { std.num.min(cols - 34, 22) } else { 14 }
     let c_rst = if color { "\x1b[0m" } else { "" }
     let c_dim = if color { "\x1b[38;2;115;125;140m" } else { "" }
     let c_cyan = if color { "\x1b[38;2;90;230;255m" } else { "" }
@@ -343,12 +443,14 @@ pub fn parse_release_json(raw: str, arch: str) -> Result<ReleaseInfo, str> {
         let cur = std.json.Cursor.new(raw)
         let tag = cur.str_or("tag_name", "")?
         if tag.is_empty() {
-            let msg = cur.str_or("message", "")?
+            let msg = strip_remote_escapes(cur.str_or("message", "")?)
             if !msg.is_empty() { return .Err("GitHub API: $msg") }
             return .Err("Release JSON has no tag_name")
         }
+        if !is_valid_version_tag(tag) { return .Err("Release JSON has an invalid version tag") }
         let version = clean_version_tag(tag)
-        let url = cur.str_or("html_url", "https://github.com/$UPDATE_REPO/releases/tag/$tag")?
+        let raw_url = cur.str_or("html_url", "https://github.com/$UPDATE_REPO/releases/tag/$tag")?
+        let url = if is_trusted_github_url(raw_url) { raw_url } else { "https://github.com/$UPDATE_REPO/releases/tag/$tag" }
         let notes = cur.str_or("body", "")?
         let want_archive = "kaiju-$version-linux-$arch.tar.gz"
         let archive_url = ""
@@ -359,10 +461,14 @@ pub fn parse_release_json(raw: str, arch: str) -> Result<ReleaseInfo, str> {
             while m.next_elem()? is .Some(el) {
                 let name = el.str_or("name", "")?
                 if name == want_archive {
-                    archive_url = el.str_or("browser_download_url", "")?
+                    let candidate = el.str_or("browser_download_url", "")?
+                    if !is_trusted_github_url(candidate) { return .Err("Release archive URL is not on GitHub HTTPS") }
+                    archive_url = candidate
                     archive_size = el.u64_or("size", 0)?
                 } else if name == "SHA256SUMS" {
-                    sums_url = el.str_or("browser_download_url", "")?
+                    let candidate = el.str_or("browser_download_url", "")?
+                    if !is_trusted_github_url(candidate) { return .Err("Release SHA256SUMS URL is not on GitHub HTTPS") }
+                    sums_url = candidate
                 }
             }
         }
@@ -382,17 +488,27 @@ pub fn parse_release_json(raw: str, arch: str) -> Result<ReleaseInfo, str> {
     }
 }
 
+priv fn is_hex_sha256(s: str) -> bool {
+    if s.len() != 64 { return false }
+    let bytes: [u8] = s
+    for b in bytes {
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
 pub fn parse_sha256_for_file(sums: str, filename: str) -> Option<str> {
     for raw_line in sums.split("\n") {
         let line = raw_line.trim()
         if line.is_empty() { continue }
-        let sp = line.find(" ") ?? continue
+        if line.starts_with("\\") { line = line[1..].clone() }
+        let sp = line.find(" ") ?? line.find("\t") ?? continue
         let hash = line[..sp].trim().lower()
         let rest = line[sp..].trim()
         if rest.starts_with("*") { rest = rest[1..].clone() }
         let sl = rest.rfind("/") ?? rest.len()
         let base = if sl < rest.len() { rest[sl + 1..].clone() } else { rest }
-        if base == filename && hash.len() == 64 { return .Some(hash) }
+        if base == filename && is_hex_sha256(hash) { return .Some(hash) }
     }
     .None
 }
@@ -401,7 +517,7 @@ pub fn extract_release_highlights(body: str) -> Vec<str> {
     let out: Vec<str> = []
     let in_code = false
     for raw_line in body.split("\n") {
-        let line = raw_line.trim()
+        let line = strip_remote_escapes(raw_line).trim()
         if line.starts_with("```") { in_code = !in_code; continue }
         if in_code || line.is_empty() { continue }
         if line.starts_with("To install Kaiju") || line.starts_with("Kaiju uses these packages") || line.starts_with("**Linux only.") || line.starts_with("**Full Changelog**") { continue }
@@ -409,8 +525,7 @@ pub fn extract_release_highlights(body: str) -> Vec<str> {
         if line.starts_with("* ") || line.starts_with("- ") {
             let clean = line[2..].trim()
             if !clean.is_empty() {
-                // Trim PR/author trailing URL noise if super long
-                let cut = if clean.len() > 74 { "${clean[..71]}..." } else { clean }
+                let cut = if clean.char_count() > 74 { "${truncate_chars(clean, 71)}..." } else { clean }
                 out.push(cut)
                 if out.len() >= 5 { break }
             }
@@ -461,11 +576,12 @@ priv fn fetch_release_info(want_version: str, arch: str, tmp_dir: str, tty: bool
         "https://api.github.com/repos/$UPDATE_REPO/releases/tags/v$clean"
     }
     let curl_args: Vec<str> = [
-        "curl", "-fsSL", "--max-time", "12", "--retry", "1"
+        "curl", "-fsSLg", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2"
+        "--max-time", "12", "--retry", "1"
         "-H", "Accept: application/vnd.github+json"
         "-H", "User-Agent: kaiju/$VERSION"
         "-o", json_path.clone()
-        api_url
+        "--", api_url
     ]
     let rc = if quiet {
         let pid = Sys.spawn_bg(pack_argv(curl_args).view_of())
@@ -479,7 +595,10 @@ priv fn fetch_release_info(want_version: str, arch: str, tmp_dir: str, tty: bool
     }
     if rc == 0 {
         if read_file(json_path) is .Some(raw) {
-            if parse_release_json(raw, arch) is .Ok(info) { return .Ok(move info) }
+            match parse_release_json(raw, arch) {
+                .Ok(info) => return .Ok(move info)
+                .Err(e) => if !want_version.is_empty() { return .Err(e) }
+            }
         }
     }
     // Fallback when API is rate-limited: resolve redirect URL on github.com/releases/latest (or construct tag directly).
@@ -488,19 +607,11 @@ priv fn fetch_release_info(want_version: str, arch: str, tmp_dir: str, tty: bool
         tag = "v${clean_version_tag(want_version)}"
     } else {
         let redir_path = "$tmp_dir/redir.txt"
-        let redir_args: Vec<str> = [
-            "curl", "-fsSI", "--max-time", "10", "-L"
-            "-o", "/dev/null", "-w", "%{url_effective}"
-            "-D", redir_path.clone()
-            "https://github.com/$UPDATE_REPO/releases/latest"
-        ]
-        // Use sh to capture url_effective cleanly into redir_path
         let sh_args: Vec<str> = [
             "sh", "-c"
-            "curl -fsSI --max-time 10 -L -o /dev/null -w '%{url_effective}' \"https://github.com/$UPDATE_REPO/releases/latest\" > \"$1\""
+            "curl -fsSIg --proto =https --proto-redir =https --tlsv1.2 --max-time 10 -L -o /dev/null -w '%{url_effective}' -- \"https://github.com/$UPDATE_REPO/releases/latest\" > \"$1\""
             "_", redir_path.clone()
         ]
-        let _ = redir_args
         let pid = Sys.spawn_bg(pack_argv(sh_args).view_of())
         if pid >= 0 {
             let st: i32 = -1
@@ -513,7 +624,7 @@ priv fn fetch_release_info(want_version: str, arch: str, tmp_dir: str, tty: bool
             }
         }
     }
-    if tag.is_empty() { return .Err("Could not reach GitHub releases (check your network or curl installation)") }
+    if tag.is_empty() || !is_valid_version_tag(tag) { return .Err("Could not reach GitHub releases (check your network or curl installation)") }
     let version = clean_version_tag(tag)
     let archive_name = "kaiju-$version-linux-$arch.tar.gz"
     let archive_url = "https://github.com/$UPDATE_REPO/releases/download/$tag/$archive_name"
@@ -523,8 +634,12 @@ priv fn fetch_release_info(want_version: str, arch: str, tmp_dir: str, tty: bool
 }
 
 priv fn probe_content_length(url: str, tmp_dir: str) -> u64 needs { Sys, std.sys.Fs } {
+    if !is_trusted_github_url(url) { return 0 }
     let hdr = "$tmp_dir/headers.txt"
-    let args: Vec<str> = ["curl", "-fsSI", "--max-time", "8", "-L", "-D", hdr.clone(), "-o", "/dev/null", url.clone()]
+    let args: Vec<str> = [
+        "curl", "-fsSIg", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2"
+        "--max-time", "8", "-L", "-D", hdr.clone(), "-o", "/dev/null", "--", url.clone()
+    ]
     let pid = Sys.spawn_bg(pack_argv(args).view_of())
     if pid < 0 { return 0 }
     let st: i32 = -1
@@ -543,12 +658,14 @@ priv fn probe_content_length(url: str, tmp_dir: str) -> u64 needs { Sys, std.sys
 }
 
 priv fn download_with_nerdy_bar(url: str, dst: str, total_hint: u64, tmp_dir: str, tty: bool, color: bool) -> Result<u64, str> needs { Sys, std.sys.Fs, std.sys.Stdio } {
+    if !is_trusted_github_url(url) { return .Err("Refused untrusted download URL") }
     let total = if total_hint > 0 { total_hint } else { probe_content_length(url, tmp_dir) }
     let cols = Sys.term_cols().to_u64()
     let args: Vec<str> = [
-        "curl", "-fsSL", "--retry", "3", "--connect-timeout", "10"
+        "curl", "-fsSLg", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2"
+        "--retry", "3", "--connect-timeout", "10"
         "-H", "User-Agent: kaiju/$VERSION"
-        "-o", dst.clone(), url.clone()
+        "-o", dst.clone(), "--", url.clone()
     ]
     let pid = Sys.spawn_bg(pack_argv(args).view_of())
     if pid < 0 { return .Err("Cannot start `curl` to download release") }
@@ -656,12 +773,14 @@ priv fn install_staged_files(stage_dir: str, prefix: str) -> Result<u64, str> ne
 }
 
 priv fn copy_dir_recursive_pub(src: str, dst: str) -> bool needs { std.sys.Fs } {
+    if is_link(src) { return false }
     try {
         let entries = std.sys.Fs.list(src)?
         std.sys.Fs.make_dir_all(dst)?
         for e in entries {
             let sp = "$src/${e.name}"
             let dp = "$dst/${e.name}"
+            if is_link(sp) { continue }
             let is_dir = try { let _ = std.sys.Fs.list(sp)?; true } catch { std.sys.IoError { .. } => false }
             if is_dir {
                 let _ = copy_dir_recursive_pub(sp, dp)
@@ -747,13 +866,22 @@ pub fn update_command(args: [str]) -> u8 needs { Sys, std.sys.Fs, std.sys.Env, s
     let c_amber = if color { "\x1b[38;2;255;205;90m" } else { "" }
     let c_red = if color { "\x1b[38;2;255;92;87m" } else { "" }
 
-    let tmp_dir = "/tmp/kaiju-update-${Sys.wall_time()}-${(Sys.now() * 1000.0).to_u64() % 100000}"
-    try { std.sys.Fs.make_dir_all(tmp_dir)? } catch {
-        std.sys.IoError { .. } => {
-            if !bg_check { std.sys.Stdio.eprintln("kaiju update: cannot create temp dir `$tmp_dir`") }
-            return 1
+    if !want_version.is_empty() && !is_valid_version_tag(want_version) {
+        if as_json {
+            write_stdout("${std.json.encode(UpdateErrJson { ok: false, error: "Invalid --version value" })}\n")
+        } else if !bg_check {
+            std.sys.Stdio.eprintln("kaiju update: invalid `--version` value `$want_version`")
         }
+        return 2
     }
+
+    let tmp_buf: Vec<u8> = Vec.filled(256, 0u8)
+    let tmp_n = Sys.mkdtemp("/tmp/kaiju-update-", mut tmp_buf)
+    if tmp_n == 0 {
+        if !bg_check { std.sys.Stdio.eprintln("kaiju update: cannot create secure temp dir in /tmp") }
+        return 1
+    }
+    let tmp_dir = std.text.from_utf8_lossy(tmp_buf[..tmp_n])
 
     if !bg_check && !as_json && !check_only {
         print_header(VERSION, "", color)
@@ -764,10 +892,11 @@ pub fn update_command(args: [str]) -> u8 needs { Sys, std.sys.Fs, std.sys.Env, s
         .Err(e) => {
             cleanup_dir(tmp_dir)
             if bg_check { return 0 }
+            let clean_e = strip_remote_escapes(e)
             if as_json {
-                write_stdout("{\"ok\":false,\"error\":\"$e\"}\n")
+                write_stdout("${std.json.encode(UpdateErrJson { ok: false, error: clean_e })}\n")
             } else {
-                write_stdout("  $c_red✗$c_rst $e\n")
+                write_stdout("  $c_red✗$c_rst $clean_e\n")
                 if wait_end && tty { write_stdout("\n  Press Enter to close..."); let _ = read_prompt_line() }
             }
             return 1
@@ -865,7 +994,12 @@ pub fn update_command(args: [str]) -> u8 needs { Sys, std.sys.Fs, std.sys.Env, s
         return 1
     }
 
-    if !assume_yes && tty {
+    if !assume_yes {
+        if !tty {
+            cleanup_dir(tmp_dir)
+            std.sys.Stdio.eprintln("kaiju update: non-interactive run requires `--yes` to install")
+            return 1
+        }
         write_stdout("\n  Install ${c_green}${c_bold}v${rel.version}${c_rst} into ${c_cyan}$short_pref${c_rst}? ${c_dim}[Y/n]${c_rst} ")
         let ans = read_prompt_line().lower()
         if !ans.is_empty() && ans != "y" && ans != "yes" {
@@ -885,8 +1019,18 @@ pub fn update_command(args: [str]) -> u8 needs { Sys, std.sys.Fs, std.sys.Env, s
     }
 
     // Download & verify SHA256SUMS
+    if !is_trusted_github_url(rel.sums_url) {
+        cleanup_dir(tmp_dir)
+        write_stdout("  $c_red✗$c_rst Refused untrusted SHA256SUMS URL.\n\n")
+        if wait_end && tty { write_stdout("  Press Enter to close..."); let _ = read_prompt_line() }
+        return 1
+    }
     let sums_path = "$tmp_dir/SHA256SUMS"
-    let sums_rc = run_with_spinner("Fetching SHA256SUMS...", ["curl", "-fsSL", "--max-time", "10", "-o", sums_path.clone(), rel.sums_url.clone()], tty, color)
+    let sums_rc = run_with_spinner(
+        "Fetching SHA256SUMS..."
+        ["curl", "-fsSLg", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2", "--max-time", "10", "-o", sums_path.clone(), "--", rel.sums_url.clone()]
+        tty, color
+    )
     if sums_rc != 0 {
         cleanup_dir(tmp_dir)
         write_stdout("  $c_red✗$c_rst Could not download SHA256SUMS (curl exit $sums_rc); aborting for safety.\n\n")
@@ -896,11 +1040,13 @@ pub fn update_command(args: [str]) -> u8 needs { Sys, std.sys.Fs, std.sys.Env, s
     let .Some(sums_raw) = read_file(sums_path) else {
         cleanup_dir(tmp_dir)
         write_stdout("  $c_red✗$c_rst Could not read SHA256SUMS.\n\n")
+        if wait_end && tty { write_stdout("  Press Enter to close..."); let _ = read_prompt_line() }
         return 1
     }
     let .Some(want_hash) = parse_sha256_for_file(sums_raw, rel.archive_name) else {
         cleanup_dir(tmp_dir)
         write_stdout("  $c_red✗$c_rst No SHA-256 entry for `${rel.archive_name}` in SHA256SUMS.\n\n")
+        if wait_end && tty { write_stdout("  Press Enter to close..."); let _ = read_prompt_line() }
         return 1
     }
     let got_hash = match compute_sha256(part_path, tmp_dir) {
@@ -908,6 +1054,7 @@ pub fn update_command(args: [str]) -> u8 needs { Sys, std.sys.Fs, std.sys.Env, s
         .Err(e) => {
             cleanup_dir(tmp_dir)
             write_stdout("  $c_red✗$c_rst $e\n\n")
+            if wait_end && tty { write_stdout("  Press Enter to close..."); let _ = read_prompt_line() }
             return 1
         }
     }
@@ -925,9 +1072,18 @@ pub fn update_command(args: [str]) -> u8 needs { Sys, std.sys.Fs, std.sys.Env, s
     // Extract into staging directory
     let stage_dir = "$tmp_dir/stage"
     try { std.sys.Fs.make_dir_all(stage_dir)? } catch {
-        std.sys.IoError { .. } => { cleanup_dir(tmp_dir); write_stdout("  $c_red✗$c_rst Cannot create staging directory.\n"); return 1 }
+        std.sys.IoError { .. } => {
+            cleanup_dir(tmp_dir)
+            write_stdout("  $c_red✗$c_rst Cannot create staging directory.\n")
+            if wait_end && tty { write_stdout("  Press Enter to close..."); let _ = read_prompt_line() }
+            return 1
+        }
     }
-    let tar_rc = run_with_spinner("Extracting archive...", ["tar", "-xzf", part_path.clone(), "-C", stage_dir.clone(), "--strip-components=1"], tty, color)
+    let tar_rc = run_with_spinner(
+        "Extracting archive..."
+        ["tar", "--no-same-owner", "--no-same-permissions", "-xzf", part_path.clone(), "-C", stage_dir.clone(), "--strip-components=1"]
+        tty, color
+    )
     if tar_rc != 0 {
         cleanup_dir(tmp_dir)
         write_stdout("  $c_red✗$c_rst Archive extraction failed (tar exit $tar_rc).\n\n")
@@ -977,26 +1133,38 @@ test "semver parsing and comparison" {
     assert parse_semver("v0.8.0") is .Some((0, 8, 0))
     assert parse_semver("0.7.6") is .Some((0, 7, 6))
     assert parse_semver("1.2.3-rc1") is .Some((1, 2, 3))
+    assert parse_semver("1.2.3+build-1") is .Some((1, 2, 3))
     assert is_newer_version("0.8.0", "0.7.6")
     assert is_newer_version("v0.10.0", "0.9.9")
     assert is_newer_version("1.0.0", "0.99.99")
+    assert is_newer_version("1.0.0", "1.0.0-rc1")
+    assert !is_newer_version("1.0.0-rc1", "1.0.0")
     assert !is_newer_version("0.7.6", "0.7.6")
     assert !is_newer_version("0.7.5", "0.7.6")
+    assert is_valid_version_tag("0.8.2") && is_valid_version_tag("v1.0.0-rc1")
+    assert !is_valid_version_tag("../../evil/repo") && !is_valid_version_tag("0.8.2[a]")
 }
 
 test "release json, sha256sums, and prefix inference" {
-    let raw = "{\"tag_name\":\"v0.8.0\",\"html_url\":\"https://github.com/bjarneo/kaiju/releases/tag/v0.8.0\",\"body\":\"## What's Changed\\n* Per-pane shaders\\n* Nerdy updater\\n\",\"assets\":[{\"name\":\"kaiju-0.8.0-linux-x86_64.tar.gz\",\"size\":3586048,\"browser_download_url\":\"https://example/kaiju.tar.gz\"},{\"name\":\"SHA256SUMS\",\"size\":120,\"browser_download_url\":\"https://example/SHA256SUMS\"}]}"
+    let raw = "{\"tag_name\":\"v0.8.0\",\"html_url\":\"https://github.com/bjarneo/kaiju/releases/tag/v0.8.0\",\"body\":\"## What's Changed\\n* Per-pane shaders\\n* Nerdy \\u001b]52;c;ZXY=\\u0007updater with long UTF-8 →→→→→→→→→→→→→→→→→→→→→→→→→→→→→→→→→→→→→→→→→→→→→→→→→→→→\\n\",\"assets\":[{\"name\":\"kaiju-0.8.0-linux-x86_64.tar.gz\",\"size\":3586048,\"browser_download_url\":\"https://github.com/bjarneo/kaiju/releases/download/v0.8.0/kaiju.tar.gz\"},{\"name\":\"SHA256SUMS\",\"size\":120,\"browser_download_url\":\"https://github.com/bjarneo/kaiju/releases/download/v0.8.0/SHA256SUMS\"}]}"
     let .Ok(rel) = parse_release_json(raw, "x86_64") else { assert false; return }
-    assert rel.version == "0.8.0" && rel.archive_size == 3586048 && rel.archive_url == "https://example/kaiju.tar.gz"
-    assert rel.sums_url == "https://example/SHA256SUMS"
+    assert rel.version == "0.8.0" && rel.archive_size == 3586048
+    assert rel.archive_url == "https://github.com/bjarneo/kaiju/releases/download/v0.8.0/kaiju.tar.gz"
+    assert rel.sums_url == "https://github.com/bjarneo/kaiju/releases/download/v0.8.0/SHA256SUMS"
     let hl = extract_release_highlights(rel.notes)
     assert hl.len() == 2 && hl[0] == "Per-pane shaders"
+    assert !hl[1].contains("\x1b") && hl[1].ends_with("...")
+    // Reject untrusted download URLs
+    let bad = "{\"tag_name\":\"v0.8.0\",\"assets\":[{\"name\":\"kaiju-0.8.0-linux-x86_64.tar.gz\",\"size\":1,\"browser_download_url\":\"http://evil.example/kaiju.tar.gz\"}]}"
+    assert parse_release_json(bad, "x86_64") is .Err(_)
 
-    let sums = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  kaiju-0.8.0-linux-aarch64.tar.gz\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  kaiju-0.8.0-linux-x86_64.tar.gz\n"
+    let sums = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  kaiju-0.8.0-linux-aarch64.tar.gz\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\tkaiju-0.8.0-linux-x86_64.tar.gz\nzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz  badhex.tar.gz\n"
     assert parse_sha256_for_file(sums, "kaiju-0.8.0-linux-x86_64.tar.gz") is .Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    assert parse_sha256_for_file(sums, "badhex.tar.gz") is .None
     assert parse_sha256_for_file(sums, "missing.tar.gz") is .None
 
     assert infer_install_prefix("/home/user/.local/bin/kaiju", "/home/user") == "/home/user/.local"
+    assert infer_install_prefix("/usr/local/bin/kaiju (deleted)", "/home/user") == "/usr/local"
     assert infer_install_prefix("/usr/local/bin/kaiju", "/home/user") == "/usr/local"
     assert infer_install_prefix("/home/user/Code/terminal/build/kaiju", "/home/user") == "/home/user/.local"
 }

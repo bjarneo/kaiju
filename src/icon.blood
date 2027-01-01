@@ -8,9 +8,12 @@ namespace kaiju
 priv const ICON: str = "org.omarchy.kaiju"
 
 /// `$1` is the icon. The plain icon comes back if Omarchy does not draw it.
-priv const DRAW_ICON: str = "mv -f \"$$1\" \"$$1.plain\" 2>/dev/null
+priv const DRAW_ICON: str = "lock=\"$$1.lock\"
+mkdir \"$$lock\" 2>/dev/null || exit 0
+trap 'rmdir \"$$lock\" 2>/dev/null' EXIT
+mv -f \"$$1\" \"$$1.plain\" 2>/dev/null
 omarchy-theme-set-icons
-if [ -e \"$$1\" ]; then rm -f \"$$1.plain\"; else mv -f \"$$1.plain\" \"$$1\"; fi"
+if [ -e \"$$1\" ] || [ -L \"$$1\" ]; then rm -f \"$$1.plain\"; else mv -f \"$$1.plain\" \"$$1\" 2>/dev/null; fi"
 
 pub fn is_link(path: str) -> bool needs { std.sys.Fs } {
     try { let _ = std.sys.Fs.read_link(path)?; true } catch { std.sys.IoError { .. } => false }
@@ -37,13 +40,15 @@ pub fn icon_to_draw(p: Paths) -> Option<str> needs { std.sys.Fs } {
         let old = read_file("$own/$set/$template") ?? ICON_NOTE
         if old != text && old.contains(ICON_NOTE) && write_in("$own/$set", template, text) { changed = true }
     }
-    let name = (read_file("${p.omarchy}/icons.name") ?? "").trim()
-    let set = if name.is_empty() { "papercraft" } else { name }
+    let raw_name = (read_file("${p.omarchy}/icons.name") ?? "").trim()
+    let safe_name = !raw_name.is_empty() && !raw_name.contains("/") && !raw_name.contains("..") && !raw_name.starts_with(".")
+    let set = if safe_name { raw_name } else { "papercraft" }
     let dir = "${p.data_dir}/icons/hicolor/scalable/apps"
     let icon = "$dir/$ICON.svg"
     let text = read_file(icon)
     if path_exists("$own/$set/$template") || path_exists("$sets/$set/$template") {
-        let plain = match text { .Some(t) => t == ICON_PLAIN, .None => true }
+        let has_sys_icon = path_exists("/usr/local/share/icons/hicolor/scalable/apps/$ICON.svg") || path_exists("/usr/share/icons/hicolor/scalable/apps/$ICON.svg")
+        let plain = match text { .Some(t) => t == ICON_PLAIN, .None => !has_sys_icon || changed }
         return if plain || (changed && is_link(icon)) { .Some(icon) } else { .None }
     }
     // The set has no drawing for Kaiju, and Omarchy removed the icon. Put the plain icon back.

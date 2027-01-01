@@ -207,6 +207,7 @@ pub shareable extern service Sys {
     fn spawn_bg(args: [u8]) -> i32 = "kj_spawn_bg"
     fn atomic_install(src: [u8], dst: [u8], mode: u32) -> bool = "kj_atomic_install"
     fn symlink_atomic(target: [u8], linkpath: [u8]) -> bool = "kj_symlink_atomic"
+    fn mkdtemp(prefix: [u8], mut to: [u8]) -> u64 = "kj_mkdtemp"
     fn read_line_stdin(mut to: [u8], mut out_len: u64) -> bool = "kj_read_line_stdin"
 }
 

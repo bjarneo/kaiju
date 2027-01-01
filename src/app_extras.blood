@@ -51,7 +51,7 @@ pub fn pack_argv(args: Vec<str>) -> std.bytes.Bytes {
 /// Single-pass `${placeholder}` expansion that never re-scans substituted values.
 priv fn expand_vars(s: str, vars: Vec<(str, str)>) -> str {
     if !s.contains("$${") { return s.clone() }
-    let out = std.text.with_capacity(s.len())
+    let out = std.bytes.Bytes.new()
     let i: u64 = 0
     let n = s.len()
     while i < n {
@@ -63,7 +63,7 @@ priv fn expand_vars(s: str, vars: Vec<(str, str)>) -> str {
                 let matched = false
                 for (k, v) in vars {
                     if k == key {
-                        out.push(v)
+                        out.push_str(v)
                         matched = true
                         break
                     }
@@ -74,7 +74,7 @@ priv fn expand_vars(s: str, vars: Vec<(str, str)>) -> str {
         out.push_byte(s.byte(i))
         i += 1
     }
-    move out
+    std.text.from_utf8_lossy(out)
 }
 
 /// Expand `${placeholder}` variables in a command template and split into argv tokens.
