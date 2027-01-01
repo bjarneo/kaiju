@@ -245,8 +245,23 @@ A coding agent can then open a pane, type there and read it. It cannot read, cha
 - The limit also applies to a command that you type in a shell. Your keys and menus have no limit.
 - Plugin packs and the commands in your settings have no limit, because you chose them.
 - A program outside the panes controls no pane. Examples are a script for a key of your desktop, and a program in `tmux`.
-- An open window follows the change from `all` to `own`. The change back to `all` works in new windows.
+- An open window follows a stricter limit such as `all` to `own` or `off`. A looser limit works in new windows.
 - The limit prevents mistakes. It does not stop a hostile program, because this program has the rights of your user. Start a program that you do not trust in a sandbox.
+
+### Turn off remote control
+
+To disable `kaiju ctl` completely, add this line to your [settings](settings.md#remote-control):
+
+```ini
+remote-control = off
+```
+
+- Kaiju does not open a control socket for the window.
+- Kaiju does not set `KAIJU_SOCKET` or `KAIJU_PANE` in new panes.
+- `kaiju ctl` cannot find or control the window.
+- If you add `remote-control = off` while a window is open, Kaiju closes and removes its control socket on reload.
+- Plugin pack daemons and hooks that call `kaiju ctl` do not reach the window.
+- To run a single window with remote control on while your settings have `off`, pass `--remote-control=all` or `--config=/dev/null`.
 
 To tell Kaiju the state of a coding agent, run `kaiju ctl agent-state` in a hook of the agent. See [Let the agent report its state](plugins.md#let-the-agent-report-its-state).
 

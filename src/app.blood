@@ -136,8 +136,10 @@ pub struct App {
     pub hostname: str = ""
     /// The pane of the program that sent the remote command, `OF_WINDOW`, or 0 when the program is not in a pane.
     pub ctl_caller: u64 = 0
-    /// The window had `remote-control = own`, and it keeps this limit.
-    pub own_kept: bool = false
+    /// The strictest `remote-control` limit that this window has had.
+    pub remote_limit: RemoteControl = .All
+    /// True while `App.ctl` handles a request, so `reload` stops the socket right after the reply.
+    pub in_ctl: bool = false
     pub r: Renderer
     /// The programs of all tabs, in the order of their start.
     pub panes: Vec<Pane>
@@ -3410,6 +3412,15 @@ pub fn App.reload(mut a: App) needs { Host, std.sys.Fs } {
     // A window without a screen starts the graphics driver later, and then uses these settings.
     if a.gl_ready && (changed || old.trail != a.cfg.trail) { if !a.use_shader(name) { if a.r.look >= a.r.looks.len() { let _ = a.use_shader("none") } } }
     if a.has_pane_shader_overrides() { a.dirty = true }
+    let next_limit = strictest_remote_control(a.remote_limit, a.cfg.remote_control)
+    let loosened = remote_control_rank(a.cfg.remote_control) < remote_control_rank(a.remote_limit)
+    a.remote_limit = next_limit
+    if a.remote_limit == .Off {
+        a.socket = ""
+        a.waiters.clear()
+        a.plugins.picker_req_id = 0
+        if !a.in_ctl { Sys.ctl_stop() }
+    }
     Sys.watch("${a.paths.config_dir}/shaders")
     Sys.watch("${a.paths.config_dir}/layouts")
     Sys.watch("${a.paths.config_dir}/plugins")
@@ -3422,8 +3433,8 @@ pub fn App.reload(mut a: App) needs { Host, std.sys.Fs } {
     a.reload_fonts = false
     if fresh_fonts || font_config_changed(old, a.cfg) { a.new_font(fresh_fonts) } else { a.arrange() }
     a.show_opacity()
-    // A program can write the settings file, so an open window keeps the limit.
-    if old.remote_own && !a.cfg.remote_own { a.own_kept = true; a.say("remote-control = all works in new windows") }
+    // A program can write the settings file, so an open window keeps its strictest limit.
+    if loosened { a.say("remote-control = ${remote_control_name(a.cfg.remote_control)} works in new windows") }
     if !a.cfg.problems.is_empty() { a.say(a.cfg.problems[0]) }
 }
 
@@ -4076,8 +4087,9 @@ pub fn open_hosted_window(move start: Start, client_env: Vec<str>, dark: bool) -
         .Err(log) => { Sys.hangup(early_child); Sys.close_pty(early_pty); Sys.win_destroy(win_id); return .Err(log) }
     }
     let host_name = (read_file("/proc/sys/kernel/hostname") ?? "").trim()
+    let remote_limit = cfg.remote_control
     let a = App {
-        win_id, start, cfg, theme, color_dark: dark, paths, hostname: host_name, r: renderer
+        win_id, start, cfg, theme, color_dark: dark, paths, hostname: host_name, remote_limit, r: renderer
         panes: [], tabs: [], views: [], holes: [], edges: [], swallow: [], items: [], hints: [], notifies: [], client_env: client_env.clone()
         w: w.to_u64(), h: h.to_u64(), scale, dpi, screen_w: sw.to_u64(), screen_h: sh.to_u64(), state_bits: st
         gl_ready: true, began: Sys.now(), waiters: [], plugins: PluginState.new()
@@ -4122,7 +4134,7 @@ pub fn start_app(move start: Start, shot: Option<Shot>) -> Result<u8, str> needs
     let (w, h, units): (i32, i32, u32) = (0, 0, 120)
     let is_shot = shot is .Some(_)
     let socket = ""
-    if !is_shot || !start.socket.is_empty() {
+    if cfg.remote_control != .Off && (!is_shot || !start.socket.is_empty()) {
         let sbuf: Vec<u8> = Vec.filled(256, 0u8)
         let slen: u64 = 0
         if Sys.ctl_start(start.socket, mut sbuf, mut slen) { socket = std.text.from_utf8_lossy(sbuf[..slen]) }
@@ -4131,6 +4143,9 @@ pub fn start_app(move start: Start, shot: Option<Shot>) -> Result<u8, str> needs
         let failed = Sys.open_offscreen(s.w, s.h, s.scale)
         if failed != 0 { failed } else { Sys.finish_gl() }
     } else if start.headless {
+        if cfg.remote_control == .Off {
+            return .Err("`remote-control = off` is set. Use `--config=/dev/null` or `--remote-control=all` with `--headless`.")
+        }
         if socket.is_empty() { return .Err("Kaiju cannot listen on the socket `${start.socket}`.") }
         if cfg.initial_window_w == 0 && cfg.initial_cols == 0 { cfg.initial_cols = 80; cfg.initial_rows = 24 }
         let probe = Fonts.new_ex(cfg.font, effective_font_pixels(cfg, 0.0, 1.0, 96.0), cfg.line_height, false, build_font_opts(cfg, 1.0, 96.0))
@@ -4188,8 +4203,9 @@ pub fn start_app(move start: Start, shot: Option<Shot>) -> Result<u8, str> needs
         Renderer.new_deferred(move fonts, move list)
     }
     let host_name = (read_file("/proc/sys/kernel/hostname") ?? "").trim()
+    let remote_limit = cfg.remote_control
     let a = App {
-        win_id: 1, start, cfg, theme, color_dark: dark, paths, hostname: host_name, r: renderer
+        win_id: 1, start, cfg, theme, color_dark: dark, paths, hostname: host_name, remote_limit, r: renderer
         panes: [], tabs: [], views: [], holes: [], edges: [], swallow: [], items: [], hints: [], notifies: [], client_env: []
         w: w.to_u64(), h: h.to_u64(), scale, dpi, screen_w: sw.to_u64(), screen_h: sh.to_u64()
         state_bits: if is_shot && cfg.csd_preferred == 1 { WIN_CSD } else { st }

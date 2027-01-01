@@ -180,7 +180,7 @@ command = notify-send ${title} ${body}
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `remote-control` | `all` | The panes that a program controls with `kaiju ctl`. With `own`, these are [its own pane and the panes that it opened](scripting.md#limit-a-program-to-its-own-panes) |
+| `remote-control` | `all` | Who controls a window with `kaiju ctl`: `all` for each pane, `own` for [only the panes of the program](scripting.md#limit-a-program-to-its-own-panes), or `off` to [disable the control socket](scripting.md#turn-off-remote-control) |
 | `remote-control-label` | `true` | Show the label `REMOTE` on a pane while a program [controls it](scripting.md#the-label-remote) with `kaiju ctl` |
 
 ## Programs and environment

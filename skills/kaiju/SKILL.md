@@ -294,7 +294,7 @@ printf '{"op":"split","direction":"right"}\n' | socat - UNIX-CONNECT:"$KAIJU_SOC
 
 ## Rules
 
-- If an error says that `remote-control = own` is set, you control only your own pane and the panes that you opened. Do not change this setting, and do not go around it. Ask the user when you need another pane.
+- If an error says that `remote-control = own` is set, you control only your own pane and the panes that you opened. If `KAIJU_SOCKET` is empty or `remote-control = off` is set, the user disabled remote control. Do not change this setting, and do not go around it. Ask the user when you need remote control or another pane.
 - Change one window with `kaiju ctl`. Change the settings file only when the user asks for a permanent change.
 - Do not close a tab or a pane that you did not open.
 - If `remote` is false less than 60 seconds after your last command for the pane, the user typed there. Ask the user before you send more keys to it.

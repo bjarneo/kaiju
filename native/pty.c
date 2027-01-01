@@ -471,12 +471,17 @@ int32_t kj_spawn(const uint8_t *args, size_t args_len, const uint8_t *cwd, size_
     env_set(&env, "TERM_PROGRAM", "kaiju");
     env_set(&env, "TERM_PROGRAM_VERSION", ver);
     const char *sock = kj_ctl_path();
-    if (sock && *sock) env_set(&env, "KAIJU_SOCKET", sock); else env_unset(&env, "KAIJU_SOCKET");
-    if (pane_id > 0) {
-        char pbuf[32];
-        snprintf(pbuf, sizeof pbuf, "%llu", (unsigned long long)pane_id);
-        env_set(&env, "KAIJU_PANE", pbuf);
+    if (sock && *sock) {
+        env_set(&env, "KAIJU_SOCKET", sock);
+        if (pane_id > 0) {
+            char pbuf[32];
+            snprintf(pbuf, sizeof pbuf, "%llu", (unsigned long long)pane_id);
+            env_set(&env, "KAIJU_PANE", pbuf);
+        } else {
+            env_unset(&env, "KAIJU_PANE");
+        }
     } else {
+        env_unset(&env, "KAIJU_SOCKET");
         env_unset(&env, "KAIJU_PANE");
     }
     char **envp = env_finish(&env);

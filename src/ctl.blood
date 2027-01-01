@@ -348,8 +348,11 @@ priv const OPEN_COMMANDS: [str; 8] = ["ls", "status", "agents", "plugins", "toas
 /// These commands work on one pane. `App.resolve_pane` looks if the program can control it.
 priv const PANE_COMMANDS: [str; 14] = ["get-text", "mark", "shot", "run", "wait", "send", "key", "split", "close", "focus", "badge", "title", "shader", "agent-state"]
 
+/// The active `remote-control` mode of the window.
+priv fn App.effective_remote(a: App) -> RemoteControl { strictest_remote_control(a.remote_limit, a.cfg.remote_control) }
+
 /// Whether the program that sent the request controls only its own panes.
-priv fn App.is_limited(a: App) -> bool { (a.cfg.remote_own || a.own_kept) && a.ctl_caller != OF_WINDOW }
+priv fn App.is_limited(a: App) -> bool { a.effective_remote() != .All && a.ctl_caller != OF_WINDOW }
 
 /// Whether the caller can control the pane `i`: its own pane, a pane that it opened, or a pane that a program in such a pane opened.
 priv fn App.controls(a: App, i: u64) -> bool {
@@ -401,24 +404,29 @@ priv fn App.opened(mut a: App, i: u64) needs { Host } {
 
 /// Handle one request of the process `pid`, and reply immediately on its client socket (or keep open for subscribe/picker).
 pub fn App.ctl(mut a: App, req_id: u32, pid: i32, raw: [u8]) needs { Host, std.sys.Fs } {
+    if a.effective_remote() == .Off {
+        Sys.ctl_reply(req_id, ctl_err("`remote-control = off` is set"))
+        Sys.ctl_stop()
+        return
+    }
+    a.in_ctl = true
     a.ctl_caller = a.pane_of_process(pid)
     match decode_request(raw) {
         .Ok(req) => {
-            if a.refusal(req) is .Some(problem) { Sys.ctl_reply(req_id, ctl_err(problem)); return }
-            if req.op == "subscribe" { Sys.ctl_subscribe(req_id); return }
-            if req.op == "picker" {
-                if a.ctl_open_picker(req_id, req) { return }
-                Sys.ctl_reply(req_id, ctl_err("Picker requires at least one item"))
-                return
+            if a.refusal(req) is .Some(problem) { Sys.ctl_reply(req_id, ctl_err(problem)) }
+            else if req.op == "subscribe" { Sys.ctl_subscribe(req_id) }
+            else if req.op == "picker" {
+                if !a.ctl_open_picker(req_id, req) { Sys.ctl_reply(req_id, ctl_err("Picker requires at least one item")) }
             }
-            if req.op == "run" || req.op == "wait" {
+            else if req.op == "run" || req.op == "wait" {
                 if a.ctl_later(req_id, req) is .Some(problem) { Sys.ctl_reply(req_id, ctl_err(problem)) }
-                return
             }
-            Sys.ctl_reply(req_id, a.ctl_run(req))
+            else { Sys.ctl_reply(req_id, a.ctl_run(req)) }
         }
         .Err(msg) => Sys.ctl_reply(req_id, ctl_err(msg))
     }
+    a.in_ctl = false
+    if a.effective_remote() == .Off { Sys.ctl_stop() }
 }
 
 /// Start `run` or `wait`. The answer comes when the command ends or a condition is true. The result is the message of a problem.
@@ -751,7 +759,7 @@ priv fn App.ctl_status(a: App) -> str {
         tabs: a.tabs.len()
         panes: a.panes.len()
         title
-        remote_control: if a.is_limited() { "own" } else { "all" }
+        remote_control: if a.ctl_caller == OF_WINDOW { remote_control_name(a.effective_remote()) } else if a.is_limited() { "own" } else { "all" }
     })
 }
 

@@ -268,7 +268,7 @@ Each script gets these variables:
 | `KAIJU_PLUGIN` | The name of the pack |
 | `KAIJU_PLUGIN_DIR` | The folder of the pack |
 
-A script controls the whole window, also with [`remote-control = own`](scripting.md#limit-a-program-to-its-own-panes).
+A script controls the whole window, also with [`remote-control = own`](scripting.md#limit-a-program-to-its-own-panes). With [`remote-control = off`](scripting.md#turn-off-remote-control), the window has no control socket, so scripts cannot call `kaiju ctl` and pack daemons do not start.
 
 This hook shows a message when a command fails:
 

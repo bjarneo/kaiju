@@ -98,5 +98,24 @@ wait $window
 check 'the window removes its socket' 1 '' test -e "$dir/socket"
 check 'the window ends with the code of its program' 7 '' kaiju --headless --socket="$dir/second" -e sh -c 'exit 7'
 
+# With `remote-control = off`, no socket opens, KAIJU_SOCKET/KAIJU_PANE stay unset, and reload closes an open socket.
+check 'remote-control = off refuses headless socket startup' 1 '*' kaiju --headless --socket="$dir/blocked" --remote-control=off -e true
+check 'remote-control = off creates no socket file' 1 '' test -e "$dir/blocked"
+kaiju --config=/dev/null --remote-control=off --socket="$dir/nosock" --shot="$dir/off.png" --shot-wait=0.5 -e sh -c "printf 's=%s p=%s' \"\${KAIJU_SOCKET:-}\" \"\${KAIJU_PANE:-}\" >'$dir/off.env'" >/dev/null 2>&1
+check 'remote-control = off leaves KAIJU_SOCKET and KAIJU_PANE empty' 0 's= p=' cat "$dir/off.env"
+check 'remote-control = off ignores --socket during shot' 1 '' test -e "$dir/nosock"
+
+echo 'remote-control = all' >"$dir/off.conf"
+kaiju --headless --config="$dir/off.conf" --socket="$dir/live_off" -W 80x24 -e sleep 60 &
+off_win=$!
+trap 'kill $window $off_win 2>/dev/null; rm -rf "$dir"' EXIT
+until_true kaiju ctl --socket="$dir/live_off" status || { echo 'FAILED: off-reload window did not start'; failed=1; }
+echo 'remote-control = off' >"$dir/off.conf"
+check 'reload to remote-control = off succeeds' 0 reloaded kaiju ctl --socket="$dir/live_off" reload
+check 'reload to remote-control = off removes socket' 1 '' test -e "$dir/live_off"
+check 'ctl cannot connect after remote-control = off' 2 '' kaiju ctl --socket="$dir/live_off" status
+kill $off_win 2>/dev/null
+wait $off_win 2>/dev/null
+
 [ $failed = 0 ] && echo 'ok: all checks of the window passed'
 exit $failed

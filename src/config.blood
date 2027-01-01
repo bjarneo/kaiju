@@ -180,6 +180,22 @@ pub const DEFAULT_URL_REGEX: str = "(((https?://|mailto:|ftp://|file:|ssh:|ssh:/
 
 pub const DEFAULT_NOTIFY_CMD: str = "notify-send --wait --app-name $${app-id} --icon $${app-id} --category $${category} --urgency $${urgency} --expire-time $${expire-time} --hint STRING:image-path:$${icon} --hint BOOLEAN:suppress-sound:$${muted} --hint STRING:sound-name:$${sound-name} --replace-id $${replace-id} $${action-argument} --print-id -- $${title} $${body}"
 
+/// Which programs can control a window with `kaiju ctl`.
+@derive(Copy, Eq)
+pub enum RemoteControl { All, Own, Off }
+
+pub fn remote_control_rank(r: RemoteControl) -> u8 {
+    match r { .All => 0, .Own => 1, .Off => 2 }
+}
+
+pub fn remote_control_name(r: RemoteControl) -> str {
+    match r { .All => "all", .Own => "own", .Off => "off" }
+}
+
+pub fn strictest_remote_control(a: RemoteControl, b: RemoteControl) -> RemoteControl {
+    if remote_control_rank(a) >= remote_control_rank(b) { a } else { b }
+}
+
 pub struct Config {
     pub font: str = "monospace"
     pub font_bold: str = ""
@@ -236,8 +252,8 @@ pub struct Config {
     pub check_updates: bool = true
     /// Show the label `REMOTE` on a pane that a program controls.
     pub remote_label: bool = true
-    /// A program controls only its own pane and the panes that it opened.
-    pub remote_own: bool = false
+    /// Which programs can control this window with `kaiju ctl`.
+    pub remote_control: RemoteControl = .All
     pub glow: f32 = 1.0
     pub curve: f32 = 1.0
     pub lines: f32 = 1.0
@@ -578,6 +594,7 @@ pub const EXAMPLE: str = "# Settings of Kaiju. Remove the # in front of a line t
 # ---- Remote control ----
 # all: a program controls each pane of its window with `kaiju ctl`.
 # own: a program controls only its own pane and the panes that it opened.
+# off: no control socket opens, and `kaiju ctl` does not reach the window.
 # remote-control = all
 # Show the label REMOTE on a pane while a program controls it with `kaiju ctl`.
 # remote-control-label = true
@@ -1684,7 +1701,12 @@ priv fn Config.set_main(mut c: Config, key: view str, v: view str) -> bool {
             let lo = v.lower()
             if lo == "auto" || lo == "pane" || lo == "window" || lo == "all" { c.shader_scope = lo; true } else { false }
         }
-        "remote-control" => match v.lower() { "all" => { c.remote_own = false; true }, "own" => { c.remote_own = true; true }, _ => false }
+        "remote-control" => match v.lower() {
+            "all" => { c.remote_control = .All; true }
+            "own" => { c.remote_control = .Own; true }
+            "off" | "none" | "false" | "no" => { c.remote_control = .Off; true }
+            _ => false
+        }
         "remote-control-label" => if yes_no(v) is .Some(b) { c.remote_label = b; true } else { false }
         "check-updates" => if yes_no(v) is .Some(b) { c.check_updates = b; true } else { false }
         "shader-glow" => if between(v, 0.0, 3.0) is .Some(n) { c.glow = n; true } else { false }
@@ -2067,5 +2089,15 @@ test "the example file has the default values" {
     assert c.set("tab-numbers", "kanji") && c.kanji
     assert c.set("tab-numbers", "latin") && !c.kanji
     assert c.scroll_speed == d.scroll_speed && c.scrollback == d.scrollback && c.copy_on_select == d.copy_on_select
-    assert c.clipboard_read == d.clipboard_read && c.bell_urgent == d.bell_urgent && c.remote_label == d.remote_label && c.remote_own == d.remote_own
+    assert c.clipboard_read == d.clipboard_read && c.bell_urgent == d.bell_urgent && c.remote_label == d.remote_label && c.remote_control == d.remote_control
+    assert c.set("remote-control", "own") && c.remote_control == .Own
+    assert c.set("remote-control", "off") && c.remote_control == .Off
+    assert c.set("remote-control", "none") && c.remote_control == .Off
+    assert c.set("remote-control", "false") && c.remote_control == .Off
+    assert c.set("remote-control", "all") && c.remote_control == .All
+    assert !c.set("remote-control", "maybe")
+    assert strictest_remote_control(.All, .Own) == .Own
+    assert strictest_remote_control(.Own, .All) == .Own
+    assert strictest_remote_control(.Own, .Off) == .Off
+    assert strictest_remote_control(.Off, .All) == .Off
 }
