@@ -1,0 +1,108 @@
+/// These tests compare the documents with the program.
+namespace kaiju
+
+priv const SKILL_FILE: str = "skills/kaiju/SKILL.md"
+priv const GUIDE: str = "docs/scripting.md"
+
+/// The words after each `kaiju ctl` in a text, without the text in quotes and without the rest of the line after the command.
+priv fn ctl_uses(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        let rest = line.clone()
+        loop {
+            let at = rest.find("kaiju ctl ") ?? break
+            rest = rest[at + 10..].clone()
+            let words: Vec<u8> = []
+            let depth: u64 = 0
+            let quote = 0u8
+            for i in 0..rest.len() {
+                let b = rest.byte(i)
+                if quote != 0 { if b == quote { quote = 0 }; continue }
+                if b == '"' || b == '\'' { quote = b; continue }
+                // `[--pane=ID | --tab=N]` shows a choice, and a `|` outside the brackets starts the next command of the shell.
+                if b == '[' { depth += 1 } else if b == ']' && depth > 0 { depth -= 1 }
+                else if depth == 0 && (b == '|' || b == ';' || b == '&' || b == '<' || b == '>' || b == '#' || b == '`' || b == ')') { break }
+                words.push(if b == '[' || b == ']' || b == '|' || b == '\\' || b == '`' { ' ' } else { b })
+            }
+            out.push(std.text.from_utf8_lossy(words))
+        }
+    }
+    move out
+}
+
+/// What is wrong with a use of `kaiju ctl`, or an empty text.
+priv fn ctl_problem(words: str) -> str {
+    let op = ""
+    for word in words.split_whitespace() {
+        if op.is_empty() {
+            if word.starts_with("--") { continue }
+            if options_of(word) is .None { return "There is no command `$word`" }
+            op = word.clone()
+            continue
+        }
+        if word == "--" { break }
+        if !word.starts_with("--") { continue }
+        let end = word.find("=") ?? word.len()
+        if option_needs_value(op, word[2..end]) is .None { return unknown_option(op, word[2..end]) }
+    }
+    ""
+}
+
+test "the words of a command in a document" {
+    assert ctl_uses("`kaiju ctl run -- make` and `kaiju ctl ls`") == ["run -- make", "ls"]
+    assert ctl_uses("kaiju ctl close [--pane=ID \\| --tab=N] # text") == ["close  --pane=ID    --tab=N  "]
+    assert ctl_uses("id=$(kaiju ctl split -- sh -c 'a --b') && x") == ["split -- sh -c "]
+    assert ctl_uses("kaiju ctl get-text --pane=2 | grep --color x") == ["get-text --pane=2 "]
+    assert ctl_problem("close  --pane=ID    --tab=N  ") == "" && ctl_problem("--json ls") == "" && ctl_problem("run --tab -- make --all") == ""
+    assert ctl_problem("lss") == "There is no command `lss`"
+    assert ctl_problem("close --all").starts_with("`kaiju ctl close` has no option `--all`")
+}
+
+/// Print a problem of a document, because a test shows only its line.
+priv fn is_fine(path: str, problem: str) -> bool needs { std.sys.Stdio } {
+    if !problem.is_empty() { std.sys.Stdio.eprintln("$path: $problem") }
+    problem.is_empty()
+}
+
+test "the documents use only commands and options that exist" {
+    provide { std.sys.Host } {
+        let paths = files_in("docs", [".md"])
+        assert paths.contains(GUIDE)
+        for path in [SKILL_FILE, "AGENTS.md", "README.md"] { paths.push(path.clone()) }
+        let uses: u64 = 0
+        for path in paths {
+            for words in ctl_uses(read_file(path) ?? "") {
+                assert is_fine(path, ctl_problem(words))
+                uses += 1
+            }
+        }
+        assert uses > 100     // the test reads the documents
+    }
+}
+
+test "the skill and the guide have each command, and the guide has each option" {
+    provide { std.sys.Host } {
+        for path in [SKILL_FILE, GUIDE] {
+            let text = read_file(path) ?? ""
+            for (name, options) in COMMANDS {
+                if name == "help" { continue }
+                let shown = text.contains("kaiju ctl $name") || text.contains("kaiju ctl --json $name")
+                assert is_fine(path, if shown { "" } else { "`kaiju ctl $name` is missing" })
+                if path != GUIDE { continue }
+                for option in options.split(" ") {
+                    // The short forms, and the options that the guide shows as a word.
+                    if option.is_empty() || one_of(SHORT_OPTIONS, option) || name == "focus" && option == "direction=" || name == "title" && option == "title=" { continue }
+                    let flag = "--${option.replace("=", "")}"
+                    assert is_fine(path, if text.contains(flag) { "" } else { "The option `$flag` of `$name` is missing" })
+                }
+            }
+        }
+    }
+}
+
+test "the program has the skill of the file" {
+    provide { std.sys.Host } {
+        let same = read_file(SKILL_FILE) == .Some(SKILL)
+        assert is_fine(SKILL_FILE, if same { "" } else { "The file changed. Run `python3 tools/skill.py`" })
+    }
+}

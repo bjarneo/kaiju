@@ -408,3 +408,12 @@ The [agent skill](../skills/kaiju/SKILL.md) teaches these commands to a coding a
 ```sh
 npx skills add bjarneo/kaiju
 ```
+
+`kaiju --skill` prints the skill of the installed version. An agent without the skill can read it there. To install this version for Claude Code, run:
+
+```sh
+mkdir -p ~/.claude/skills/kaiju
+kaiju --skill > ~/.claude/skills/kaiju/SKILL.md
+```
+
+To change the code of Kaiju with a coding agent, see [Development](development.md#coding-agents).

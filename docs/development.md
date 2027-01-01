@@ -10,6 +10,12 @@ make test                     # run all tests
 
 The path `.toolchain/blood` works if you put Blood in that folder. If not, use the `blood` command of your `PATH`.
 
+The tests also compare the documents with the program. Each command of `kaiju ctl` in a document must exist, and [Scripts](scripting.md) and the agent skill must have each command.
+
+## Coding agents
+
+[AGENTS.md](../AGENTS.md) tells a coding agent how to change Kaiju: how to learn Blood, which commands check a change, and which documents a change needs. Claude Code, Codex and other agents read this file by themselves.
+
 ## Draw a window without a screen
 
 `--shot` draws a window into a PNG file:
@@ -42,12 +48,14 @@ To control a window without a screen step by step, use [`--headless`](scripting.
 | `src/plugins.blood` | The plugins, the sessions and the packs |
 | `src/icon.blood`, `src/icon_data.blood` | The app icon on Omarchy |
 | `src/ctl.blood`, `src/wait.blood`, `src/shot.blood` | `kaiju ctl`, the commands `run` and `wait`, and the pictures |
+| `src/skill_data.blood` | The agent skill that `kaiju --skill` prints. After a change of the skill, run `python3 tools/skill.py` |
 | `src/server.blood` | Server mode |
 | `src/config.blood`, `src/keys.blood`, `src/main.blood` | The settings, the keys and the command line |
-| `src/bench.blood`, `src/parity_tests.blood`, `src/qa_sim_tests.blood`, `src/term_tests.blood` | The benchmarks and the tests |
+| `src/bench.blood`, `src/parity_tests.blood`, `src/qa_sim_tests.blood`, `src/term_tests.blood`, `src/docs_tests.blood` | The benchmarks and the tests |
 | `native/` | C code for Wayland, EGL, PTY, sockets, fonts and pictures |
 | `skills/kaiju/` | The agent skill |
-| `tools/` | Generators for the width table, the app icon and the Wayland protocols |
+| `AGENTS.md` | The guide for coding agents that change Kaiju |
+| `tools/` | Generators for the width table, the app icon, the skill in the program and the Wayland protocols |
 | `docs/` | This documentation |
 | `site/` | The web page |
 

@@ -11,7 +11,7 @@ description: >-
 
 # Kaiju
 
-Kaiju is a terminal for Linux with Wayland. This skill describes version 0.7.
+Kaiju is a terminal for Linux with Wayland. This skill can be newer than the installed Kaiju. If a command does not exist, read `kaiju --skill`, the skill of the installed version, or `kaiju ctl --help`.
 
 Each window listens on a private Unix socket. Kaiju sets `KAIJU_SOCKET` and `KAIJU_PANE` for each program that it starts. `kaiju ctl` uses the first of these windows:
 
@@ -174,6 +174,7 @@ kaiju ctl background <none|omarchy|FILE|next|previous>
 kaiju ctl opacity <0.0..1.0|toggle>
 kaiju ctl title [--pane=ID] "Text"
 kaiju ctl shader-var <0..7> <NUMBER>      # send a number to iPlugin[2] in the shader
+kaiju ctl reload                          # read the settings file again
 ```
 
 These commands change the settings file (or target one window/pane with `--window` / `--pane`):
@@ -213,6 +214,7 @@ All plugins are off at the start:
 kaiju plugin list
 kaiju plugin enable NAME
 kaiju plugin disable NAME
+kaiju ctl --json plugins    # the same list as JSON
 ```
 
 | Plugin | Effect |

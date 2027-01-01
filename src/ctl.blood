@@ -79,6 +79,8 @@ Socket discovery:
   1. --socket=PATH
   2. $$KAIJU_SOCKET (set automatically inside Kaiju)
   3. Most recent live socket in $$XDG_RUNTIME_DIR/kaiju/
+
+A coding agent can read a guide with examples: kaiju --skill
 "
 
 // ---- JSON wire types ----

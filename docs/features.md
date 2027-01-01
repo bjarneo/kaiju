@@ -75,7 +75,7 @@ Details: [Plugins](plugins.md).
 - **Menus.** `kaiju ctl picker` shows your list in the window and prints the choice.
 - **Status.** `kaiju ctl status-item` and `kaiju ctl badge` show a short text in the window or on a pane.
 - **Server mode.** `kaiju --server` runs all windows in one process. `kaijuclient` opens a window in it.
-- **Agent skill.** `npx skills add bjarneo/kaiju` teaches these commands to your coding agent.
+- **Agent skill.** `npx skills add bjarneo/kaiju` teaches these commands to your coding agent. `kaiju --skill` prints the skill of the installed version.
 
 Details: [Scripts](scripting.md).
 

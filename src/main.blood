@@ -43,6 +43,7 @@ Options:
   --socket=PATH                   Listen on this control socket (`kaiju ctl`)
   --headless                      Run without a screen. It needs --socket=PATH
   --KEY=VALUE                     Set any config setting for this window
+  --skill                         Show the agent skill: how a coding agent uses `kaiju ctl`
   -v, --version                   Show the version
   -h, --help                      Show this text
 "
@@ -91,6 +92,7 @@ priv fn read_line(args: [str]) -> Result<Line, str> {
         }
         if arg == "-h" || arg == "--help" { line.show = "help"; continue }
         if arg == "-v" || arg == "--version" { line.show = "version"; continue }
+        if arg == "--skill" { line.show = "skill"; continue }
         if arg == "-H" || arg == "--hold" { line.start.hold = true; continue }
         if arg == "-C" || arg == "--check-config" { line.check_config = true; continue }
         if arg == "--headless" { line.start.headless = true; continue }
@@ -536,6 +538,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
     }
     let line = match read_line(args) { .Ok(line) => line, .Err(text) => { std.sys.Stdio.eprintln("kaiju: $text"); return 2 } }
     if line.show == "help" { say(HELP); return 0 }
+    if line.show == "skill" { say(SKILL); return 0 }
     if line.show == "version" { say("kaiju $VERSION"); return 0 }
     if line.check_config {
         let paths = Paths.new(line.start.config)

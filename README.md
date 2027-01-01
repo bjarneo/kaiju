@@ -121,6 +121,8 @@ The [agent skill](skills/kaiju/SKILL.md) teaches your coding agent to open panes
 npx skills add bjarneo/kaiju
 ```
 
+Without the skill, tell your agent to read `kaiju --skill`. [AGENTS.md](AGENTS.md) is for agents that change the code of Kaiju.
+
 ## License
 
 Kaiju has the [MIT license](LICENSE). The Wayland protocols in `native/protocol` and the fonts in `site/src/assets/fonts` keep their own licenses. The music of the film is ["Dance Of The Dead" by HoliznaCC0](https://freemusicarchive.org/music/holiznacc0/beats-from-the-crypt/), in the public domain.
