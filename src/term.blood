@@ -198,6 +198,8 @@ pub struct Term {
     /// The places from which a script reads the new text, with the oldest first.
     pub marks: Vec<TextMark>
     pub last_mark: u64 = 0
+    /// The mark that stays when the pane has too many marks, or 0. The output of `kaiju ctl run` starts there.
+    pub kept_mark: u64 = 0
     /// Where the output of the last command starts and ends, from `OSC 133;C` and `OSC 133;D`.
     pub output_from: Option<Point> = .None
     pub output_to: Option<Point> = .None
@@ -914,6 +916,8 @@ pub fn Term.erase_screen(mut t: Term, how: u32, keep: bool) {
             t.images.drop_before(t.grid.dropped + t.grid.history())
             t.grid.clear_history()
             t.view = 0
+            // The program erased these rows itself, so the text after a mark starts below them.
+            for i in 0..t.marks.len() { if t.marks[i].row < t.grid.dropped { t.marks[i].row = t.grid.dropped; t.marks[i].col = 0; t.marks[i].before = "" } }
         }
         _ => {}
     }
@@ -1116,7 +1120,7 @@ pub fn Term.set_mark(mut t: Term) -> u64 {
     let (row, col) = { let p = t.cursor_place(); (p.row, p.col) }
     let before = if t.on_alt { "" } else { t.line_before(row, col) }
     for m in t.marks { if m.row == row && m.col == col && m.before == before { return m.id } }
-    if t.marks.len() >= MAX_MARKS { let _ = t.marks.remove(0) ?? return 0 }
+    if t.marks.len() >= MAX_MARKS { let _ = t.marks.remove(if t.marks[0].id == t.kept_mark { 1 } else { 0 }) ?? return 0 }
     t.last_mark += 1
     t.marks.push(TextMark { id: t.last_mark, row, col, before })
     t.last_mark

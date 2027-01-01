@@ -1,0 +1,310 @@
+/// The commands of `kaiju ctl` that answer later: `wait` and `run`.
+namespace kaiju
+
+/// The answer to `wait` and `run`.
+@derive(std.Json)
+pub struct CtlDone {
+    pub ok: bool = true
+    pub pane: u64 = 0
+    pub tab: u64 = 0
+    /// What ended the wait: `text`, `exit`, `idle`, `agent`, `ended` or `timeout`. `ended` is the end of the program before the condition was true.
+    pub reason: str = ""
+    /// The line with the text, the state of the agent, or the output of the command.
+    pub text: str = ""
+    /// The exit code of the program, or -1 when Kaiju does not know it.
+    pub code: i32 = -1
+    /// The output is longer than the history of the pane, so its first lines are not in `text`.
+    pub cut: bool = false
+    pub duration_ms: u64 = 0
+}
+
+/// A client that waits for a pane. The first condition that is true gives the answer.
+pub struct Waiter {
+    /// The request that gets the answer.
+    pub req: u32 = 0
+    pub pane: u64 = 0
+    pub began: f64 = 0.0
+    /// The end of the time limit, or 0 for no limit.
+    pub until: f64 = 0.0
+    /// An extended regular expression for one line.
+    pub text: str = ""
+    /// The mark before the text, or 0 for the text from `row` on.
+    pub mark: u64 = 0
+    /// The first row that the next look at the text needs.
+    pub row: u64 = 0
+    /// The program of the pane ends, or the command of the shell.
+    pub exit: bool = false
+    /// The seconds without output, or 0.
+    pub idle: f64 = 0.0
+    /// The states of a coding agent, with commas.
+    pub agent: str = ""
+    /// The client started the program with `run`. It gets the output, and then the pane closes.
+    pub run: bool = false
+    /// The last lines of the output, or 0 for all lines.
+    pub lines: u64 = 0
+    /// The output at the last look at the text, and the time of the next look.
+    seen: f64 = -1.0
+    next: f64 = 0.0
+    /// The time of the next look at the agent.
+    next_agent: f64 = 0.0
+    /// Since when the shell waits for a command, or the agent has the state.
+    steady: f64 = 0.0
+    /// The shell ran a command after the wait started.
+    busy: bool = false
+}
+
+/// The shell needs this time to start a command that came just before the wait.
+const SHELL_REST: f64 = 0.3
+/// A coding agent needs this time to start with a prompt that came just before the wait.
+const AGENT_REST: f64 = 1.0
+/// The time between 2 looks at the text of a pane, and at the state of an agent.
+const TEXT_STEP: f64 = 0.05
+const AGENT_STEP: f64 = 0.5
+
+priv const SHELLS: [str; 14] = ["sh", "bash", "zsh", "fish", "dash", "ash", "ksh", "mksh", "csh", "tcsh", "nu", "elvish", "xonsh", "osh"]
+/// These shells read a whole line at their prompt, and not single keys.
+priv const LINE_SHELLS: [str; 4] = ["dash", "ksh", "csh", "ksh93"]
+/// The options of a shell that have a value in the next argument.
+priv const SHELL_VALUES: [str; 6] = ["--rcfile", "--init-file", "-o", "+o", "-O", "+O"]
+
+/// The name of a program without its folder.
+priv fn last_part(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+/// Whether a command line starts a shell with a prompt, and not a shell that runs a script. Each argument has a NUL at its end.
+pub fn is_prompt_shell(line: str) -> bool {
+    let parts = line.split("\0")
+    let name = last_part(parts[0])
+    // A login shell has a `-` before its name.
+    if name.starts_with("-") { name = name[1..].clone() }
+    if !one_of(SHELLS, name) { return false }
+    let k: u64 = 1
+    while k < parts.len() {
+        let part = parts[k].clone()
+        k += 1
+        if part.is_empty() { continue }
+        if one_of(SHELL_VALUES, part) { k += 1; continue }
+        if !part.starts_with("-") && !part.starts_with("+") { return false }
+        if part.starts_with("--command") || (!part.starts_with("--") && part.contains("c")) { return false }
+    }
+    true
+}
+
+/// The state of a process from `/proc/PID/stat`, such as `S` for a process that waits. The name of the program can have spaces and brackets.
+pub fn process_state(stat: str) -> str {
+    let at = stat.len()
+    while at > 0 && stat.byte(at - 1) != ')' { at -= 1 }
+    let rest = stat[at..].trim()
+    if at == 0 || rest.is_empty() { "" } else { rest[..1].clone() }
+}
+
+/// Whether the shell in a pane waits for a command. A pane with another program is never at rest.
+priv fn App.shell_rests(a: App, i: u64) -> bool needs { Host, std.sys.Fs } {
+    let (pty, child) = (a.panes[i].pty, a.panes[i].child)
+    if a.panes[i].cmd_started > 0.0 { return false }
+    // This shell marks its commands, and no command runs.
+    if a.panes[i].term.output_from is .Some(_) { return true }
+    if child <= 0 || Sys.front_group(pty) != child || !is_prompt_shell(read_file("/proc/$child/cmdline") ?? "") { return false }
+    // The shell can run its own commands in front, such as a loop.
+    if Sys.reads_keys(pty) { return true }
+    // The name can be `sh`, so look at the program behind it.
+    let Some(program) = link_target("/proc/$child/exe") else { return false }
+    one_of(LINE_SHELLS, last_part(program)) && process_state(read_file("/proc/$child/stat") ?? "") == "S"
+}
+
+priv fn link_target(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_link(path)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn App.done(a: App, k: u64, now: f64, reason: str, text: str, code: i32) -> CtlDone {
+    let pane = a.waiters[k].pane
+    CtlDone { ok: true, pane, tab: a.tab_of_pane(pane), reason: reason.clone(), text: text.clone(), code, duration_ms: (std.f64.max(now - a.waiters[k].began, 0.0) * 1000.0).to_u64() }
+}
+
+/// Look for the text of a client in the new lines of the pane `i`.
+priv fn App.find_line(mut a: App, k: u64, i: u64, now: f64) -> Option<str> needs { Host } {
+    let all = a.panes[i].term.text_from(a.waiters[k].mark, a.waiters[k].row)
+    let (from, to): (u32, u32) = (0, 0)
+    if Sys.regex_line(a.waiters[k].text, all, mut from, mut to) > 0 { return .Some(all[from.to_u64()..to.to_u64()].trim()) }
+    // The rows above the screen do not change again.
+    if !a.panes[i].term.on_alt { a.waiters[k].row = a.panes[i].term.screen_top() }
+    a.waiters[k].seen = a.panes[i].last_output
+    a.waiters[k].next = now + TEXT_STEP
+    .None
+}
+
+/// The output of a command of `run`, and whether its first lines are lost.
+priv fn App.output_of(a: App, k: u64, i: u64) -> (str, bool) {
+    let all = a.panes[i].term.text_since(a.waiters[k].mark) ?? a.panes[i].term.all_text()
+    (last_lines(all, a.waiters[k].lines), a.panes[i].term.lost_after(a.waiters[k].mark))
+}
+
+/// The last `n` lines of a text, or the whole text for 0.
+pub fn last_lines(text: str, n: u64) -> str {
+    let at = text.len()
+    let left = n
+    while at > 0 {
+        if text.byte(at - 1) == '\n' && left > 0 { left -= 1; if left == 0 { return text[at..].clone() } }
+        at -= 1
+    }
+    text.clone()
+}
+
+/// The answer for the client `k`, or none while its conditions are false.
+priv fn App.answer_of(mut a: App, k: u64, i: u64, now: f64) -> Option<CtlDone> needs { Host, std.sys.Fs } {
+    if a.panes[i].ended { return .Some(a.end_of(k, i, now)) }
+    if !a.waiters[k].text.is_empty() && now >= a.waiters[k].next && a.panes[i].last_output > a.waiters[k].seen {
+        if a.find_line(k, i, now) is .Some(line) { return .Some(a.done(k, now, "text", line, -1)) }
+    }
+    if a.waiters[k].exit && !a.waiters[k].run {
+        if a.shell_rests(i) {
+            let marked = a.panes[i].term.output_from is .Some(_)
+            if a.waiters[k].steady == 0.0 { a.waiters[k].steady = now }
+            if now - a.waiters[k].steady >= SHELL_REST || (marked && a.waiters[k].busy) {
+                return .Some(a.done(k, now, "exit", "", if marked { a.panes[i].last_code } else { -1 }))
+            }
+        } else { a.waiters[k].steady = 0.0; a.waiters[k].busy = true }
+    }
+    if a.waiters[k].idle > 0.0 && now - std.f64.max(a.panes[i].last_output, a.waiters[k].began) >= a.waiters[k].idle { return .Some(a.done(k, now, "idle", "", -1)) }
+    if !a.waiters[k].agent.is_empty() && now >= a.waiters[k].next_agent {
+        let state = ""
+        for info in a.find_agents(now) { if info.pane == a.panes[i].id { state = info.status.clone() } }
+        if state.is_empty() || !a.waiters[k].agent.split(",").contains(state) { a.waiters[k].steady = 0.0 }
+        else if a.waiters[k].steady == 0.0 { a.waiters[k].steady = now }
+        else if now - a.waiters[k].steady >= AGENT_REST { return .Some(a.done(k, now, "agent", state, -1)) }
+        a.waiters[k].next_agent = now + AGENT_STEP
+    }
+    if a.waiters[k].until > 0.0 && now >= a.waiters[k].until {
+        let done = a.done(k, now, "timeout", "", -1)
+        // The command continues. The client can read the rest of the output later, so the pane stays open at the end.
+        if a.waiters[k].run {
+            a.panes[i].hold = true
+            let (text, cut) = a.output_of(k, i)
+            done.text = text
+            done.cut = cut
+        }
+        return .Some(done)
+    }
+    .None
+}
+
+/// The answer for the client `k` when the program of the pane ended.
+priv fn App.end_of(mut a: App, k: u64, i: u64, now: f64) -> CtlDone needs { Host } {
+    let code = a.panes[i].status
+    if a.waiters[k].run {
+        let (text, cut) = a.output_of(k, i)
+        let done = a.done(k, now, "exit", text, code)
+        done.cut = cut
+        return done
+    }
+    if a.waiters[k].exit { return a.done(k, now, "exit", "", code) }
+    // The last output can have the text.
+    if !a.waiters[k].text.is_empty() { if a.find_line(k, i, now) is .Some(line) { return a.done(k, now, "text", line, code) } }
+    a.done(k, now, "ended", "", code)
+}
+
+/// Keep a request open. `mark` 0 starts at the screen that is there now.
+pub fn App.wait_for(mut a: App, move w: Waiter) needs { Host, std.sys.Fs } {
+    Sys.ctl_hold(w.req)
+    a.waiters.push(move w)
+    a.serve_waiters(Sys.now())
+}
+
+/// Answer each client with a condition that is true.
+pub fn App.serve_waiters(mut a: App, now: f64) needs { Host, std.sys.Fs } {
+    let k: u64 = 0
+    while k < a.waiters.len() {
+        let Some(i) = a.index(a.waiters[k].pane) else { let _ = a.waiters.remove(k) ?? return; continue }
+        // The program still controls the pane, unless the user typed there.
+        if a.panes[i].remote_until > 0.0 { a.panes[i].remote_until = now + REMOTE_SECONDS }
+        match a.answer_of(k, i, now) {
+            .Some(done) => { a.send_done(k, done) }
+            .None => { k += 1 }
+        }
+    }
+}
+
+priv fn App.send_done(mut a: App, k: u64, done: CtlDone) needs { Host } {
+    Sys.ctl_reply(a.waiters[k].req, std.json.encode(done))
+    let _ = a.waiters.remove(k) ?? return
+}
+
+/// The program of the pane `i` ended. Answer its clients, and tell whether one of them started the program with `run`.
+pub fn App.end_waiters(mut a: App, i: u64) -> bool needs { Host } {
+    let ran = false
+    let k: u64 = 0
+    while k < a.waiters.len() {
+        if a.waiters[k].pane != a.panes[i].id { k += 1; continue }
+        if a.waiters[k].run { ran = true }
+        let done = a.end_of(k, i, Sys.now())
+        a.send_done(k, done)
+    }
+    ran
+}
+
+/// The pane closed while its program ran.
+pub fn App.drop_waiters(mut a: App, pane: u64) needs { Host } {
+    for w in a.waiters { if w.pane == pane { Sys.ctl_reply(w.req, ctl_err("Pane $pane closed")) } }
+    a.waiters.retain { w => w.pane != pane }
+}
+
+/// The client went away. A command of `run` continues, and its pane stays open at the end, so that nobody loses the output.
+pub fn App.ctl_gone(mut a: App, req: u32) {
+    for k in 0..a.waiters.len() {
+        if a.waiters[k].req == req && a.waiters[k].run { if a.index(a.waiters[k].pane) is .Some(i) { a.panes[i].hold = true } }
+    }
+    a.waiters.retain { w => w.req != req }
+}
+
+/// The time of the next look at the conditions.
+pub fn App.waiters_wake(a: App, now: f64) -> f64 {
+    let wake: f64 = 1.0e18
+    for w in a.waiters {
+        let Some(i) = a.index(w.pane) else { return now }
+        let out = a.panes[i].last_output
+        if w.until > 0.0 { wake = std.f64.min(wake, w.until) }
+        if !w.text.is_empty() && out > w.seen { wake = std.f64.min(wake, std.f64.max(w.next, now)) }
+        if w.exit && !w.run && a.panes[i].cmd_started == 0.0 { wake = std.f64.min(wake, now + 0.1) }
+        if w.idle > 0.0 { wake = std.f64.min(wake, std.f64.max(out, w.began) + w.idle) }
+        if !w.agent.is_empty() { wake = std.f64.min(wake, std.f64.max(w.next_agent, now)) }
+    }
+    wake
+}
+
+test "a shell with a prompt" {
+    for line in ["bash\0", "/usr/bin/zsh\0-i\0", "-bash\0", "bash\0--rcfile\0/tmp/rc\0", "sh\0-o\0vi\0", "fish\0--no-config\0", "bash\0--norc\0"] { assert is_prompt_shell(line) }
+    for line in ["bash\0script.sh\0", "sh\0-c\0make\0", "bash\0-lc\0make\0", "fish\0--command=make\0", "vim\0", "", "env\0bash\0"] { assert !is_prompt_shell(line) }
+}
+
+test "the state of a process" {
+    assert process_state("12 (dash) S 1 12 12 0") == "S"
+    assert process_state("12 (a (b) R) R 1 12") == "R"
+    assert process_state("") == "" && process_state("12 (dash)") == ""
+}
+
+test "the last lines of an output" {
+    assert last_lines("a\nb\nc", 2) == "b\nc" && last_lines("a\nb\nc", 1) == "c"
+    assert last_lines("a\nb\nc", 3) == "a\nb\nc" && last_lines("a\nb\nc", 9) == "a\nb\nc" && last_lines("a\nb\nc", 0) == "a\nb\nc"
+    assert last_lines("", 2) == "" && last_lines("a\n", 1) == ""
+}
+
+priv fn line_with(pattern: str, text: str) -> str needs { Host } {
+    let (from, to): (u32, u32) = (0, 0)
+    match Sys.regex_line(pattern, text, mut from, mut to) { 1 => text[from.to_u64()..to.to_u64()].clone(), 0 => "no", _ => "bad" }
+}
+
+test "the first line that matches an expression" {
+    provide { Host } {
+        let text = "$$ echo DONE\n\nDONE\npid 42 ok\npid 43"
+        assert line_with("DONE", text) == "$$ echo DONE"
+        assert line_with("^DONE$$", text) == "DONE"
+        assert line_with("pid [0-9]+$$", text) == "pid 43"
+        assert line_with("^(pid|x) 4", text) == "pid 42 ok"
+        assert line_with("^$$", text) == ""
+        assert line_with("DONE.*pid", text) == "no"
+        assert line_with("x", "") == "no"
+        assert line_with("(", text) == "bad" && line_with("", text) == "bad"
+    }
+}

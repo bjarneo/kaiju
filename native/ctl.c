@@ -12,7 +12,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-#define CTL_MAX_CLIENTS 32
+#define CTL_MAX_CLIENTS 128
 #define CTL_MAX_REQ (1u << 20)
 #define CTL_MAX_RESP (16u << 20)
 
@@ -232,6 +232,23 @@ bool kj_ctl_start(const uint8_t *path, size_t path_len, uint8_t *out, size_t roo
     return true;
 }
 
+// The client of a request that waits for its answer went away.
+static void on_held_gone(int fd, void *data) {
+    (void)fd;
+    CtlClient *c = data;
+    uint32_t id = c->req_id;
+    drop_client(c);
+    kj_push((KjEvent){.kind = EV_CTL, .a = id, .c = 1}, NULL, 0);
+}
+
+// The answer to this request comes later. The client already closed its side for writing, so only the end of the connection counts.
+void kj_ctl_hold(uint32_t req_id) {
+    for (int i = 0; i < CTL_MAX_CLIENTS; i++) {
+        CtlClient *c = clients[i];
+        if (c && c->req_id == req_id) { kj_watch_fd_events(c->fd, 0, on_held_gone, c); return; }
+    }
+}
+
 // Send a JSON response line to the waiting client and close its connection.
 void kj_ctl_reply(uint32_t req_id, const uint8_t *data, size_t len) {
     CtlClient *c = NULL;
@@ -373,8 +390,9 @@ void kj_ctl_stop(void) {
     }
 }
 
-// Client side: connect to `path`, send `req` + '\n', and buffer the full response. Return response length, or -1 on error.
-int64_t kj_ctl_call(const uint8_t *path, size_t path_len, const uint8_t *req, size_t req_len) {
+// Client side: connect to `path`, send `req` + '\n', and buffer the full response. Return response length, -1 when there is no window, or -2 for another error.
+// `limit` is the time limit for the answer in seconds, or 0 for no limit.
+int64_t kj_ctl_call(const uint8_t *path, size_t path_len, const uint8_t *req, size_t req_len, uint32_t limit) {
     free(call_resp);
     call_resp = NULL;
     call_resp_len = 0;
@@ -386,7 +404,7 @@ int64_t kj_ctl_call(const uint8_t *path, size_t path_len, const uint8_t *req, si
 
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
-    struct timeval tv = {.tv_sec = 60, .tv_usec = 0};
+    struct timeval tv = {.tv_sec = limit, .tv_usec = 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     struct timeval stv = {.tv_sec = 5, .tv_usec = 0};
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof stv);
@@ -400,25 +418,25 @@ int64_t kj_ctl_call(const uint8_t *path, size_t path_len, const uint8_t *req, si
         if (n > 0) { sent += (size_t)n; continue; }
         if (n < 0 && errno == EINTR) continue;
         close(fd);
-        return -1;
+        return -2;
     }
     char nl = '\n';
     while (send(fd, &nl, 1, MSG_NOSIGNAL) < 0) {
         if (errno == EINTR) continue;
         close(fd);
-        return -1;
+        return -2;
     }
     shutdown(fd, SHUT_WR);
 
     size_t cap = 4096, len = 0;
     uint8_t *buf = malloc(cap);
-    if (!buf) { close(fd); return -1; }
+    if (!buf) { close(fd); return -2; }
     while (true) {
         if (cap - len < 4096 && cap < CTL_MAX_RESP) {
             size_t next_cap = cap * 2;
             if (next_cap > CTL_MAX_RESP) next_cap = CTL_MAX_RESP;
             uint8_t *nb = realloc(buf, next_cap);
-            if (!nb) { free(buf); close(fd); return -1; }
+            if (!nb) { free(buf); close(fd); return -2; }
             buf = nb;
             cap = next_cap;
         }
@@ -426,13 +444,13 @@ int64_t kj_ctl_call(const uint8_t *path, size_t path_len, const uint8_t *req, si
             // Check if response actually exceeds CTL_MAX_RESP; if so, fail rather than returning truncated JSON.
             uint8_t extra = 0;
             ssize_t probe = read(fd, &extra, 1);
-            if (probe > 0) { free(buf); close(fd); return -1; }
+            if (probe > 0) { free(buf); close(fd); return -2; }
             break;
         }
         ssize_t n = read(fd, buf + len, cap - len);
         if (n > 0) { len += (size_t)n; continue; }
         if (n < 0 && errno == EINTR) continue;
-        if (n < 0) { free(buf); close(fd); return -1; }
+        if (n < 0) { free(buf); close(fd); return -2; }
         break;
     }
     close(fd);

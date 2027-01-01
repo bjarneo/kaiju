@@ -391,15 +391,39 @@ pub fn Term.line_before(t: Term, row: u64, col: u64) -> str {
     t.text_of(Range { from: Point { row: first, col: 0 }, to: Point { row, col: std.num.min(col, t.cols) - 1 } })
 }
 
-/// The text after a mark, or none when the pane does not have the mark. A full-screen program has no history, so it gives its screen.
-pub fn Term.text_since(t: Term, id: u64) -> Option<str> {
+/// The place where the new text after a mark starts, or none when the pane does not have the mark.
+priv fn Term.place_after(t: Term, id: u64) -> Option<Point> {
     let at = t.marks.find_index { m => m.id == id } ?? return .None
-    if t.on_alt { return .Some(t.screen_text()) }
     let from = Point { row: t.marks[at].row, col: t.marks[at].col }
     // The program wrote this line again, such as a progress bar. Then the whole line is new.
-    if from.row >= t.grid.dropped && t.line_before(from.row, from.col) != t.marks[at].before { from = Point { row: t.line_start(from.row), col: 0 } }
+    if !t.on_alt && from.row >= t.grid.dropped && t.line_before(from.row, from.col) != t.marks[at].before { from = Point { row: t.line_start(from.row), col: 0 } }
+    .Some(from)
+}
+
+/// The text after a mark, or none when the pane does not have the mark. A full-screen program has no history, so it gives its screen.
+pub fn Term.text_since(t: Term, id: u64) -> Option<str> {
+    let from = t.place_after(id) ?? return .None
+    if t.on_alt { return .Some(t.screen_text()) }
     .Some(t.text_between(from, t.text_end()))
 }
+
+/// The text from a row on, and after a mark when the mark is below this row. A full-screen program gives its screen.
+pub fn Term.text_from(t: Term, mark: u64, row: u64) -> str {
+    if t.on_alt { return t.screen_text() }
+    // The text has fewer rows after the pane becomes wider.
+    let from = Point { row: std.num.min(row, t.screen_top()), col: 0 }
+    if t.place_after(mark) is .Some(place) { if from.before(place) { from = place } }
+    t.text_between(from, t.text_end())
+}
+
+/// Whether the history does not have the first rows after a mark.
+pub fn Term.lost_after(t: Term, id: u64) -> bool {
+    for m in t.marks { if m.id == id { return !t.on_alt && m.row < t.grid.dropped } }
+    false
+}
+
+/// The absolute number of the first row of the screen.
+pub fn Term.screen_top(t: Term) -> u64 { t.grid.dropped + t.grid.history() }
 
 /// The output of the last command, from `OSC 133;C` to `OSC 133;D`, or none when the shell does not send them.
 pub fn Term.last_command_output(t: Term) -> Option<str> {

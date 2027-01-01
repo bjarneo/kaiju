@@ -512,10 +512,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
         return provide { Sys } { update_command(args[1..]) }
     }
     if find_ctl(args) is .Some((sock, from)) {
-        let answer = provide { Sys } { ctl_command(args[from..], sock) }
+        let code: u8 = 0
+        let answer = provide { Sys } { ctl_command_with_code(args[from..], sock, mut code) }
         return match answer {
-            .Ok(text) => { if !text.is_empty() { say(text) }; 0 }
-            .Err(text) => { std.sys.Stdio.eprintln(if text.starts_with("{") { text } else { "kaiju ctl: $text" }); 2 }
+            .Ok(text) => { if !text.is_empty() { say(text) }; code }
+            .Err(text) => { std.sys.Stdio.eprintln(if text.starts_with("{") { text } else { "kaiju ctl: $text" }); if code == 0 { 2 } else { code } }
         }
     }
     let line = match read_line(args) { .Ok(line) => line, .Err(text) => { std.sys.Stdio.eprintln("kaiju: $text"); return 2 } }

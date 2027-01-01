@@ -112,6 +112,45 @@ test "a pane keeps the last 32 marks" {
     assert t.text_since(8).is_none() && t.text_since(9) is .Some(_)
 }
 
+test "the mark for the output of a command stays" {
+    let t = term(20, 3)
+    let m = t.set_mark()
+    t.kept_mark = m
+    for i in 0..40u64 { t.feed_str("$i\r\n"); let _ = t.set_mark() }
+    assert t.marks.len() == 32
+    assert t.text_since(m) is .Some(text) && text.starts_with("0\n1\n") && text.ends_with("\n39")
+    assert t.text_since(9).is_none() && t.text_since(11) is .Some(_)
+}
+
+test "the text from a row on, for a program that waits" {
+    let t = term(20, 3)
+    t.feed_str("old\r\nready\r\n")
+    let top = t.screen_top()
+    assert top == 0 && t.text_from(0, top) == "old\nready"
+    let m = t.set_mark()
+    assert t.text_from(m, 0) == ""
+    for i in 0..9u64 { t.feed_str("$i\r\n") }
+    // A look starts at the first row that the last look did not see to its end.
+    assert t.text_from(m, 0) == "0\n1\n2\n3\n4\n5\n6\n7\n8"
+    assert t.screen_top() == 9 && t.text_from(m, 9) == "7\n8" && t.text_from(0, 8) == "6\n7\n8"
+    // A wide pane has fewer rows, and the screen is never skipped.
+    assert t.text_from(0, 999) == "7\n8"
+    t.feed_str("\x1b[?1049h\x1b[Hfull")
+    assert t.text_from(m, 9) == "full\n\n"
+}
+
+test "the lost lines after a mark" {
+    let t = term(20, 3)
+    let m = t.set_mark()
+    for i in 0..50u64 { t.feed_str("$i\r\n") }
+    assert !t.lost_after(m) && !t.lost_after(99)
+    for i in 0..200u64 { t.feed_str("$i\r\n") }
+    assert t.lost_after(m)
+    // A program that erases the history itself, such as `clear`, does not lose lines.
+    t.feed_str("\x1b[H\x1b[2J\x1b[3Jnew")
+    assert !t.lost_after(m) && t.text_since(m) == .Some("new")
+}
+
 test "the cursor moves and stops at the edges" {
     assert shows(5, 3, "\x1b[2;3Hx\x1b[Ay\x1b[9Dz\x1b[99Bw") == "z  y/  x/ w"
     assert shows(5, 3, "\x1b[99;99Hx") == "//    x"

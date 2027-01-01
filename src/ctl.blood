@@ -22,6 +22,12 @@ Inspection:
   agents                                   List the coding agents and their states
   plugins                                  List built-in and community plugins
 
+Run a command, and wait:
+  run [--pane=ID] [--direction=right|down|auto] [--tab] [--cwd=DIR] [--timeout=SECONDS] [--lines=N] [--keep] [--] CMD...
+                                           Run a command in a new pane, print its output and return its exit code
+  wait --pane=ID [--text=REGEX] [--since=MARK] [--exit] [--idle=SECONDS] [--agent=STATE] [--timeout=SECONDS]
+                                           Wait until one of the conditions is true
+
 Tabs, panes, and layouts:
   new-tab [--cwd=DIR] [--layout=NAME] [--title=TEXT] [--no-focus] [-- CMD...]
   split [--pane=ID] [--direction=right|down|auto] [--cwd=DIR] [--no-focus] [-- CMD...]
@@ -56,6 +62,13 @@ Plugins, sessions, and UI overlays:
   session <save|restore|list|delete> [NAME]      Manage workspace session snapshots
   agent-state [--pane=ID] [--agent=NAME] <working|waiting|idle|done|clear>
                                                  Tell Kaiju what an agent does, from a hook of the agent
+
+Exit codes:
+  0                                        The command did its work
+  2                                        An error, with a message. run and wait use 220
+  1                                        wait: The program ended before a condition was true
+  124                                      The time limit of run or wait ended
+  The code of the program                  run, and wait --exit
 
 Which pane:
   1. --pane=ID, or --pane=focused for the pane with the keyboard
@@ -199,6 +212,12 @@ priv struct CtlRequest {
     since: u64 = 0
     last_command: bool = false
     window: bool = false
+    /// The fields of `run` and `wait`. The times are in seconds, and 0 is no limit.
+    timeout: f64 = 0.0
+    idle: f64 = 0.0
+    exit: bool = false
+    keep: bool = false
+    new_tab: bool = false
     agent: str = ""
     direction: str = ""
     cwd: str = ""
@@ -261,6 +280,11 @@ priv fn decode_request(raw: [u8]) -> Result<CtlRequest, str> {
             since: cur.u64_or("since", 0)?
             last_command: cur.bool_or("last_command", false)?
             window: cur.bool_or("window", false)?
+            timeout: cur.f64_or("timeout", 0.0)?
+            idle: cur.f64_or("idle", 0.0)?
+            exit: cur.bool_or("exit", false)?
+            keep: cur.bool_or("keep", false)?
+            new_tab: cur.bool_or("new_tab", false)?
             agent: cur.str_or("agent", "")?
             direction: cur.str_or("direction", "")?
             cwd: cur.str_or("cwd", "")?
@@ -318,10 +342,77 @@ pub fn App.ctl(mut a: App, req_id: u32, pid: i32, raw: [u8]) needs { Host, std.s
                 Sys.ctl_reply(req_id, ctl_err("Picker requires at least one item"))
                 return
             }
+            if req.op == "run" || req.op == "wait" {
+                if a.ctl_later(req_id, req) is .Some(problem) { Sys.ctl_reply(req_id, ctl_err(problem)) }
+                return
+            }
             Sys.ctl_reply(req_id, a.ctl_run(req))
         }
         .Err(msg) => Sys.ctl_reply(req_id, ctl_err(msg))
     }
+}
+
+/// Start `run` or `wait`. The answer comes when the command ends or a condition is true. The result is the message of a problem.
+priv fn App.ctl_later(mut a: App, req_id: u32, req: CtlRequest) -> Option<str> needs { Host, std.sys.Fs } {
+    let i = match a.resolve_pane(req.pane) { .Ok(i) => i, .Err(e) => return .Some(e) }
+    let now = Sys.now()
+    let w = Waiter { req: req_id, pane: a.panes[i].id, began: now, until: if req.timeout > 0.0 { now + req.timeout } else { 0.0 } }
+    if req.op == "wait" {
+        if req.text.is_empty() && !req.exit && req.idle <= 0.0 && req.agent.is_empty() { return .Some(NO_CONDITION) }
+        let (from, to): (u32, u32) = (0, 0)
+        if !req.text.is_empty() && Sys.regex_line(req.text, "", mut from, mut to) < 0 { return .Some("`--text=${req.text}` is not a regular expression for `grep -E`") }
+        if req.since > 0 && a.panes[i].term.text_since(req.since) is .None { return .Some(no_mark(a.panes[i].id, req.since)) }
+        if !req.agent.is_empty() { for state in req.agent.split(",") { if !one_of(AGENT_STATES, state) { return .Some("There is no agent state `$state`. Use working, waiting, idle or done") } } }
+        w.text = req.text.clone()
+        w.mark = req.since
+        w.row = if req.since > 0 { 0 } else { a.panes[i].term.screen_top() }
+        w.exit = req.exit
+        w.idle = req.idle
+        // An agent that reports `done` also waits for a prompt.
+        w.agent = if one_of(req.agent.split(","), "idle") { "${req.agent},done" } else { req.agent.clone() }
+        a.note_remote(i, false)
+        a.wait_for(move w)
+        return .None
+    }
+    if req.cmd.is_empty() { return .Some("Give a command, such as `kaiju ctl run -- make test`") }
+    let folder = if req.cwd.is_empty() { a.pane_cwd(i) } else { expand(a.paths, req.cwd) }
+    // A pager waits for a key, and the client does not send keys.
+    let cmd: Vec<str> = ["env", "PAGER=cat", "GIT_PAGER=cat"]
+    if req.cmd.len() == 1 { cmd.push("sh"); cmd.push("-c") }
+    for part in req.cmd { cmd.push(part.clone()) }
+    let title = shown_command(req.cmd)
+    let id = if req.new_tab {
+        match a.open_tab_in(folder, [], "none", title, cmd, false) { .Ok((_, id)) => id, .Err(e) => return .Some(e) }
+    } else {
+        let dir = if req.direction.is_empty() { "auto" } else { req.direction.clone() }
+        if dir != "right" && dir != "down" && dir != "auto" { return .Some("`--direction` must be right, down, or auto") }
+        match a.split_pane(i, dir, folder, cmd, false) { .Ok(id) => id, .Err(e) => return .Some(e) }
+    }
+    let Some(k) = a.index(id) else { return .Some("The system has no free PTY") }
+    a.note_remote(k, true)
+    a.panes[k].hold = req.keep
+    // The user sees the command above its output.
+    a.panes[k].term.feed_str("\x1b[2m$$ $title\x1b[0m\r\n")
+    w.mark = a.panes[k].term.set_mark()
+    a.panes[k].term.kept_mark = w.mark
+    w.pane = id
+    w.run = true
+    w.lines = req.lines
+    a.wait_for(move w)
+    .None
+}
+
+priv const NO_CONDITION: str = "Give a condition: --text=REGEX, --exit, --idle=SECONDS or --agent=STATE"
+
+priv fn no_mark(pane: u64, mark: u64) -> str { "Pane $pane has no mark $mark. Kaiju keeps the last 32 marks of a pane" }
+
+/// A command in 1 line, for the user. It has at most 200 characters and no control characters.
+priv fn shown_command(cmd: Vec<str>) -> str {
+    let text = clean(std.text.join(cmd, " ").replace("\n", " "))
+    let out = ""
+    let n: u64 = 0
+    for c in text.chars() { if n == 200 { out.push("…"); break }; out.push_scalar(c); n += 1 }
+    out
 }
 
 pub fn App.pane_cwd(a: App, i: u64) -> str needs { Host } {
@@ -636,7 +727,7 @@ priv fn App.ctl_get_text(mut a: App, req: CtlRequest) -> str needs { Host } {
     a.note_remote(i, false)
     let pane = a.panes[i].id
     let text = if req.since > 0 {
-        a.panes[i].term.text_since(req.since) ?? return ctl_err("Pane $pane has no mark ${req.since}. Kaiju keeps the last 32 marks of a pane")
+        a.panes[i].term.text_since(req.since) ?? return ctl_err(no_mark(pane, req.since))
     } else if req.last_command {
         a.panes[i].term.last_command_output() ?? return ctl_err("The shell in pane $pane does not mark its commands with `OSC 133`")
     } else if req.all {
@@ -922,9 +1013,11 @@ priv fn ctl_dir_path() -> str needs { Sys } {
     std.text.from_utf8_lossy(buf[..capped])
 }
 
-priv fn ctl_rpc(socket: str, req_json: str) -> Result<str, str> needs { Sys } {
-    let n = Sys.ctl_call(socket, req_json)
-    if n < 0 { return .Err("Cannot connect to Kaiju socket `$socket`") }
+/// Send a request and read the answer. `limit` is the time limit in seconds, or 0 for an answer that can take long.
+priv fn ctl_rpc(socket: str, req_json: str, limit: u32) -> Result<str, str> needs { Sys } {
+    let n = Sys.ctl_call(socket, req_json, limit)
+    if n == -1 { return .Err("Cannot connect to Kaiju socket `$socket`") }
+    if n <= 0 { return .Err("The window closed, or it did not answer") }
     let buf: Vec<u8> = Vec.filled(n.to_u64(), 0u8)
     if n > 0 { Sys.ctl_take(mut buf) }
     .Ok(std.text.from_utf8_lossy(buf))
@@ -944,7 +1037,7 @@ priv fn discover_windows() -> Vec<CtlWindow> needs { Sys, std.sys.Fs } {
     paths.sort()
     let ping = "{\"op\":\"status\"}"
     for sock in paths {
-        if ctl_rpc(sock, ping) is .Ok(resp) {
+        if ctl_rpc(sock, ping, 60) is .Ok(resp) {
             try {
                 let c = std.json.Cursor.new(resp)
                 if c.bool_or("ok", false)? {
@@ -971,8 +1064,9 @@ priv fn resolve_socket(explicit: str) -> Result<str, str> needs { Sys, std.sys.F
 }
 
 /// The commands of `kaiju ctl` and their options. An option with `=` needs a value.
-priv const COMMANDS: [(str, str); 35] = [
+priv const COMMANDS: [(str, str); 37] = [
     ("ls", ""), ("windows", ""), ("status", ""), ("get-text", "pane= all lines= since= last-command"), ("mark", "pane="), ("shot", "pane= window")
+    ("run", "pane= direction= dir= tab cwd= timeout= lines= keep"), ("wait", "pane= text= since= exit idle= agent= timeout=")
     ("new-tab", "cwd= layout= title= no-focus"), ("split", "pane= direction= dir= cwd= no-focus"), ("close", "pane= tab="), ("focus", "pane= tab= direction= dir=")
     ("layout", "fill"), ("resize", "direction= dir="), ("swap", "direction= dir="), ("zoom", ""), ("even", "")
     ("send", "pane= enter raw paste"), ("key", "pane="), ("action", "")
@@ -985,7 +1079,7 @@ priv const COMMANDS: [(str, str); 35] = [
 priv const SHORT_OPTIONS: [str; 6] = ["dir=", "fg=", "this", "local", "global", "scope="]
 
 /// The commands that use the pane of the caller when `--pane` is not there.
-priv const OWN_PANE_COMMANDS: [str; 10] = ["get-text", "mark", "shot", "send", "key", "split", "close", "badge", "new-tab", "agent-state"]
+priv const OWN_PANE_COMMANDS: [str; 11] = ["get-text", "mark", "shot", "run", "send", "key", "split", "close", "badge", "new-tab", "agent-state"]
 
 priv fn options_of(op: str) -> Option<str> {
     for (name, options) in COMMANDS { if name == op { return .Some(options.clone()) } }
@@ -1045,8 +1139,49 @@ priv fn read_stdin_all() -> str needs { std.sys.Stdio } {
     std.text.from_utf8_lossy(buf.view_of())
 }
 
+/// The number of a time in seconds, or none when it is not valid.
+priv fn read_seconds(v: str) -> Option<f64> {
+    let n = std.num.parse_f64(v) ?? return .None
+    if n >= 0.0 && n < 1.0e9 { .Some(n) } else { .None }
+}
+
+/// A time with its unit, such as `1 second` or `2.5 seconds`.
+priv fn shown_seconds(s: f64) -> str {
+    let whole = s.to_u64()
+    if whole.to_f64() != s { return "$s seconds" }
+    if whole == 1 { "1 second" } else { "$whole seconds" }
+}
+
+/// The error of a window for the user. A window that is open since an update does not have the new commands.
+priv fn shown_error(op: str, text: str) -> str {
+    if text.starts_with("Unknown ctl command") { "This window runs an older version of Kaiju without the command `$op`. Open a new window" } else { text.clone() }
+}
+
+/// The text, the message and the exit code for an answer to `run` or `wait`.
+priv fn read_done(op: str, limit: f64, resp: str) -> Result<(str, str, u8), str> {
+    try {
+        let c = std.json.Cursor.new(resp)
+        if !c.bool_or("ok", false)? { return .Err(shown_error(op, c.str_or("error", "Command failed")?)) }
+        let d = std.json.decode<CtlDone>(resp)?
+        let code = if d.code < 0 { 0u8 } else { (d.code & 255).to_u8() }
+        let cut = if d.cut { "The output is longer than the history of the pane. The first lines are missing" } else { "" }
+        .Ok(match d.reason {
+            "timeout" => if op == "run" { (d.text.clone(), "The command still runs in pane ${d.pane} after ${shown_seconds(limit)}. To wait for its end, run `kaiju ctl wait --pane=${d.pane} --exit`", 124u8) } else { ("", "No condition was true in ${shown_seconds(limit)}${if limit == WAIT_SECONDS { ". Use `--timeout=SECONDS` for another limit" } else { "" }}", 124u8) },
+            "ended" => ("", "The program in pane ${d.pane} ended with status ${d.code} before a condition was true", 1u8),
+            "exit" => if op == "run" { (d.text.clone(), cut, code) } else { (if d.code < 0 { "" } else { "${d.code}" }, "", code) },
+            _ => (d.text.clone(), "", 0u8),
+        })
+    } catch { std.json.Bad { .. } => .Err("Malformed reply from Kaiju") }
+}
+
 /// Execute `kaiju ctl ...`. Returns stdout text on success or an error message.
 pub fn ctl_command(args: [str], initial_socket: str) -> Result<str, str> needs { Sys, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let code: u8 = 0
+    ctl_command_with_code(args, initial_socket, mut code)
+}
+
+/// Execute `kaiju ctl ...`, and also give the exit code. For an error, 0 is the usual code of an error.
+pub fn ctl_command_with_code(args: [str], initial_socket: str, mut code: u8) -> Result<str, str> needs { Sys, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let socket = initial_socket.clone()
     let as_json = false
     let rest: Vec<str> = []
@@ -1085,7 +1220,11 @@ pub fn ctl_command(args: [str], initial_socket: str) -> Result<str, str> needs {
     }
 
     if options_of(op) is .None { return .Err("There is no command `$op`. Run `kaiju ctl --help`") }
+    // These commands return the exit code of a program, so an error of Kaiju has its own code.
+    let later = op == "run" || op == "wait"
+    if later { code = OWN_ERROR }
     let req = CtlRequest { op: op.clone(), cmd: [], items: [] }
+    if op == "wait" { req.timeout = WAIT_SECONDS }
     let pos: Vec<str> = []
     // `--pane=focused` names the pane with the keyboard, which has the number 0 in a request.
     let focused = false
@@ -1094,7 +1233,7 @@ pub fn ctl_command(args: [str], initial_socket: str) -> Result<str, str> needs {
         let a = sub[j].clone()
         j += 1
         if a == "--" {
-            let runs = op == "new-tab" || op == "split"
+            let runs = op == "new-tab" || op == "split" || op == "run"
             for tail in sub[j..] { if runs { req.cmd.push(tail.clone()) } else { pos.push(tail.clone()) } }
             break
         }
@@ -1122,6 +1261,9 @@ pub fn ctl_command(args: [str], initial_socket: str) -> Result<str, str> needs {
                 "paste" => { req.paste = true }
                 "no-focus" => { req.no_focus = true }
                 "last-command" => { req.last_command = true }
+                "exit" => { req.exit = true }
+                "keep" => { req.keep = true }
+                "tab" => { req.new_tab = true }
                 _ => return .Err(unknown_option(op, name))
             }
             continue
@@ -1148,6 +1290,12 @@ pub fn ctl_command(args: [str], initial_socket: str) -> Result<str, str> needs {
             "color" | "fg" => { req.color = v }
             "bg" => { req.bg = v }
             "agent" => { req.agent = v }
+            "text" => { req.text = v }
+            "timeout" => { req.timeout = read_seconds(v) ?? return .Err("`--timeout=$v` must be a number of seconds, or 0 for no limit") }
+            "idle" => {
+                req.idle = read_seconds(v) ?? 0.0
+                if req.idle <= 0.0 { return .Err("`--idle=$v` must be a number of seconds") }
+            }
             _ => return .Err(unknown_option(op, name))
         }
     }
@@ -1161,6 +1309,17 @@ pub fn ctl_command(args: [str], initial_socket: str) -> Result<str, str> needs {
 
     match op {
         "ls" | "status" | "get-text" | "mark" | "zoom" | "even" | "reload" | "close" | "agents" | "plugins" => {}
+        "run" => {
+            if !pos.is_empty() && !req.cmd.is_empty() { return .Err("Put the full command after `--`") }
+            if !pos.is_empty() { req.cmd.push(std.text.join(pos, " ")) }
+            if req.cmd.is_empty() { return .Err("Give a command, such as `kaiju ctl run -- make test`") }
+            // The command runs where the caller is, as it does without Kaiju.
+            if req.cwd.is_empty() { req.cwd = full_path(".") }
+        }
+        "wait" => {
+            if !pos.is_empty() || (req.text.is_empty() && !req.exit && req.idle <= 0.0 && req.agent.is_empty()) { return .Err(NO_CONDITION) }
+            if req.pane == 0 && !focused && caller_pane(socket) > 0 { return .Err("`kaiju ctl wait` needs `--pane=ID`, because it runs in a pane itself") }
+        }
         "new-tab" | "split" => {
             if req.cmd.is_empty() && !pos.is_empty() {
                 if op == "split" && pos.len() == 1 && (pos[0] == "right" || pos[0] == "down" || pos[0] == "auto") && req.direction.is_empty() {
@@ -1237,6 +1396,7 @@ pub fn ctl_command(args: [str], initial_socket: str) -> Result<str, str> needs {
     let report = op == "agent-state"
     if report && socket.is_empty() && std.sys.Env.var_non_empty("KAIJU_SOCKET") is .None { return .Ok("") }
     let sock = resolve_socket(socket)?
+    if later { return ctl_wait_for(mut req, sock, !socket.is_empty(), as_json, mut code) }
     // A program reads `escape` and the next key as one key with Alt when they come together.
     while op == "key" {
         let at = req.items.find_index { k => k == "escape" || k == "esc" } ?? break
@@ -1244,12 +1404,13 @@ pub fn ctl_command(args: [str], initial_socket: str) -> Result<str, str> needs {
         let rest: Vec<str> = []
         for k in req.items[at + 1..] { rest.push(k.clone()) }
         req.items.truncate(at + 1)
-        let resp = ctl_rpc(sock, std.json.encode(req))?
+        let resp = ctl_rpc(sock, std.json.encode(req), 60)?
         if format_human(op, resp) is .Err(e) { return .Err(if as_json { resp } else { e }) }
         Sys.sleep_ms(100)
         req.items = move rest
     }
-    let answer = ctl_rpc(sock, std.json.encode(req))
+    // The user can take long to choose an item.
+    let answer = ctl_rpc(sock, std.json.encode(req), if op == "picker" { 0 } else { 60 })
     if report && answer is .Err(_) { return .Ok("") }
     let resp = answer?
     if as_json {
@@ -1259,11 +1420,32 @@ pub fn ctl_command(args: [str], initial_socket: str) -> Result<str, str> needs {
     format_human(op, resp)
 }
 
+/// The exit code of `run` and `wait` when Kaiju itself has an error.
+priv const OWN_ERROR: u8 = 220
+/// The time limit of `wait` without `--timeout`, in seconds.
+priv const WAIT_SECONDS: f64 = 60.0
+
+/// Send `run` or `wait`, and read the answer that comes later. `starts` is true when the window of the socket can start at this moment.
+priv fn ctl_wait_for(mut req: CtlRequest, sock: str, starts: bool, as_json: bool, mut code: u8) -> Result<str, str> needs { Sys, std.sys.Stdio } {
+    let limit = req.timeout
+    if req.op == "wait" && starts {
+        let until = if limit > 0.0 { Sys.now() + limit } else { 1.0e18 }
+        while Sys.now() < until && ctl_rpc(sock, "{\"op\":\"status\"}", 60) is .Err(_) { Sys.sleep_ms(50) }
+        if limit > 0.0 { req.timeout = std.f64.max(until - Sys.now(), 0.001) }
+    }
+    let resp = ctl_rpc(sock, std.json.encode(req), 0)?
+    let (text, message, done) = read_done(req.op, limit, resp)?
+    code = done
+    if as_json { return .Ok(resp) }
+    if !message.is_empty() { std.sys.Stdio.eprintln("kaiju ctl: $message") }
+    .Ok(text)
+}
+
 priv fn format_human(op: str, resp: str) -> Result<str, str> {
     try {
         let c = std.json.Cursor.new(resp)
         if !c.bool_or("ok", false)? {
-            return .Err(c.str_or("error", "Command failed")?)
+            return .Err(shown_error(op, c.str_or("error", "Command failed")?))
         }
         match op {
             "get-text" => .Ok(c.str_or("text", "")?),
@@ -1389,6 +1571,30 @@ test "ctl options" {
 priv fn has_line_with(text: str, start: str) -> bool {
     for line in text.split("\n") { if line == start || line.starts_with("$start ") { return true } }
     false
+}
+
+priv fn done_of(op: str, done: CtlDone) -> (str, str, u8) {
+    match read_done(op, 60.0, std.json.encode(done)) { .Ok(shown) => shown, .Err(e) => (e, "", 255u8) }
+}
+
+test "ctl run and wait: times, messages and exit codes" {
+    assert read_seconds("2.5") == .Some(2.5) && read_seconds("0") == .Some(0.0)
+    for bad in ["-1", "x", "", "1e99"] { assert read_seconds(bad) is .None }
+    assert shown_seconds(1.0) == "1 second" && shown_seconds(60.0) == "60 seconds" && shown_seconds(0.5) == "0.5 seconds"
+    assert shown_command(["sh", "-c", "echo a\nexit 1"]) == "sh -c echo a exit 1"
+    let long = shown_command(["ø".repeat(300)])
+    assert long == "${"ø".repeat(200)}…"
+    assert done_of("run", CtlDone { reason: "exit", text: "a", code: 3 }) == ("a", "", 3u8)
+    assert done_of("run", CtlDone { reason: "exit", text: "b", code: 0, cut: true }).1.contains("first lines are missing")
+    assert done_of("run", CtlDone { reason: "timeout", text: "a", pane: 7 }) == ("a", "The command still runs in pane 7 after 60 seconds. To wait for its end, run `kaiju ctl wait --pane=7 --exit`", 124u8)
+    assert done_of("wait", CtlDone { reason: "exit", code: 3 }) == ("3", "", 3u8)
+    // The shell does not tell the exit code.
+    assert done_of("wait", CtlDone { reason: "exit" }) == ("", "", 0u8)
+    assert done_of("wait", CtlDone { reason: "text", text: "ready" }) == ("ready", "", 0u8)
+    assert done_of("wait", CtlDone { reason: "timeout" }).2 == 124
+    assert done_of("wait", CtlDone { reason: "ended", code: 0 }).2 == 1
+    assert read_done("run", 0.0, ctl_err("No")) is .Err("No")
+    assert read_done("run", 0.0, ctl_err("Unknown ctl command `run`")) is .Err(text) && text.contains("older version")
 }
 
 test "ctl gives a full path to the window" {

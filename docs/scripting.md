@@ -3,18 +3,18 @@
 `kaiju ctl` controls an open window. It works in a shell, in a script and in a coding agent.
 
 ```sh
-# Open a pane at the right, and run the tests in it. You stay in your pane
-pane=$(kaiju ctl split --no-focus --direction=right)
-kaiju ctl send --pane=$pane --enter "make test"
+# Run the tests in a pane at the side, and print their output. You stay in your pane
+kaiju ctl run -- make test
 
-# Read the last 5 lines of that pane
-kaiju ctl get-text --pane=$pane --lines=5
+# Start a server in a pane, and wait until it is ready
+pane=$(kaiju ctl split --no-focus -- npm run dev)
+kaiju ctl wait --pane=$pane --text='http://localhost'
 ```
 
 - `kaiju shader matrix` changes the settings file, so all windows follow.
 - `kaiju shader --window matrix` (or `kaiju ctl shader matrix`) changes one window, and `--pane` (or `--pane=ID`) changes one split pane.
 - `--json` gives the answer as JSON.
-- The exit code is 0, or 2 with a message when the command fails. An option that the command does not have is an error.
+- The exit code is 0, or 2 with a message when the command fails. An option that the command does not have is an error. `run` and `wait` have [more exit codes](#exit-codes).
 
 ## Which window
 
@@ -28,11 +28,82 @@ kaiju ctl get-text --pane=$pane --lines=5
 
 ## Which pane
 
-A command with `--pane=ID` uses this pane. Without `--pane`, these commands use the pane that they run in: `get-text`, `mark`, `shot`, `send`, `key`, `split`, `close`, `badge`, `new-tab`, `agent-state` and `shader --pane`. Kaiju writes the ID of this pane to `$KAIJU_PANE`.
+A command with `--pane=ID` uses this pane. Without `--pane`, these commands use the pane that they run in: `get-text`, `mark`, `shot`, `run`, `send`, `key`, `split`, `close`, `badge`, `new-tab`, `agent-state` and `shader --pane`. Kaiju writes the ID of this pane to `$KAIJU_PANE`.
 
 - `--pane=focused` is the pane with the keyboard. A command that does not run in a pane also uses it.
+- `wait` needs `--pane` when it runs in a pane.
 - `focus`, `layout`, `resize`, `swap`, `zoom`, `even` and `broadcast` change the tab in front.
 - `title` without `--pane` sets the title of the window.
+
+## Run a command
+
+`kaiju ctl run` runs a command in a new pane. It waits for the end of the command, prints the output and returns the exit code:
+
+```sh
+kaiju ctl run -- make test
+kaiju ctl run 'make 2>&1 | grep -i warning'      # 1 argument can have pipes and quotes
+kaiju ctl run --timeout=300 --lines=50 -- make
+```
+
+You see the command while it runs. The keyboard stays in your pane. To answer a question of the command, such as the password for `sudo`, go to its pane. The pane closes when the command ends.
+
+| Option | Effect |
+|---|---|
+| `--pane=ID` | Split this pane. The default is the pane that `run` runs in |
+| `--direction=right\|down\|auto` | The side of the new pane |
+| `--tab` | Use a new tab behind the others, so no pane changes its size |
+| `--cwd=DIR` | The folder of the command. The default is the current folder |
+| `--timeout=SECONDS` | The time limit. Without it, there is no limit |
+| `--lines=N` | Print only the last lines |
+| `--keep` | Keep the pane open after the end of the command |
+
+- The output is the text that the pane shows, without colors. It has the errors of the command too.
+- The command gets the environment of the window, and not the one of your shell. To set a variable, write it in the command, such as `kaiju ctl run 'CI=1 make test'`.
+- `PAGER` and `GIT_PAGER` are `cat`, so the command does not stop in a pager.
+- After the time limit, the command continues and its pane stays open. The message has the ID of the pane. The same happens when you stop `kaiju ctl run` with `ctrl+c`.
+- When the output is longer than the scrollback, its first lines are missing. A message tells you this.
+
+## Wait
+
+`kaiju ctl wait` ends when one of its conditions is true:
+
+| Condition | It is true when | The command prints |
+|---|---|---|
+| `--text=REGEX` | A line of the pane matches, as in `grep -E` | The line |
+| `--exit` | The program of the pane ends, or the command in its shell | The exit code |
+| `--idle=SECONDS` | The pane has no new text for this time | nothing |
+| `--agent=STATE` | A [coding agent](plugins.md#agent-monitor) in the pane has this state, such as `waiting` or `waiting,idle` | The state |
+
+```sh
+# Type a command in the shell of pane 2, and wait for its end
+kaiju ctl send --pane=2 --enter "make test"
+kaiju ctl wait --pane=2 --exit --timeout=600
+
+# Give a prompt to a coding agent, and wait until it needs you
+kaiju ctl send --pane=3 --paste --enter < prompt.md
+kaiju ctl wait --pane=3 --agent=waiting,idle --timeout=1800
+```
+
+- The time limit is 60 seconds. `--timeout=SECONDS` sets another limit, and `--timeout=0` removes it.
+- `--text` also finds text that is on the screen already. To find only new text, add `--since=MARK` with a [mark](#read-only-the-new-text).
+- A command that you typed is text too. Use `^` and `$` to find only its output, such as `--text='^DONE$'`.
+- A shell tells its exit codes only when it [marks its commands](#read-the-output-of-the-last-command). For another shell, `--exit` prints nothing and returns 0.
+- `--agent=idle` also finds the state `done`.
+- With `--socket=PATH`, the command also waits for the window, such as a window that starts in the background.
+
+### Exit codes
+
+`run` and `wait` have these exit codes:
+
+| Exit code | Meaning |
+|---|---|
+| The code of the program | `run` and `wait --exit`: The program ended |
+| 0 | `wait`: Another condition is true |
+| 1 | `wait`: The program ended before a condition was true |
+| 124 | The time limit ended |
+| 220 | Kaiju has an error, and it prints a message |
+
+The JSON has the cause in `reason`: `exit`, `text`, `idle`, `agent`, `ended` or `timeout`. It also has `pane`, `tab`, `text`, `code`, `cut` and `duration_ms`. `code` is -1 when Kaiju does not know the exit code. `cut` is true when the first lines of the output are missing.
 
 ## Read
 
@@ -59,7 +130,7 @@ Put a mark before you send a command. Then read the text after the mark:
 ```sh
 mark=$(kaiju ctl mark --pane=2)
 kaiju ctl send --pane=2 --enter "git status"
-sleep 1
+kaiju ctl wait --pane=2 --exit
 kaiju ctl get-text --pane=2 --since=$mark
 ```
 
@@ -150,8 +221,8 @@ kaiju ctl send --pane=2 --paste --enter < prompt.md
 
 A pane that a program controls shows the label `REMOTE` in its corner, as a pane with SSH shows `SSH`. You then see that a script or a coding agent types there.
 
-- The label starts when a program outside the pane uses `send` or `key` on it, or opens the pane with `split` or `new-tab`.
-- The label ends when you type in the pane, or 60 seconds after the last command for the pane. `get-text` and `mark` keep the label, but they do not start it.
+- The label starts when a program outside the pane uses `send` or `key` on it, or opens the pane with `split`, `new-tab` or `run`.
+- The label ends when you type in the pane, or 60 seconds after the last command for the pane. `get-text`, `mark` and `wait` keep the label, but they do not start it.
 - To hide the label, set `remote-control-label = false` in the [settings](settings.md#remote-control).
 
 To tell Kaiju the state of a coding agent, run `kaiju ctl agent-state` in a hook of the agent. See [Let the agent report its state](plugins.md#let-the-agent-report-its-state).
@@ -228,7 +299,9 @@ A program can also use the socket without `kaiju ctl`. Send one JSON object and 
 printf '{"op":"status"}\n' | socat - UNIX-CONNECT:"$KAIJU_SOCKET"
 ```
 
-`op` has the name of the command. The other fields are `pane`, `tab`, `lines`, `all`, `fill`, `enter`, `raw`, `paste`, `no_focus`, `since`, `last_command`, `window`, `agent`, `direction`, `cwd`, `layout`, `title`, `value`, `text`, `id`, `color`, `bg`, `index`, `float_val`, `cmd` and `items`. `pane` 0 is the pane with the keyboard. The keys of `key` are in `items`. The file of `shot` is in `value`, with its full path.
+`op` has the name of the command. The other fields are `pane`, `tab`, `lines`, `all`, `fill`, `enter`, `raw`, `paste`, `no_focus`, `since`, `last_command`, `window`, `timeout`, `idle`, `exit`, `keep`, `new_tab`, `agent`, `direction`, `cwd`, `layout`, `title`, `value`, `text`, `id`, `color`, `bg`, `index`, `float_val`, `cmd` and `items`. `pane` 0 is the pane with the keyboard. The keys of `key` are in `items`. The file of `shot` is in `value`, with its full path. The command of `run` is in `cmd`, and `new_tab` is the option `--tab`. The expression of `wait` is in `text`.
+
+The answer to `run`, `wait` and `picker` comes when they end, so keep the connection open. For `run` and `wait`, a `timeout` of 0 is no limit.
 
 ## A script in Blood
 
@@ -264,13 +337,13 @@ pub fn main() -> u8 needs { std.sys.Host } {
 
 ## A window without a screen
 
-`kaiju --headless` starts a window that is not on the screen. It needs no desktop, so it works in CI, in a container and over SSH. Use it to test a terminal program. Start the program, press keys, read the text and make pictures:
+`kaiju --headless` starts a window that is not on the screen. It needs no desktop, so it works in CI, in a container and over SSH. Use it to test a terminal program. Start the program, wait for its text, press keys, read the screen and make pictures:
 
 ```sh
 k() { kaiju ctl --socket=/tmp/app.sock "$@"; }
 
 kaiju --headless --socket=/tmp/app.sock -W 100x30 -e top &
-until k get-text 2> /dev/null | grep -q PID; do sleep 0.1; done    # the program is ready
+k wait --text=PID        # the program is ready
 k key down down
 k get-text
 k shot app.png

@@ -41,7 +41,8 @@ To control a window without a screen step by step, use [`--headless`](scripting.
 | `src/app.blood`, `src/app_extras.blood`, `src/split.blood` | The window, the menus, the title bar and the panes |
 | `src/plugins.blood` | The plugins, the sessions and the packs |
 | `src/icon.blood`, `src/icon_data.blood` | The app icon on Omarchy |
-| `src/ctl.blood`, `src/shot.blood`, `src/server.blood` | `kaiju ctl`, its pictures, and server mode |
+| `src/ctl.blood`, `src/wait.blood`, `src/shot.blood` | `kaiju ctl`, the commands `run` and `wait`, and the pictures |
+| `src/server.blood` | Server mode |
 | `src/config.blood`, `src/keys.blood`, `src/main.blood` | The settings, the keys and the command line |
 | `src/bench.blood`, `src/parity_tests.blood`, `src/qa_sim_tests.blood`, `src/term_tests.blood` | The benchmarks and the tests |
 | `native/` | C code for Wayland, EGL, PTY, sockets, fonts and pictures |

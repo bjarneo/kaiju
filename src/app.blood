@@ -48,6 +48,8 @@ pub struct Pane {
     pub bell: bool = false
     pub ended: bool = false
     pub status: i32 = -1
+    /// The pane stays open when its program ends.
+    pub hold: bool = false
     /// The pane is in the window now.
     pub shown: bool = false
     /// The pane with the highest number had the keyboard last.
@@ -254,6 +256,8 @@ pub struct App {
     update_check_pid: i32 = 0
     update_next_poll: f64 = 0.0
     update_pill_rect: Area = Area {}
+    /// The clients of `kaiju ctl wait` and `kaiju ctl run`.
+    pub waiters: Vec<Waiter>
     pub plugins: PluginState
 }
 
@@ -939,6 +943,7 @@ pub fn App.drop_pane(mut a: App, i: u64) needs { Host, std.sys.Fs } {
     if a.menu == .Layouts { a.close_menu(false) }
     let id = a.panes[i].id
     let had_keys = i == a.at
+    a.drop_waiters(id)
     Sys.hangup(a.panes[i].child)
     Sys.close_pty(a.panes[i].pty)
     let gone = a.panes.remove(i) ?? return
@@ -3237,7 +3242,7 @@ pub fn App.event(mut a: App, e: Event) needs { Host, std.sys.Fs } {
                 a.dirty = true
             }
         }
-        EV_CTL => a.ctl(e.a, e.b.to_i32(), text)
+        EV_CTL => if e.c == 1 { a.ctl_gone(e.a) } else { a.ctl(e.a, e.b.to_i32(), text) }
         _ => {}
     }
 }
@@ -3518,7 +3523,9 @@ pub fn App.reap(mut a: App, mut buffer: Vec<u8>) needs { Host, std.sys.Fs } {
         a.panes[i].status = status
         a.code = status
         let short = status == 127 && Sys.now() - a.panes[i].started < 2.0
-        if a.start.hold || short {
+        // The client of `kaiju ctl run` has the output now, so its pane closes.
+        let ran = a.end_waiters(i)
+        if a.panes[i].hold || (!ran && (a.start.hold || short)) {
             a.panes[i].ended = true
             a.panes[i].term.feed_str("\r\n\x1b[2mThe program ended with status $status. Press Enter to close.\x1b[0m")
             a.dirty = true
@@ -3658,6 +3665,7 @@ pub fn App.next_wake(a: App, now: f64) -> f64 needs { Host } {
         wake = std.f64.min(wake, now + half)
     }
     if a.update_check_pid > 0 && a.update_next_poll > 0.0 { wake = std.f64.min(wake, a.update_next_poll) }
+    wake = std.f64.min(wake, a.waiters_wake(now))
     wake = std.f64.min(wake, a.plugins_next_wake(now))
     wake
 }
@@ -3754,6 +3762,7 @@ pub fn App.tick(mut a: App, now: f64) needs { Host, std.sys.Fs } {
     }
     if a.toast_until > 0.0 && now >= a.toast_until { a.toast_until = 0.0; a.dirty = true }
     if a.flash_until > 0.0 && now >= a.flash_until { a.flash_until = 0.0; a.dirty = true }
+    a.serve_waiters(now)
     for i in 0..a.panes.len() { if now >= a.panes[i].remote_until { a.end_remote(i) } }
     if a.reload_at > 0.0 && now >= a.reload_at { a.reload_at = 0.0; a.reload() }
     if a.resize_due > 0.0 && now >= a.resize_due {
@@ -3942,7 +3951,7 @@ pub fn open_hosted_window(move start: Start, client_env: Vec<str>, dark: bool) -
         win_id, start, cfg, theme, color_dark: dark, paths, hostname: host_name, r: renderer
         panes: [], tabs: [], views: [], holes: [], edges: [], swallow: [], items: [], hints: [], notifies: [], client_env: client_env.clone()
         w: w.to_u64(), h: h.to_u64(), scale, dpi, screen_w: sw.to_u64(), screen_h: sh.to_u64(), state_bits: st
-        gl_ready: true, began: Sys.now(), plugins: PluginState.new()
+        gl_ready: true, began: Sys.now(), waiters: [], plugins: PluginState.new()
     }
     a.plugins_sync()
     a.add_tab()
@@ -4055,7 +4064,7 @@ pub fn start_app(move start: Start, shot: Option<Shot>) -> Result<u8, str> needs
         panes: [], tabs: [], views: [], holes: [], edges: [], swallow: [], items: [], hints: [], notifies: [], client_env: []
         w: w.to_u64(), h: h.to_u64(), scale, dpi, screen_w: sw.to_u64(), screen_h: sh.to_u64()
         state_bits: if is_shot && cfg.csd_preferred == 1 { WIN_CSD } else { st }
-        focus: is_shot || start.headless, gl_ready: is_shot, socket, began: Sys.now(), plugins: PluginState.new()
+        focus: is_shot || start.headless, gl_ready: is_shot, socket, began: Sys.now(), waiters: [], plugins: PluginState.new()
     }
     a.plugins_sync()
     if early_pty >= 0 {
