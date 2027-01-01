@@ -30,6 +30,37 @@ priv fn clean(d: [u8]) -> str {
     move s
 }
 
+/// Sanitize an OSC 99 notification ID to the allowed set `[a-zA-Z0-9._+-]` (max 256 bytes).
+pub fn clean_osc99_id(d: [u8]) -> str {
+    let limit = std.num.min(d.len(), 256)
+    let s = std.text.with_capacity(limit)
+    for i in 0..limit {
+        let b = d[i]
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '_' || b == '-' || b == '+' || b == '.'
+        if ok { s.push_byte(b) }
+    }
+    move s
+}
+
+/// Cap a UTF-8 string to at most `max_bytes` bytes without splitting a character.
+priv fn cap_str(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let end = max_bytes
+    while end > 0 && (s.byte(end) & 0xc0) == 0x80 { end -= 1 }
+    s[..end].clone()
+}
+
+/// Check that a capability name is a valid non-empty even-length hex string (max 256 bytes).
+priv fn is_valid_hex_cap(s: str) -> bool {
+    let n = s.len()
+    if n == 0 || n > 256 || (n & 1) != 0 { return false }
+    for i in 0..n {
+        if hex(s.byte(i)) >= 16 { return false }
+    }
+    true
+}
+
 /// The value of a hex digit, or 99.
 priv fn hex(b: u8) -> u32 {
     if b >= '0' && b <= '9' { return (b - '0').to_u32() }
@@ -139,16 +170,16 @@ pub fn Term.osc(mut t: Term, d: [u8]) {
     let .Some(code) = number(head) else { return }
     match code {
         0 => {
-            let title = clean(rest)
+            let title = cap_str(clean(rest), 4096)
             if title != t.icon_title { t.icon_title = title.clone(); t.events.push(.IconTitle(title.clone())) }
             if title != t.title { t.title = title.clone(); t.events.push(.Title(title)) }
         }
         1 => {
-            let icon = clean(rest)
+            let icon = cap_str(clean(rest), 4096)
             if icon != t.icon_title { t.icon_title = icon.clone(); t.events.push(.IconTitle(icon)) }
         }
         2 => {
-            let title = clean(rest)
+            let title = cap_str(clean(rest), 4096)
             if title != t.title { t.title = title.clone(); t.events.push(.Title(title)) }
         }
         4 => {
@@ -168,21 +199,24 @@ pub fn Term.osc(mut t: Term, d: [u8]) {
             let s = clean(rest)
             if s.starts_with("file://") {
                 let from = s.find_from("/", 7) ?? s.len()
-                let path = percent_decode(s[from..s.len()])
+                let host = s[7..from]
+                if !host.is_empty() && host.lower() != "localhost" && !t.hostname.is_empty() && host.lower() != t.hostname.lower() { return }
+                let decoded = percent_decode(s[from..s.len()])
+                let path = cap_str(clean(std.bytes.of_str(decoded)), 4096)
                 if path.starts_with("/") { t.folder = path.clone(); t.events.push(.Folder(path)) }
             }
         }
         8 => {
             let (params, uri) = cut(rest)
             let id = ""
-            for part in std.text.from_utf8_lossy(params).split(":") { if part.starts_with("id=") { id = part[3..part.len()].clone() } }
-            t.set_link(clean(uri), id)
+            for part in std.text.from_utf8_lossy(params).split(":") { if part.starts_with("id=") { id = cap_str(clean(std.bytes.of_str(part[3..part.len()])), 256) } }
+            t.set_link(cap_str(clean(uri), 4096), id)
         }
         9 => {
             // `9;4;...` is a progress bar of ConEmu, not a message.
             let (first, _) = cut(rest)
             if first.len() > 0 && number(first).is_some() && first.len() < rest.len() { return }
-            if rest.len() > 0 { t.events.push(.Notify { title: "", body: clean(rest) }) }
+            if rest.len() > 0 { t.events.push(.Notify { title: "", body: cap_str(clean(rest), 8192) }) }
         }
         10 | 11 | 12 | 17 | 19 => {
             let left = rest
@@ -194,12 +228,21 @@ pub fn Term.osc(mut t: Term, d: [u8]) {
                 at += 1
             }
         }
-        22 => t.events.push(.Pointer(clean(rest))),
+        22 => t.events.push(.Pointer(cap_str(clean(rest), 256))),
         52 => {
+            if rest.find_byte(0, rest.len(), ';') == rest.len() { return }
             let (which, data) = cut(rest)
-            let primary = which.len() > 0 && (which[0] == 'p' || which[0] == 's') && which.find_byte(0, which.len(), 'c') == which.len()
+            let has_c = false
+            let has_ps = false
+            for b in which {
+                if b == 'c' { has_c = true }
+                else if b == 'p' || b == 's' { has_ps = true }
+            }
+            if !which.is_empty() && !has_c && !has_ps { return }
+            let primary = has_ps && !has_c
             if data.len() == 1 && data[0] == '?' { t.events.push(.AskPaste { primary, bell: false }); return }
-            let raw = base64_decode(data)
+            if data.len() > 8 * 1024 * 1024 { return }
+            let .Some(raw) = base64_decode_strict(data) else { return }
             t.events.push(.Copy { text: std.text.from_utf8_lossy(raw), primary })
         }
         66 => t.osc66(rest),
@@ -375,7 +418,7 @@ priv fn Term.osc99(mut t: Term, rest: [u8]) {
             let k = meta[mi]
             let vb = meta[mi + 2..me]
             match k {
-                'i' => { id = std.text.from_utf8_lossy(vb) }
+                'i' => { id = clean_osc99_id(vb) }
                 'p' => {
                     if std.slice.eq(vb, b"title") { p_code = 0 }
                     else if std.slice.eq(vb, b"body") { p_code = 1 }
@@ -413,11 +456,11 @@ priv fn Term.osc99(mut t: Term, rest: [u8]) {
                     has_expire = true
                     expire = std.num.parse_i32(std.text.from_utf8_lossy(vb)) ?? -1
                 }
-                't' => { category = std.text.from_utf8_lossy(vb) }
-                'n' => { icon = std.text.from_utf8_lossy(vb) }
+                't' => { category = cap_str(clean(vb), 256) }
+                'n' => { icon = cap_str(clean(vb), 512) }
                 's' => {
                     has_sound = true
-                    if std.slice.eq(vb, b"silent") { muted = true } else { sound = std.text.from_utf8_lossy(vb) }
+                    if std.slice.eq(vb, b"silent") { muted = true } else { sound = cap_str(clean(vb), 256) }
                 }
                 _ => {}
             }
@@ -443,7 +486,10 @@ priv fn Term.osc99(mut t: Term, rest: [u8]) {
     let payload = if encoded { clean(base64_decode(raw_payload)) } else { clean(raw_payload) }
     let req = if t.osc99_pending is .Some(_) {
         let prev = std.mem.replace(mut t.osc99_pending, .None)
-        match move prev { .Some(r) => move r, .None => NotifyReq { buttons: [] } }
+        match move prev {
+            .Some(r) => if !id.is_empty() && !r.id.is_empty() && r.id != id { NotifyReq { buttons: [] } } else { move r }
+            .None => NotifyReq { buttons: [] }
+        }
     } else {
         NotifyReq { buttons: [] }
     }
@@ -457,12 +503,23 @@ priv fn Term.osc99(mut t: Term, rest: [u8]) {
     if !icon.is_empty() { req.icon = icon }
     if has_sound { req.muted = muted; req.sound = sound }
     match p_code {
-        0 => { req.title.push(payload) }
-        1 => { req.body.push(payload) }
+        0 => {
+            if req.title.len() < 65536 {
+                let left = 65536 - req.title.len()
+                req.title.push(cap_str(payload, left))
+            }
+        }
+        1 => {
+            if req.body.len() < 65536 {
+                let left = 65536 - req.body.len()
+                req.body.push(cap_str(payload, left))
+            }
+        }
         2 => {
             for btn in payload.split("\u{2028}") {
+                if req.buttons.len() >= 16 { break }
                 let b = btn.trim()
-                if !b.is_empty() { req.buttons.push(b) }
+                if !b.is_empty() { req.buttons.push(cap_str(b, 256)) }
             }
         }
         _ => {}
@@ -533,6 +590,33 @@ priv const B64_DEC: [u8; 256] = [
     64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64
 ]
 
+/// Strict base64 decoder for OSC 52: ignores ASCII whitespace, halts on `=` padding,
+/// and rejects invalid characters so malformed sequences do not wipe the clipboard.
+priv fn base64_decode_strict(d: [u8]) -> Option<Vec<u8>> {
+    let n = d.len()
+    let out = Vec.with_capacity<u8>(n / 4 * 3 + 3)
+    let hold: u32 = 0
+    let bits: u32 = 0
+    let pad: u32 = 0
+    for b in d {
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' { continue }
+        if b == '=' {
+            pad += 1
+            if pad > 2 { return .None }
+            continue
+        }
+        if pad > 0 { return .None }
+        // Accept standard base64 alphabet only (+ and /, reject URL-safe - and _).
+        if b == '-' || b == '_' { return .None }
+        let v = B64_DEC[b.to_u64()].to_u32()
+        if v == 64 { return .None }
+        hold = ((hold & 0xffff) << 6) | v
+        bits += 6
+        if bits >= 8 { bits -= 8; out.push(((hold >> bits) & 255).to_u8()) }
+    }
+    .Some(move out)
+}
+
 /// Decode base64. Characters that do not belong to it have no effect.
 pub fn base64_decode(d: [u8]) -> Vec<u8> {
     let n = d.len()
@@ -600,7 +684,8 @@ pub fn Term.dcs(mut t: Term, d: [u8]) {
 priv fn Term.termcap(mut t: Term, d: [u8]) {
     let is_direct = t.term_name.ends_with("-direct")
     for name in std.text.from_utf8_lossy(d).split(";") {
-        let raw: Vec<u8> = std.text.from_hex(name) ?? []
+        if !is_valid_hex_cap(name) { continue }
+        let raw: Vec<u8> = std.text.from_hex(name) ?? continue
         let cap = std.text.from_utf8_lossy(raw)
         let value = match cap {
             // Special & identification

@@ -1789,7 +1789,6 @@ priv fn Term.window_op(mut t: Term) {
         16 => t.reply.push_str("\x1b[6;${t.cell_h};${t.cell_w}t"),
         18 => t.reply.push_str("\x1b[8;${t.rows};${t.cols}t"),
         19 => t.reply.push_str("\x1b[9;${t.screen_h / std.num.max(t.cell_h, 1)};${t.screen_w / std.num.max(t.cell_w, 1)}t"),
-        20 => t.reply.push_str("\x1b]L${t.icon_title}\x1b\\"),
         22 => {
             let which = t.v(1)
             if which != 1 && t.titles.len() < 64 { let title = t.title.clone(); t.titles.push(title) }

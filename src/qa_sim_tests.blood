@@ -432,3 +432,44 @@ test "qa: RLE-styled compact ASCII tier equivalence, >16 span promotion, reflow,
     assert fast.all_text() == slow.all_text()
     check_invariants(fast)
 }
+
+test "security: OSC 99, XTGETTCAP, OSC 7, OSC 52, and CSI 20t block injection" {
+    let t = Term.new(40, 10, 10)
+    t.hostname = "mybox"
+    // OSC 99 id cannot inject CR/LF/ESC/NUL into reply
+    t.feed_str("\x1b]99;i=a\rid\n\x00:p=?;\x1b\\")
+    let r = std.text.from_utf8_lossy(t.reply)
+    assert !r.contains("\r") && !r.contains("\n") && !r.contains("\0")
+    assert r.starts_with("\x1b]99;i=aid:p=?;")
+    // XTGETTCAP drops non-hex injection payloads instead of echoing them
+    t.reply.clear()
+    t.feed_str("\x1bP+q\r\nid\r\n\x1b\\")
+    assert t.reply.is_empty()
+    // Valid unknown hex capability still replies with 0+r
+    t.feed_str("\x1bP+q666f6f\x1b\\")
+    assert std.text.from_utf8_lossy(t.reply) == "\x1bP0+r666f6f\x1b\\"
+    // OSC 99 metadata strips NUL and control characters
+    t.events.clear()
+    t.feed_str("\x1b]99;i=ok:t=cat\0--evil:n=ic\r\non:s=snd\0x;hi\x1b\\")
+    assert t.events.len() == 1
+    if t.events[0] is .Notify99(req) {
+        assert req.category == "cat--evil" && req.icon == "icon" && req.sound == "sndx"
+    } else { assert false }
+    // OSC 7 ignores mismatched remote hostnames and strips percent-encoded controls
+    t.folder = "/start"
+    t.feed_str("\x1b]7;file://evil.example/tmp/pwn\x07")
+    assert t.folder == "/start"
+    t.feed_str("\x1b]7;file://mybox/tmp/ok%00%0a%1bdir\x07")
+    assert t.folder == "/tmp/okdir"
+    // OSC 52 rejects missing data param and malformed base64 without wiping clipboard
+    t.events.clear()
+    t.feed_str("\x1b]52;c\x07\x1b]52;c;not!valid*b64\x07")
+    assert t.events.is_empty()
+    t.feed_str("\x1b]52;c;aGk=\x07")
+    assert t.events.len() == 1
+    // CSI 20 t does not echo icon title back to PTY stdin
+    t.reply.clear()
+    t.feed_str("\x1b]1;id\x07\x1b[20t")
+    assert t.reply.is_empty()
+    check_invariants(t)
+}

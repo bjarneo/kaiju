@@ -178,6 +178,7 @@ pub struct Term {
     pub icon_title: str = ""
     pub icon_titles: Vec<str>
     pub folder: str = ""
+    pub hostname: str = ""
     pub term_name: str = "xterm-256color"
     pub single_shift: u8 = 0
     pub sixel_enabled: bool = true

@@ -123,6 +123,7 @@ pub struct App {
     pub theme: Colors
     pub color_dark: bool = true
     pub paths: Paths
+    pub hostname: str = ""
     pub r: Renderer
     /// The programs of all tabs, in the order of their start.
     pub panes: Vec<Pane>
@@ -688,6 +689,7 @@ priv fn App.attach(mut a: App, hole: Hole, pty: i32, child: i32, first: bool) ne
     term.screen_h = a.screen_h
     term.visible = (a.state_bits & WIN_SUSPENDED) == 0
     term.term_name = a.cfg.term.clone()
+    term.hostname = a.hostname.clone()
     term.sixel_enabled = a.cfg.sixel
     term.modes.grapheme_shaping = a.cfg.grapheme_shaping
     term.grapheme_width = a.cfg.grapheme_width
@@ -1045,14 +1047,63 @@ priv fn App.copy_selection_by_target(a: App) needs { Host } {
 pub fn paste_bytes(text: [u8], quoted: bool) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     if quoted { out.push_str("\x1b[200~") }
+    let n = text.len()
+    let i: u64 = 0
     let last: u8 = 0
-    for b in text {
-        if b == 10 && !quoted { if last != 13 { out.push_byte(13) } }
-        else if b >= 32 && b != 127 || b == 9 || b == 10 || b == 13 { out.push_byte(b) }
-        last = b
+    while i < n {
+        let b = text[i]
+        if b < 128 {
+            if b == 13 && quoted && i + 1 < n && text[i + 1] == 10 {
+                // Collapse CRLF into LF in bracketed paste to avoid double newlines.
+                last = b
+                i += 1
+                continue
+            }
+            if b == 10 && !quoted {
+                if last != 13 { out.push_byte(13) }
+            } else if (b >= 32 && b != 127) || b == 9 || b == 10 || b == 13 {
+                out.push_byte(b)
+            }
+            last = b
+            i += 1
+            continue
+        }
+        // Strip UTF-8 C1 control characters (U+0080..U+009F = 0xc2 0x80..0x9f).
+        if b == 0xc2 && i + 1 < n && text[i + 1] >= 0x80 && text[i + 1] <= 0x9f {
+            last = 0
+            i += 2
+            continue
+        }
+        // Pass valid multi-byte UTF-8 sequences verbatim; strip bare invalid C1 bytes (0x80..0x9f).
+        if b >= 0xc2 && b <= 0xdf && i + 1 < n && (text[i + 1] & 0xc0) == 0x80 {
+            out.push_byte(b); out.push_byte(text[i + 1])
+            last = 0; i += 2; continue
+        }
+        if b >= 0xe0 && b <= 0xef && i + 2 < n && (text[i + 1] & 0xc0) == 0x80 && (text[i + 2] & 0xc0) == 0x80 {
+            out.push_byte(b); out.push_byte(text[i + 1]); out.push_byte(text[i + 2])
+            last = 0; i += 3; continue
+        }
+        if b >= 0xf0 && b <= 0xf4 && i + 3 < n && (text[i + 1] & 0xc0) == 0x80 && (text[i + 2] & 0xc0) == 0x80 && (text[i + 3] & 0xc0) == 0x80 {
+            out.push_byte(b); out.push_byte(text[i + 1]); out.push_byte(text[i + 2]); out.push_byte(text[i + 3])
+            last = 0; i += 4; continue
+        }
+        if b >= 0xa0 { out.push_byte(b) }
+        last = 0
+        i += 1
     }
     if quoted { out.push_str("\x1b[201~") }
     out
+}
+
+/// Normalize and validate a URL before passing it to `url-launch`.
+/// Rejects control characters and leading hyphens, and prepends `https://` to bare `www.` URLs.
+pub fn prepare_url_for_launch(uri: str) -> Option<str> {
+    let u = uri.trim()
+    if u.is_empty() || u.starts_with("-") { return .None }
+    let bytes: [u8] = u
+    for b in bytes { if b < 32 || b == 127 { return .None } }
+    if u.len() >= 4 && u[0..4].lower() == "www." { return .Some("https://$u") }
+    .Some(u.clone())
 }
 
 priv fn App.paste(mut a: App, text: [u8]) needs { Host } {
@@ -1622,7 +1673,13 @@ priv fn App.activate_hint(mut a: App, h: Hint, upper_final: bool) needs { Host }
     } else {
         let cmd = a.hint_launch.clone()
         if !cmd.is_empty() {
-            let argv = expand_template_argv(cmd, [("$${url}", h.text.clone()), ("$${match}", h.text.clone())], "", [])
+            let target = if a.hint_mode <= 2 {
+                let .Some(u) = prepare_url_for_launch(h.text) else { a.say("Blocked unsafe URL"); return }
+                u
+            } else {
+                h.text.clone()
+            }
+            let argv = expand_template_argv(cmd, [("$${url}", target.clone()), ("$${match}", target)], "", [])
             let packed = pack_argv(argv)
             if !packed.is_empty() { let _ = Sys.launch(packed.view_of(), a.folder()) }
         }
@@ -2825,7 +2882,8 @@ priv fn App.hold_edge(mut a: App, g: u64) needs { Host } {
 }
 
 priv fn App.open_link(mut a: App) needs { Host } {
-    let argv = expand_template_argv(a.cfg.url_launch, [("$${url}", a.link.clone()), ("$${match}", a.link.clone())], "", [])
+    let .Some(url) = prepare_url_for_launch(a.link) else { a.say("Blocked unsafe URL"); return }
+    let argv = expand_template_argv(a.cfg.url_launch, [("$${url}", url.clone()), ("$${match}", url)], "", [])
     let packed = pack_argv(argv)
     if !packed.is_empty() { let _ = Sys.launch(packed.view_of(), a.folder()) }
 }
@@ -3243,8 +3301,8 @@ priv fn App.handle_notify_out(mut a: App, local_id: u32, exited: bool, line: str
         return
     }
     if s.starts_with("action=") {
-        let act = s[7..].clone()
-        if a.notifies[k].report_action && !a.notifies[k].osc_id.is_empty() {
+        let act = clean_osc99_id(std.bytes.of_str(s[7..]))
+        if !act.is_empty() && a.notifies[k].report_action && !a.notifies[k].osc_id.is_empty() {
             if a.index(a.notifies[k].pane_id) is .Some(pi) {
                 a.send_to(pi, "\x1b]99;i=${a.notifies[k].osc_id}:p=action;$act\x1b\\")
             }
@@ -3777,8 +3835,9 @@ pub fn open_hosted_window(move start: Start, client_env: Vec<str>, dark: bool) -
         .Ok(r) => r
         .Err(log) => { Sys.hangup(early_child); Sys.close_pty(early_pty); Sys.win_destroy(win_id); return .Err(log) }
     }
+    let host_name = (read_file("/proc/sys/kernel/hostname") ?? "").trim()
     let a = App {
-        win_id, start, cfg, theme, color_dark: dark, paths, r: renderer
+        win_id, start, cfg, theme, color_dark: dark, paths, hostname: host_name, r: renderer
         panes: [], tabs: [], views: [], holes: [], edges: [], swallow: [], items: [], hints: [], notifies: [], client_env: client_env.clone()
         w: w.to_u64(), h: h.to_u64(), scale, dpi, screen_w: sw.to_u64(), screen_h: sh.to_u64(), state_bits: st
         gl_ready: true, began: Sys.now(), plugins: PluginState.new()
@@ -3879,8 +3938,9 @@ pub fn start_app(move start: Start, shot: Option<Shot>) -> Result<u8, str> needs
     } else {
         Renderer.new_deferred(move fonts, move list)
     }
+    let host_name = (read_file("/proc/sys/kernel/hostname") ?? "").trim()
     let a = App {
-        win_id: 1, start, cfg, theme, color_dark: dark, paths, r: renderer
+        win_id: 1, start, cfg, theme, color_dark: dark, paths, hostname: host_name, r: renderer
         panes: [], tabs: [], views: [], holes: [], edges: [], swallow: [], items: [], hints: [], notifies: [], client_env: []
         w: w.to_u64(), h: h.to_u64(), scale, dpi, screen_w: sw.to_u64(), screen_h: sh.to_u64()
         state_bits: if is_shot && cfg.csd_preferred == 1 { WIN_CSD } else { st }
@@ -3995,6 +4055,11 @@ test "the text in the frame of a pane" {
 test "a paste" {
     assert std.text.from_utf8_lossy(paste_bytes("a\nb\r\nc\x1b[201~\x03", false)) == "a\rb\rc[201~"
     assert std.text.from_utf8_lossy(paste_bytes("a\nb\x1b[201~", true)) == "\x1b[200~a\nb[201~\x1b[201~"
+    // Bracketed paste collapses CRLF into LF and strips C1 controls while keeping valid UTF-8.
+    assert std.text.from_utf8_lossy(paste_bytes("a\r\nb\u{009b}31m日本語é", true)) == "\x1b[200~a\nb31m日本語é\x1b[201~"
+    assert prepare_url_for_launch("www.example.com/a") == .Some("https://www.example.com/a")
+    assert prepare_url_for_launch("--evil-flag") is .None
+    assert prepare_url_for_launch("https://example.com\nfoo") is .None
 }
 
 test "dropped files become words for the shell" {

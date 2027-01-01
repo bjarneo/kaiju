@@ -282,7 +282,7 @@ pub struct Config {
     pub notify_close_cmd: str = ""
     pub notify_inhibit_focused: bool = true
     // URL & Regex hints
-    pub url_launch: str = "xdg-open $${url}"
+    pub url_launch: str = "xdg-open -- $${url}"
     pub url_osc8_always: bool = false
     pub url_style: u32 = 4
     pub url_label_letters: str = "sadfjklewcmpgh"

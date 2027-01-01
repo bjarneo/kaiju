@@ -37,10 +37,44 @@ pub fn split_argv(cmd: str) -> Vec<str> {
 }
 
 /// Pack argv tokens into NUL-terminated bytes for `Sys.launch` / `Sys.pipe_cmd` / `Sys.notify_spawn`.
+/// Embedded NUL bytes are stripped so untrusted values cannot split argv tokens.
 pub fn pack_argv(args: Vec<str>) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
-    for a in args { out.push_str(a); out.push_byte(0) }
+    for a in args {
+        let bytes: [u8] = a
+        for b in bytes { if b != 0 { out.push_byte(b) } }
+        out.push_byte(0)
+    }
     out
+}
+
+/// Single-pass `${placeholder}` expansion that never re-scans substituted values.
+priv fn expand_vars(s: str, vars: Vec<(str, str)>) -> str {
+    if !s.contains("$${") { return s.clone() }
+    let out = std.text.with_capacity(s.len())
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        if i + 2 < n && s.byte(i) == '$' && s.byte(i + 1) == '{' {
+            let end = i + 2
+            while end < n && s.byte(end) != '}' { end += 1 }
+            if end < n {
+                let key = s[i..end + 1]
+                let matched = false
+                for (k, v) in vars {
+                    if k == key {
+                        out.push(v)
+                        matched = true
+                        break
+                    }
+                }
+                if matched { i = end + 1; continue }
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    move out
 }
 
 /// Expand `${placeholder}` variables in a command template and split into argv tokens.
@@ -51,17 +85,15 @@ pub fn expand_template_argv(tmpl: str, vars: Vec<(str, str)>, action_tmpl: str, 
         if tok == "$${action-argument}" {
             if !action_tmpl.is_empty() {
                 for (aname, alabel) in actions {
+                    let avars: Vec<(str, str)> = [("$${action-name}", aname.clone()), ("$${action-label}", alabel.clone())]
                     for atok in split_argv(action_tmpl) {
-                        let s = atok.replace("$${action-name}", aname).replace("$${action-label}", alabel)
-                        out.push(s)
+                        out.push(expand_vars(atok, avars))
                     }
                 }
             }
             continue
         }
-        let s = tok.clone()
-        for (k, v) in vars { s = s.replace(k, v) }
-        out.push(s)
+        out.push(expand_vars(tok, vars))
     }
     out
 }
@@ -262,6 +294,20 @@ test "expand_template_argv expands placeholders and actions" {
     assert argv.len() == 8
     assert argv[0] == "notify-send" && argv[1] == "--action" && argv[2] == "default=Activate"
     assert argv[3] == "--action" && argv[4] == "1=OK" && argv[5] == "--" && argv[6] == "Hi" && argv[7] == "Done"
+}
+
+test "expand_template_argv does single-pass replacement and pack_argv strips NUL" {
+    let argv = expand_template_argv(
+        "notify-send -- $${title} $${body}",
+        [("$${title}", "$${body}$${body}"), ("$${body}", "SECRET")],
+        "",
+        []
+    )
+    assert argv.len() == 4 && argv[2] == "$${body}$${body}" && argv[3] == "SECRET"
+    let u = expand_template_argv("xdg-open -- $${url}", [("$${url}", "https://x.test/$${match}"), ("$${match}", "OOPS")], "", [])
+    assert u.len() == 3 && u[2] == "https://x.test/$${match}"
+    let packed = pack_argv(["a\0b", "c"])
+    assert std.slice.eq(packed.view_of(), b"ab\0c\0")
 }
 
 test "search cursor word helpers" {
