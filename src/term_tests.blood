@@ -150,6 +150,14 @@ test "answers" {
     assert reply("\x1b[18t") == "\x1b[8;24;80t"
 }
 
+test "mode 2048 reports the new size at a resize" {
+    let t = Term.new(80, 24, 100)
+    t.feed_str("\x1b[?2048h")
+    t.reply.clear()
+    t.resize(100, 30)
+    assert std.text.from_utf8_lossy(t.reply).starts_with("\x1b[48;30;100;")
+}
+
 test "OSC changes colors, titles and links" {
     let t = term(20, 2)
     t.feed_str("\x1b]2;hi\x07\x1b]10;#ff0000\x07\x1b]4;3;rgb:00/ff/00\x07\x1b]8;id=1;https://blood-lang.org\x07link\x1b]8;;\x07 no")

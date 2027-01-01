@@ -635,6 +635,8 @@ priv fn App.fit(mut a: App, i: u64, l: Layout) needs { Host } {
     if a.panes[i].term.cols == l.cols && a.panes[i].term.rows == l.rows { return }
     a.panes[i].term.resize(l.cols, l.rows)
     set_size(a.panes[i].pty, l, c)
+    // A program that uses mode 2048 waits for this report, and not for SIGWINCH.
+    a.send_replies(i)
 }
 
 priv fn set_size(pty: i32, l: Layout, c: Cell) needs { Host } { Sys.pty_size(pty, l.cols.to_u32(), l.rows.to_u32(), (l.cols * c.w).to_u32(), (l.rows * c.h).to_u32()) }
@@ -3309,11 +3311,15 @@ priv fn App.answer(mut a: App, i: u64) needs { Host } {
             .Size { .. } => {}
         }
     }
-    if !a.panes[i].term.reply.is_empty() {
-        let reply = std.mem.take(mut a.panes[i].term.reply)
-        a.panes[i].out.push_bytes(reply)
-        a.flush(i)
-    }
+    a.send_replies(i)
+}
+
+/// Send the text that the terminal of a pane has for its program.
+priv fn App.send_replies(mut a: App, i: u64) needs { Host } {
+    if a.panes[i].term.reply.is_empty() { return }
+    let reply = std.mem.take(mut a.panes[i].term.reply)
+    a.panes[i].out.push_bytes(reply)
+    a.flush(i)
 }
 
 pub fn App.pull(mut a: App, i: u64, mut buffer: Vec<u8>) -> u64 needs { Host, std.sys.Fs } {
