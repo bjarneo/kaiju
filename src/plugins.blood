@@ -57,7 +57,7 @@ pub struct PaneBadge {
 // ---- Built-in Plugin Registry & Aliases ----
 
 /// Normalize built-in plugin aliases (`session` -> `workspace`, `safety` -> `context`, `agents` -> `agent-monitor`).
-priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+pub fn path_exists(path: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
 }
 

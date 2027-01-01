@@ -38,12 +38,13 @@ build/kaiju --config=/dev/null --shader=neon --shot=neon.png --shot-size=720x450
 | `src/glyphs.blood`, `src/sprite.blood` | The fonts, and the characters that Kaiju draws |
 | `src/app.blood`, `src/app_extras.blood`, `src/split.blood` | The window, the menus, the title bar and the panes |
 | `src/plugins.blood` | The plugins, the sessions and the packs |
+| `src/icon.blood`, `src/icon_data.blood` | The app icon on Omarchy |
 | `src/ctl.blood`, `src/server.blood` | `kaiju ctl` and server mode |
 | `src/config.blood`, `src/keys.blood`, `src/main.blood` | The settings, the keys and the command line |
 | `src/bench.blood`, `src/parity_tests.blood`, `src/qa_sim_tests.blood`, `src/term_tests.blood` | The benchmarks and the tests |
 | `native/` | C code for Wayland, EGL, PTY, sockets, fonts and pictures |
 | `skills/kaiju/` | The agent skill |
-| `tools/` | Generators for the width table and the Wayland protocols |
+| `tools/` | Generators for the width table, the app icon and the Wayland protocols |
 | `docs/` | This documentation |
 | `site/` | The web page |
 
@@ -57,7 +58,7 @@ The site uses Astro and Tailwind CSS. The build reads the shaders, the version a
 | https://bjarneo.github.io/kaiju/try/ | The live terminal. It runs the shaders of Kaiju in WebGL 2 |
 | https://bjarneo.github.io/kaiju/film/ | The film |
 
-The monster is in 3 places: the shader `monster` in `src/shaders.blood`, `site/src/live/monster.js`, and the icon `assets/org.omarchy.kaiju.svg`. The favicon `site/public/favicon.svg` is a copy of the icon.
+The monster is in 3 places: the shader `monster` in `src/shaders.blood`, `site/src/live/monster.js`, and the icon `assets/org.omarchy.kaiju.svg`. The favicon `site/public/favicon.svg` is a copy of the icon. After a change of the icon, run `python3 tools/icon.py`. It writes the templates for Omarchy in `src/icon_data.blood`.
 
 You need Node.js 22.23.4 or newer.
 

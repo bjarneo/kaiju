@@ -1,0 +1,98 @@
+/// The app icon on Omarchy.
+///
+/// Omarchy draws the icons of the apps in the colors of the theme. It has a template for each icon in each set of
+/// icons, and it also reads `~/.config/omarchy/icons`. Kaiju writes its templates to that folder. Omarchy keeps an
+/// icon that it did not draw, so Kaiju moves its plain icon away before Omarchy draws the icons again.
+namespace kaiju
+
+priv const ICON: str = "org.omarchy.kaiju"
+
+/// `$1` is the icon. The plain icon comes back if Omarchy does not draw it.
+priv const DRAW_ICON: str = "mv -f \"$$1\" \"$$1.plain\" 2>/dev/null
+omarchy-theme-set-icons
+if [ -e \"$$1\" ]; then rm -f \"$$1.plain\"; else mv -f \"$$1.plain\" \"$$1\"; fi"
+
+pub fn is_link(path: str) -> bool needs { std.sys.Fs } {
+    try { let _ = std.sys.Fs.read_link(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn write_in(dir: str, name: str, text: str) -> bool needs { std.sys.Fs } {
+    let bytes: [u8] = text
+    try { std.sys.Fs.make_dir_all(dir)?; std.sys.Fs.write("$dir/$name", bytes.to_vec())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Write the templates for the icon sets of Omarchy. Returns the icon if Omarchy must draw it.
+pub fn icon_to_draw(p: Paths) -> Option<str> needs { std.sys.Fs } {
+    let sets = "${p.omarchy_share}/icons"
+    if p.omarchy_share.is_empty() || !path_exists(sets) { return .None }
+    let installed = false
+    for dir in [p.data_dir.clone(), "/usr/local/share", "/usr/share"] { if path_exists("$dir/applications/$ICON.desktop") { installed = true } }
+    if !installed { return .None }
+    let own = "${p.home}/.config/omarchy/icons"
+    let template = "$ICON.svg.tpl"
+    let changed = false
+    for (set, text) in [("papercraft", ICON_PAPERCRAFT), ("arcade", ICON_ARCADE), ("cutout", ICON_CUTOUT)] {
+        if !path_exists("$sets/$set") || path_exists("$sets/$set/$template") { continue }
+        // A template without the note is a drawing of the user.
+        let old = read_file("$own/$set/$template") ?? ICON_NOTE
+        if old != text && old.contains(ICON_NOTE) && write_in("$own/$set", template, text) { changed = true }
+    }
+    let name = (read_file("${p.omarchy}/icons.name") ?? "").trim()
+    let set = if name.is_empty() { "papercraft" } else { name }
+    let dir = "${p.data_dir}/icons/hicolor/scalable/apps"
+    let icon = "$dir/$ICON.svg"
+    let text = read_file(icon)
+    if path_exists("$own/$set/$template") || path_exists("$sets/$set/$template") {
+        let plain = match text { .Some(t) => t == ICON_PLAIN, .None => true }
+        return if plain || (changed && is_link(icon)) { .Some(icon) } else { .None }
+    }
+    // The set has no drawing for Kaiju, and Omarchy removed the icon. Put the plain icon back.
+    if text is .None && !path_exists("/usr/local/share/icons/hicolor/scalable/apps/$ICON.svg") && !path_exists("/usr/share/icons/hicolor/scalable/apps/$ICON.svg") {
+        let _ = write_in(dir, "$ICON.svg", ICON_PLAIN)
+    }
+    .None
+}
+
+/// Let the app icon follow the theme of Omarchy. A program in the background draws the icon.
+pub fn theme_icon(p: Paths) needs { Sys, std.sys.Fs } {
+    if icon_to_draw(p) is .Some(icon) { let _ = Sys.launch(pack_argv(["sh", "-c", DRAW_ICON, "sh", icon]).view_of(), "") }
+}
+
+test "the icon follows the theme of Omarchy" {
+    provide { std.sys.MemFs } {
+        let p = Paths { home: "/h", config_dir: "/h/.config/kaiju", config: "", omarchy: "/h/state", system_configs: [], data_dir: "/h/share", omarchy_share: "/o" }
+        let icon = "/h/share/icons/hicolor/scalable/apps/org.omarchy.kaiju.svg"
+        let own = "/h/.config/omarchy/icons"
+        // No Omarchy, and then no installed Kaiju.
+        assert icon_to_draw(p) is .None
+        std.sys.Fs.make_dir_all("/o/icons/papercraft")?
+        std.sys.Fs.make_dir_all("/o/icons/arcade")?
+        assert icon_to_draw(p) is .None
+        assert !path_exists(own)
+        // Omarchy replaces the plain icon. The folder gets a template for each set that Omarchy has.
+        assert write_in("/h/share/applications", "org.omarchy.kaiju.desktop", "[Desktop Entry]")
+        assert write_in("/h/share/icons/hicolor/scalable/apps", "org.omarchy.kaiju.svg", ICON_PLAIN)
+        assert icon_to_draw(p) == .Some(icon.clone())
+        assert read_file("$own/papercraft/org.omarchy.kaiju.svg.tpl") == .Some(ICON_PAPERCRAFT)
+        assert read_file("$own/arcade/org.omarchy.kaiju.svg.tpl") == .Some(ICON_ARCADE)
+        assert !path_exists("$own/cutout")
+        // The icon of Omarchy and an icon of the user stay.
+        assert write_in("/h/share/icons/hicolor/scalable/apps", "org.omarchy.kaiju.svg", "<svg/>")
+        assert icon_to_draw(p) is .None
+        // An old template of Kaiju changes, and a template of the user stays.
+        assert write_in("$own/papercraft", "org.omarchy.kaiju.svg.tpl", "<svg>old $ICON_NOTE</svg>")
+        assert write_in("$own/arcade", "org.omarchy.kaiju.svg.tpl", "<svg>mine</svg>")
+        assert icon_to_draw(p) is .None
+        assert read_file("$own/papercraft/org.omarchy.kaiju.svg.tpl") == .Some(ICON_PAPERCRAFT)
+        assert read_file("$own/arcade/org.omarchy.kaiju.svg.tpl") == .Some("<svg>mine</svg>")
+        // The set original has no drawings, so the plain icon comes back.
+        assert write_in("/h/state", "icons.name", "original\n")
+        std.sys.Fs.remove(icon)?
+        assert icon_to_draw(p) is .None
+        assert read_file(icon) == .Some(ICON_PLAIN)
+    }
+}
+
+test "the plain icon in the code is the icon in assets" {
+    provide { std.sys.SystemFs } { assert read_file("assets/org.omarchy.kaiju.svg") == .Some(ICON_PLAIN) }
+}

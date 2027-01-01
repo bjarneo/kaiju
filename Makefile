@@ -26,6 +26,7 @@ uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/bin/kaiju $(DESTDIR)$(PREFIX)/bin/kaijuclient
 	rm -f $(DESTDIR)$(PREFIX)/share/applications/$(ID).desktop
 	rm -f $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/$(ID).svg
+	@[ -n "$(DESTDIR)" ] || grep -ls "Kaiju writes this file" $(HOME)/.config/omarchy/icons/*/$(ID).svg.tpl | xargs -r rm -f
 	rm -f $(DESTDIR)$(PREFIX)/share/terminfo/k/kaiju $(DESTDIR)$(PREFIX)/share/terminfo/k/kaiju-direct
 
 clean:

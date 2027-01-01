@@ -247,13 +247,15 @@ pub struct App {
 }
 
 /// The folders that Kaiju reads.
-pub struct Paths { pub home: str, pub config_dir: str, pub config: str, pub omarchy: str, pub system_configs: Vec<str>, pub cache_dir: str = "" }
+pub struct Paths { pub home: str, pub config_dir: str, pub config: str, pub omarchy: str, pub system_configs: Vec<str>, pub cache_dir: str = "", pub data_dir: str = "", pub omarchy_share: str = "" }
 
 pub fn Paths.new(config: str) -> Paths needs { std.sys.Env } {
     let home = std.sys.Env.var_non_empty("HOME") ?? "/"
     let config_home = std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? "$home/.config"
     let state = std.sys.Env.var_non_empty("XDG_STATE_HOME") ?? "$home/.local/state"
     let cache_home = std.sys.Env.var_non_empty("XDG_CACHE_HOME") ?? "$home/.cache"
+    let data_dir = std.sys.Env.var_non_empty("XDG_DATA_HOME") ?? "$home/.local/share"
+    let omarchy_share = std.sys.Env.var_non_empty("OMARCHY_PATH") ?? "/usr/share/omarchy"
     let dir = "$config_home/kaiju"
     let sys_dirs = std.sys.Env.var_non_empty("XDG_CONFIG_DIRS") ?? "/etc/xdg"
     let system_configs: Vec<str> = []
@@ -261,7 +263,7 @@ pub fn Paths.new(config: str) -> Paths needs { std.sys.Env } {
         let trimmed = d.trim()
         if !trimmed.is_empty() { system_configs.push("$trimmed/kaiju/config") }
     }
-    Paths { config: if config.is_empty() { "$dir/config" } else { config.clone() }, home, config_dir: dir, omarchy: "$state/omarchy/current", system_configs, cache_dir: "$cache_home/kaiju" }
+    Paths { config: if config.is_empty() { "$dir/config" } else { config.clone() }, home, config_dir: dir, omarchy: "$state/omarchy/current", system_configs, cache_dir: "$cache_home/kaiju", data_dir, omarchy_share }
 }
 
 pub fn read_file(path: str) -> Option<str> needs { std.sys.Fs } {
@@ -3619,6 +3621,7 @@ priv fn App.finish_gl(mut a: App) needs { Host, std.sys.Fs } {
     if a.start.config.is_empty() && read_file(a.paths.config) is .None { let _ = write_config(a.paths, EXAMPLE) }
     for dir in [config_folder(a.paths), "${a.paths.config_dir}/shaders", "${a.paths.config_dir}/layouts", "${a.paths.config_dir}/plugins", a.paths.omarchy.clone(), "${a.paths.home}/.config/fontconfig"] { Sys.watch(dir) }
     a.init_update_check()
+    if a.start.config != "/dev/null" { theme_icon(a.paths) }
     a.dirty = true
 }
 
@@ -3783,6 +3786,7 @@ pub fn open_hosted_window(move start: Start, client_env: Vec<str>, dark: bool) -
     a.show_title()
     a.set_pointer()
     a.init_update_check()
+    if a.start.config != "/dev/null" { theme_icon(a.paths) }
     .Ok(move a)
 }
 

@@ -56,6 +56,8 @@ When a newer version is live, open Kaiju windows also show a clickable `↑ vX.Y
 - the desktop entry and the icon
 - the terminfo entries `kaiju` and `kaiju-direct`
 
+`make uninstall` removes them.
+
 ### Install for all users
 
 ```sh
@@ -71,6 +73,12 @@ Kaiju needs Blood 0.0.22. If you have a newer Blood, install version 0.0.22 besi
 blood toolchain install 0.0.22
 BLOOD_TOOLCHAIN=0.0.22 make install
 ```
+
+## The icon on Omarchy
+
+On Omarchy the app icon has the colors of the theme, as the icons of the other apps. Start Kaiju 1 time after the install. Kaiju then writes a template for each icon set to `~/.config/omarchy/icons`, and Omarchy draws the icon again at each change of the theme.
+
+To use a drawing of your own, edit `~/.config/omarchy/icons/<set>/org.omarchy.kaiju.svg.tpl` and remove the line `Kaiju writes this file`. Then run `omarchy-theme-set-icons`.
 
 ## Make Kaiju the default terminal
 

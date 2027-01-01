@@ -643,6 +643,8 @@ priv fn install_staged_files(stage_dir: str, prefix: str) -> Result<u64, str> ne
     ]
     for (rel, dir_rel) in assets {
         let sp = "$stage_dir/$rel"
+        // Omarchy draws this icon in the colors of the theme.
+        if rel.ends_with(".svg") && is_link("$prefix/$rel") { continue }
         if Sys.file_size(sp) > 0 {
             try { std.sys.Fs.make_dir_all("$prefix/$dir_rel")? } catch { std.sys.IoError { .. } => continue }
             if Sys.atomic_install(sp, "$prefix/$rel", 420) { installed += 1 }
