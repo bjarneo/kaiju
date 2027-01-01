@@ -2,18 +2,18 @@
   <a href="https://bjarneo.github.io/kaiju/">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
-      <img src="assets/logo-light.svg" width="420" alt="Kaiju. Written in Blood.">
+      <img src="assets/logo-light.svg" width="420" alt="Kaiju">
     </picture>
   </a>
 </h1>
 
-Kaiju is a fast terminal for Linux with Wayland, written in Blood. It has 20 shaders, split panes with layouts, plugins, and the colors of your Omarchy theme.
+Kaiju is a fast terminal for Linux with Wayland. It has 20 shaders, split panes with layouts, plugins, and the colors of your Omarchy theme.
 
 **Linux only.** Kaiju needs a Wayland desktop. It does not run on macOS, Windows or X11.
 
 **[Try it in your browser](https://bjarneo.github.io/kaiju/try/).** The page runs the same shader code as the terminal, and you can split its panes.
 
-[![Kaiju puts a red border around a production server, becomes a blueprint with 4 agents, and then plays 9 games on a handheld screen](assets/kaiju.webp)](https://bjarneo.github.io/kaiju/film/)
+[![Kaiju with its shaders around ls and btop, with panes, themes, a community pack and SSH, and with 20 panes for the 20 shaders](assets/kaiju.webp)](https://bjarneo.github.io/kaiju/film/)
 
 Click the picture to see the film with sound.
 
@@ -122,4 +122,4 @@ npx skills add bjarneo/kaiju
 
 ## License
 
-Kaiju has the [MIT license](LICENSE). The Wayland protocols in `native/protocol` and the fonts in `site/src/assets/fonts` keep their own licenses. The music of the film is ["Level 3" by HoliznaCC0](https://freemusicarchive.org/music/holiznacc0/chiptunes), in the public domain.
+Kaiju has the [MIT license](LICENSE). The Wayland protocols in `native/protocol` and the fonts in `site/src/assets/fonts` keep their own licenses. The music of the film is ["Dance Of The Dead" by HoliznaCC0](https://freemusicarchive.org/music/holiznacc0/beats-from-the-crypt/), in the public domain.

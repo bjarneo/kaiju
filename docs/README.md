@@ -1,6 +1,6 @@
 # Kaiju documentation
 
-Kaiju is a terminal for Linux with Wayland, written in Blood. These pages describe version 0.8.
+Kaiju is a terminal for Linux with Wayland. These pages describe version 0.8.
 
 | Page | Content |
 |---|---|
