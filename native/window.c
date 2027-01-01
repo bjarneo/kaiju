@@ -889,16 +889,19 @@ static void on_signal(int fd, void *data) {
         else if (s.ssi_signo == SIGUSR1) kj_push((KjEvent){.kind = EV_SIGNAL, .a = 1}, NULL, 0);
         else if (s.ssi_signo == SIGUSR2) kj_push((KjEvent){.kind = EV_SIGNAL, .a = 2}, NULL, 0);
         else if (s.ssi_signo == SIGHUP) kj_push((KjEvent){.kind = EV_SIGNAL, .a = 3}, NULL, 0);
+        else if (s.ssi_signo == SIGTERM || s.ssi_signo == SIGINT) kj_push((KjEvent){.kind = EV_SIGNAL, .a = 4}, NULL, 0);
     }
 }
 
-void kj_start(void) {
+// With `ends`, the signals SIGTERM and SIGINT arrive as events, so that the window can end its programs and remove its socket.
+void kj_start(bool ends) {
     // These name the window that started this one.
     unsetenv("KAIJU_SOCKET");
     unsetenv("KAIJU_PANE");
     sigset_t set;
     sigemptyset(&set);
     sigaddset(&set, SIGCHLD); sigaddset(&set, SIGUSR1); sigaddset(&set, SIGUSR2); sigaddset(&set, SIGHUP);
+    if (ends) { sigaddset(&set, SIGTERM); sigaddset(&set, SIGINT); }
     sigprocmask(SIG_BLOCK, &set, NULL);
     signal(SIGPIPE, SIG_IGN);
     int sfd = signalfd(-1, &set, SFD_NONBLOCK | SFD_CLOEXEC);
@@ -1152,8 +1155,19 @@ int32_t kj_open_surface(const uint8_t *title, size_t title_len, const uint8_t *a
     return kj_finish_gl();
 }
 
+static int32_t finish_offscreen_gl(void) {
+    egl = eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL);
+    EGLConfig config;
+    if (egl == EGL_NO_DISPLAY || !choose(&config, EGL_PBUFFER_BIT)) return 1;
+    if (!make_context(config)) return 2;
+    if (!eglMakeCurrent(egl, EGL_NO_SURFACE, EGL_NO_SURFACE, context)) return 4;
+    gl_ready = true;
+    return 0;
+}
+
 int32_t kj_finish_gl(void) {
     if (gl_ready) return 0;
+    if (offscreen) return finish_offscreen_gl();
     if (egl_pending) { pthread_join(egl_thread, NULL); egl_pending = false; }
     if (egl_done_fd >= 0) { close(egl_done_fd); egl_done_fd = -1; }
     if (egl_init_err != 0) return egl_init_err;
@@ -1168,18 +1182,14 @@ int32_t kj_open(const uint8_t *title, size_t title_len, const uint8_t *app_id, s
     return kj_finish_gl();
 }
 
+// A window without a screen. `kj_finish_gl` starts the graphics driver for it, and only a picture needs the driver.
 int32_t kj_open_offscreen(int32_t w, int32_t h, uint32_t s) {
     offscreen = true;
-    gl_ready = true;
     Win *win = alloc_win(w, h);
     if (!win) return 1;
     win->scale = s;
     cur_win = win;
-    egl = eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL);
-    EGLConfig config;
-    if (egl == EGL_NO_DISPLAY || !choose(&config, EGL_PBUFFER_BIT)) return 1;
-    if (!make_context(config)) return 2;
-    return eglMakeCurrent(egl, EGL_NO_SURFACE, EGL_NO_SURFACE, context) ? 0 : 4;
+    return 0;
 }
 
 void kj_size(int32_t *w, int32_t *h, uint32_t *s) {

@@ -28,7 +28,7 @@ kaiju ctl get-text --pane=$pane --lines=5
 
 ## Which pane
 
-A command with `--pane=ID` uses this pane. Without `--pane`, these commands use the pane that they run in: `get-text`, `mark`, `send`, `key`, `split`, `close`, `badge`, `new-tab`, `agent-state` and `shader --pane`. Kaiju writes the ID of this pane to `$KAIJU_PANE`.
+A command with `--pane=ID` uses this pane. Without `--pane`, these commands use the pane that they run in: `get-text`, `mark`, `shot`, `send`, `key`, `split`, `close`, `badge`, `new-tab`, `agent-state` and `shader --pane`. Kaiju writes the ID of this pane to `$KAIJU_PANE`.
 
 - `--pane=focused` is the pane with the keyboard. A command that does not run in a pane also uses it.
 - `focus`, `layout`, `resize`, `swap`, `zoom`, `even` and `broadcast` change the tab in front.
@@ -46,6 +46,7 @@ A command with `--pane=ID` uses this pane. Without `--pane`, these commands use 
 | `kaiju ctl get-text --since=MARK` | Print only the text after a mark |
 | `kaiju ctl get-text --last-command` | Print the output of the last command |
 | `kaiju ctl mark [--pane=ID]` | Put a mark at the end of the text, and print it |
+| `kaiju ctl shot [--pane=ID \| --window] FILE` | Write a picture of a pane or the window to a PNG file |
 | `kaiju ctl agents` | List the coding agents and their states |
 | `kaiju ctl plugins` | List the plugins |
 
@@ -89,6 +90,17 @@ add-zsh-hook preexec __kaiju_start
 ```
 
 The [events](#events) `command-start` and `command-end` and the key for the output of the last command use the same marks.
+
+### Make a picture
+
+```sh
+kaiju ctl shot --pane=2 pane.png      # the text of pane 2
+kaiju ctl shot --window window.png    # the window as you see it
+```
+
+- The picture of a pane has the text, the colors and the cursor. It has no shader, no background picture and no labels. The pane can be in a tab behind the others.
+- `--window` draws the tab in front with its shader, its frames and its labels.
+- The command prints the full path of the file. The JSON also has `width` and `height`.
 
 ## Tabs and panes
 
@@ -216,7 +228,7 @@ A program can also use the socket without `kaiju ctl`. Send one JSON object and 
 printf '{"op":"status"}\n' | socat - UNIX-CONNECT:"$KAIJU_SOCKET"
 ```
 
-`op` has the name of the command. The other fields are `pane`, `tab`, `lines`, `all`, `fill`, `enter`, `raw`, `paste`, `no_focus`, `since`, `last_command`, `agent`, `direction`, `cwd`, `layout`, `title`, `value`, `text`, `id`, `color`, `bg`, `index`, `float_val`, `cmd` and `items`. `pane` 0 is the pane with the keyboard. The keys of `key` are in `items`.
+`op` has the name of the command. The other fields are `pane`, `tab`, `lines`, `all`, `fill`, `enter`, `raw`, `paste`, `no_focus`, `since`, `last_command`, `window`, `agent`, `direction`, `cwd`, `layout`, `title`, `value`, `text`, `id`, `color`, `bg`, `index`, `float_val`, `cmd` and `items`. `pane` 0 is the pane with the keyboard. The keys of `key` are in `items`. The file of `shot` is in `value`, with its full path.
 
 ## A script in Blood
 
@@ -249,6 +261,28 @@ pub fn main() -> u8 needs { std.sys.Host } {
     }
 }
 ```
+
+## A window without a screen
+
+`kaiju --headless` starts a window that is not on the screen. It needs no desktop, so it works in CI, in a container and over SSH. Use it to test a terminal program. Start the program, press keys, read the text and make pictures:
+
+```sh
+k() { kaiju ctl --socket=/tmp/app.sock "$@"; }
+
+kaiju --headless --socket=/tmp/app.sock -W 100x30 -e top &
+until k get-text 2> /dev/null | grep -q PID; do sleep 0.1; done    # the program is ready
+k key down down
+k get-text
+k shot app.png
+kill $!
+```
+
+- `--socket=PATH` is necessary. Only `kaiju ctl` with this path reaches the window.
+- `-W 100x30` sets the columns and the rows. The default is `80x24`.
+- Kaiju reads your settings file. To use the default settings, add `--config=/dev/null`.
+- The window closes when its last program ends, and the exit code is the code of this program. To keep the last screen, add `--hold`.
+- `SIGTERM` and `SIGINT` end the programs and remove the socket. The exit code is then 0.
+- Only `shot` uses the graphics driver. On a computer without a graphics card, it needs the software driver of Mesa. A larger font, such as `--font-size=18`, gives a larger picture.
 
 ## Server mode
 

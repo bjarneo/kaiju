@@ -93,6 +93,8 @@ pub struct Start {
     pub config: str = ""
     pub socket: str = ""
     pub existing_pty: str = ""
+    /// The window has no screen. Only `kaiju ctl` shows it.
+    pub headless: bool = false
 }
 
 @derive(Copy, Eq)
@@ -1220,6 +1222,9 @@ pub fn App.handle_signal(mut a: App, sig: u32) needs { Host, std.sys.Fs } {
         if a.cfg.has_theme_pair { a.apply_color_theme(false) } else { a.reload_at = Sys.now() + 0.05 }
     } else if sig == 3 {
         a.reload_at = Sys.now() + 0.05
+    } else if sig == 4 {
+        a.code = 0
+        a.quit = true
     }
 }
 
@@ -3607,18 +3612,20 @@ pub fn App.held_until(a: App, now: f64) -> f64 {
 
 pub fn App.next_wake(a: App, now: f64) -> f64 needs { Host } {
     let wake: f64 = 1.0e18
-    if !a.gl_ready { return wake }
-    let sync_until = a.held_until(now)
-    if sync_until > 0.0 && a.dirty { wake = std.f64.min(wake, sync_until) }
-    let next = a.next_frame(now)
-    if next > 0.0 && Sys.win_frame_ready(a.win_id) { wake = std.f64.min(wake, next) }
+    if !a.has_loop() { return wake }
+    if !a.start.headless {
+        let sync_until = a.held_until(now)
+        if sync_until > 0.0 && a.dirty { wake = std.f64.min(wake, sync_until) }
+        let next = a.next_frame(now)
+        if next > 0.0 && Sys.win_frame_ready(a.win_id) { wake = std.f64.min(wake, next) }
+    }
     if a.toast_until > 0.0 { wake = std.f64.min(wake, a.toast_until) }
     if a.flash_until > 0.0 { wake = std.f64.min(wake, a.flash_until) }
     if a.reload_at > 0.0 { wake = std.f64.min(wake, a.reload_at) }
     if a.resize_due > 0.0 { wake = std.f64.min(wake, a.resize_due) }
     for p in a.panes { if p.remote_until > 0.0 { wake = std.f64.min(wake, p.remote_until) } }
     if a.drag_scroll != 0 { wake = std.f64.min(wake, a.drag_at) }
-    if !a.panes.is_empty() && a.panes[a.at].term.blink && a.focus {
+    if !a.panes.is_empty() && a.panes[a.at].term.blink && a.focus && !a.start.headless {
         let half = std.f64.max(a.cfg.cursor_blink_rate.to_f64() / 2000.0, 0.05)
         wake = std.f64.min(wake, now + half)
     }
@@ -3703,8 +3710,11 @@ priv fn App.init_update_check(mut a: App) needs { Host, std.sys.Fs } {
     }
 }
 
+/// Whether the timers of the window run. They start with the graphics driver, and a window without a screen does not wait for it.
+priv fn App.has_loop(a: App) -> bool { a.gl_ready || a.start.headless }
+
 pub fn App.tick(mut a: App, now: f64) needs { Host, std.sys.Fs } {
-    if !a.gl_ready || a.quit || a.panes.is_empty() { return }
+    if !a.has_loop() || a.quit || a.panes.is_empty() { return }
     if a.update_check_pid > 0 && now >= a.update_next_poll {
         if Sys.child_status(a.update_check_pid) >= 0 {
             a.update_check_pid = 0
@@ -3733,28 +3743,25 @@ pub fn App.tick(mut a: App, now: f64) needs { Host, std.sys.Fs } {
     a.plugins_tick(now)
 }
 
-priv fn App.finish_gl(mut a: App) needs { Host, std.sys.Fs } {
-    if a.gl_ready { return }
+/// Start the graphics driver, the shader and the background. The result is empty, or the message of the problem.
+pub fn App.start_gl(mut a: App) -> str needs { Host, std.sys.Fs } {
+    if a.gl_ready { return "" }
     let problem = Sys.finish_gl()
-    if problem != 0 {
-        a.gl_error = "Kaiju cannot open a window with OpenGL 3.3. Step $problem failed."
-        a.quit = true
-        return
-    }
-    match a.r.init_gl() {
-        .Ok(_) => {}
-        .Err(log) => {
-            a.gl_error = "The graphics driver does not accept a shader: $log"
-            a.quit = true
-            return
-        }
-    }
+    if problem != 0 { return "Kaiju cannot open a window with OpenGL 3.3. Step $problem failed." }
+    if a.r.init_gl() is .Err(log) { return "The graphics driver does not accept a shader: $log" }
     a.gl_ready = true
     let name = a.active_shader_name()
     if !a.use_shader(name) { let _ = a.use_shader("none") }
     let background = a.cfg.background.clone()
     a.use_background(background)
     a.show_opacity()
+    ""
+}
+
+priv fn App.finish_gl(mut a: App) needs { Host, std.sys.Fs } {
+    if a.gl_ready { return }
+    a.gl_error = a.start_gl()
+    if !a.gl_error.is_empty() { a.quit = true; return }
     a.show_title()
     a.set_pointer()
     if a.start.config.is_empty() && read_file(a.paths.config) is .None { let _ = write_config(a.paths, EXAMPLE) }
@@ -3780,7 +3787,7 @@ priv fn App.run(mut a: App) needs { Host, std.sys.Fs } {
         let sync_held = sync_until > 0.0
         let burst_held = coalesce_until > 0.0 && now < coalesce_until && now - burst_start < 0.016
         let held = sync_held || burst_held
-        if a.gl_ready {
+        if a.gl_ready && !a.start.headless {
             let next = a.next_frame(now)
             let due = ((a.dirty || a.blink_dirty) && !held) || (next > 0.0 && now >= next && !burst_held)
             if due && Sys.frame_ready() {
@@ -3932,7 +3939,7 @@ pub fn open_hosted_window(move start: Start, client_env: Vec<str>, dark: bool) -
 
 /// Open the standalone window and run until all tabs are closed.
 pub fn start_app(move start: Start, shot: Option<Shot>) -> Result<u8, str> needs { Host, std.sys.Fs, std.sys.Env } {
-    Sys.start()
+    Sys.start(start.headless)
     let paths = Paths.new(start.config)
     let cfg = load_config(paths, start)
     resolve_xkb_keys(mut cfg)
@@ -3954,7 +3961,16 @@ pub fn start_app(move start: Start, shot: Option<Shot>) -> Result<u8, str> needs
         let slen: u64 = 0
         if Sys.ctl_start(start.socket, mut sbuf, mut slen) { socket = std.text.from_utf8_lossy(sbuf[..slen]) }
     }
-    let problem = if shot is .Some(s) { Sys.open_offscreen(s.w, s.h, s.scale) } else {
+    let problem = if shot is .Some(s) {
+        let failed = Sys.open_offscreen(s.w, s.h, s.scale)
+        if failed != 0 { failed } else { Sys.finish_gl() }
+    } else if start.headless {
+        if socket.is_empty() { return .Err("Kaiju cannot listen on the socket `${start.socket}`.") }
+        if cfg.initial_window_w == 0 && cfg.initial_cols == 0 { cfg.initial_cols = 80; cfg.initial_rows = 24 }
+        let probe = Fonts.new_ex(cfg.font, effective_font_pixels(cfg, 0.0, 1.0, 96.0), cfg.line_height, false, build_font_opts(cfg, 1.0, 96.0))
+        let (cw, ch): (i32, i32) = if probe is .Some(f) { initial_window_dims(cfg, f.cell) } else { (960, 600) }
+        Sys.open_offscreen(cw, ch, 120)
+    } else {
         if !Sys.connect() { Sys.ctl_stop(); return .Err("Kaiju cannot connect to a Wayland compositor. It does not run on X11.") }
         Sys.open_options(cfg.csd_preferred, cfg.initial_window_mode == 1, cfg.initial_window_mode == 2, cfg.toplevel_tag)
         let (iw, ih) = (cfg.initial_window_w, cfg.initial_window_h)
@@ -4011,7 +4027,7 @@ pub fn start_app(move start: Start, shot: Option<Shot>) -> Result<u8, str> needs
         panes: [], tabs: [], views: [], holes: [], edges: [], swallow: [], items: [], hints: [], notifies: [], client_env: []
         w: w.to_u64(), h: h.to_u64(), scale, dpi, screen_w: sw.to_u64(), screen_h: sh.to_u64()
         state_bits: if is_shot && cfg.csd_preferred == 1 { WIN_CSD } else { st }
-        focus: is_shot, gl_ready: is_shot, socket, began: Sys.now(), plugins: PluginState.new()
+        focus: is_shot || start.headless, gl_ready: is_shot, socket, began: Sys.now(), plugins: PluginState.new()
     }
     a.plugins_sync()
     if early_pty >= 0 {
@@ -4036,7 +4052,7 @@ pub fn start_app(move start: Start, shot: Option<Shot>) -> Result<u8, str> needs
         return a.take(s)
     }
     a.run()
-    if a.plugins.workspace && a.cfg.plugin_opt_bool("workspace", "auto-save", false) && !a.panes.is_empty() {
+    if a.plugins.workspace && !a.start.headless && a.cfg.plugin_opt_bool("workspace", "auto-save", false) && !a.panes.is_empty() {
         let _ = a.session_save("last")
     }
     for pane in a.panes { Sys.hangup(pane.child) }

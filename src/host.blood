@@ -97,7 +97,7 @@ pub struct Quad {
 pub struct Pty { pub fd: i32 = -1, pub want_write: u32 = 0, pub ready: u32 = 0 }
 
 pub shareable extern service Sys {
-    fn start() = "kj_start"
+    fn start(ends: bool) = "kj_start"
     fn connect() -> bool = "kj_connect"
     fn surface_depth(bits: u32) = "kj_surface_depth"
     fn open_options(csd_pref: u32, maximized: bool, fullscreen: bool, tag: [u8]) = "kj_open_options"

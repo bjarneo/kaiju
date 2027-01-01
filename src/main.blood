@@ -41,6 +41,7 @@ Options:
   -S, --log-no-syslog             Disable syslog logging in server mode
   --layout=NAME                   Start with panes in a layout (e.g. main)
   --socket=PATH                   Listen on this control socket (`kaiju ctl`)
+  --headless                      Run without a screen. It needs --socket=PATH
   --KEY=VALUE                     Set any config setting for this window
   -v, --version                   Show the version
   -h, --help                      Show this text
@@ -92,6 +93,7 @@ priv fn read_line(args: [str]) -> Result<Line, str> {
         if arg == "-v" || arg == "--version" { line.show = "version"; continue }
         if arg == "-H" || arg == "--hold" { line.start.hold = true; continue }
         if arg == "-C" || arg == "--check-config" { line.check_config = true; continue }
+        if arg == "--headless" { line.start.headless = true; continue }
         if arg == "-m" || arg == "--maximized" { line.start.settings.push(("initial-window-mode", "maximized")); continue }
         if arg == "-F" || arg == "--fullscreen" { line.start.settings.push(("initial-window-mode", "fullscreen")); continue }
         if arg == "-L" || arg == "--login-shell" { line.start.settings.push(("login-shell", "true")); continue }
@@ -191,6 +193,8 @@ priv fn read_line(args: [str]) -> Result<Line, str> {
         }
     }
     if !shot.path.is_empty() || shot.text { line.shot = .Some(move shot) }
+    if line.start.headless && line.start.socket.is_empty() { return .Err("`--headless` needs `--socket=PATH` for `kaiju ctl`") }
+    if line.start.headless && line.shot is .Some(_) { return .Err("Use `--headless` or `--shot`, not both. `kaiju ctl shot` makes a picture of a headless window") }
     .Ok(move line)
 }
 
@@ -558,6 +562,10 @@ test "foot-compatible cli options" {
     assert l1.check_config && l1.start.config == "/tmp/k.conf" && l1.start.settings.len() == 4
     let .Ok(l2) = read_line(["--server=/tmp/k.sock", "-p", "/tmp/k.pid", "-S", "-d", "info"]) else { assert false; return }
     assert l2.server_mode && l2.server_sock == "/tmp/k.sock" && l2.print_pid == "/tmp/k.pid" && l2.no_syslog && l2.log_level == 0
+    let .Ok(l3) = read_line(["--headless", "--socket=/tmp/k.sock", "-W", "100x30"]) else { assert false; return }
+    assert l3.start.headless && l3.start.socket == "/tmp/k.sock" && l3.start.settings.len() == 1
+    assert read_line(["--headless"]) is .Err(_)
+    assert read_line(["--headless", "--socket=/tmp/k.sock", "--shot=x.png"]) is .Err(_)
 }
 
 test "shader cli scope flags and reserved names" {

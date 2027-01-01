@@ -27,7 +27,7 @@ kaiju ctl --socket=/run/user/1000/kaiju/kaiju-12345.sock --json ls
 
 - `--json` gives the answer as JSON. Use it when you parse the answer.
 - The exit code is 0, or 2 with a message when the command fails.
-- Without `--pane`, the commands `get-text`, `mark`, `send`, `key`, `split`, `close`, `badge`, `new-tab` and `agent-state` use the pane that they run in, `$KAIJU_PANE`. `--pane=focused` is the pane with the keyboard.
+- Without `--pane`, the commands `get-text`, `mark`, `shot`, `send`, `key`, `split`, `close`, `badge`, `new-tab` and `agent-state` use the pane that they run in, `$KAIJU_PANE`. `--pane=focused` is the pane with the keyboard.
 
 ## Read
 
@@ -40,6 +40,8 @@ kaiju ctl get-text --pane=2 --all         # the screen and the scrollback
 kaiju ctl get-text --pane=2 --last-command   # the output of the last command. In the JSON, code is its exit code
 mark=$(kaiju ctl mark --pane=2)           # a mark at the end of the text
 kaiju ctl get-text --pane=2 --since=$mark    # only the text after the mark
+kaiju ctl shot --pane=2 pane.png          # a picture of the text, to check colors and drawing
+kaiju ctl shot --window window.png        # the window as the user sees it
 ```
 
 - The JSON of `get-text` has a new mark in `mark`. Use it for the next read with `--since`.
@@ -196,6 +198,23 @@ command-end = ./hook.sh
 
 A script gets `KAIJU_SOCKET`, `KAIJU_PLUGIN` and `KAIJU_PLUGIN_DIR`. A hook also gets the event as JSON on standard input. `exec = ./worker.sh` starts a program that runs as long as the window is open.
 
+## Test a terminal program without a screen
+
+`kaiju --headless` starts a window that the user does not see. It needs no desktop, so it works in CI and in a container:
+
+```sh
+k() { kaiju ctl --socket=/tmp/app.sock "$@"; }
+kaiju --headless --socket=/tmp/app.sock -W 100x30 -e ./app &
+until k get-text 2> /dev/null | grep -q 'Ready'; do sleep 0.1; done    # a text that the program shows
+k key down enter
+k get-text
+k shot app.png
+kill $!
+```
+
+- `--socket=PATH` is necessary. `-W` sets the columns and the rows, and the default is `80x24`.
+- The window closes when the program ends, and the exit code is the code of the program. `--hold` keeps the last screen.
+
 ## Settings
 
 - The file is `~/.config/kaiju/config`. It has lines such as `key = value`, and sections such as `[bell]`, `[url]`, `[key-bindings]`, `[plugin:NAME]` and `[context:NAME]`.
@@ -210,7 +229,7 @@ A script gets `KAIJU_SOCKET`, `KAIJU_PLUGIN` and `KAIJU_PLUGIN_DIR`. A hook also
 - `kaiju layout new NAME` makes `~/.config/kaiju/layouts/NAME.conf`, with a line such as `splits = cols(*65, 35: rows(60, 40))`.
 - Open windows load both again when the file changes.
 
-To look at a shader without a window on the screen, draw a picture:
+To look at a shader without a window on the screen, write a picture at the start:
 
 ```sh
 kaiju --config=/dev/null --shader=neon --shot=out.png --shot-size=720x450 -e sh -c 'echo hi; sleep 5'
@@ -224,7 +243,7 @@ Send one JSON object and a line feed. The answer is one JSON object with `"ok": 
 printf '{"op":"split","direction":"right"}\n' | socat - UNIX-CONNECT:"$KAIJU_SOCKET"
 ```
 
-`op` is the name of the command. The other fields are `pane`, `tab`, `lines`, `all`, `fill`, `enter`, `raw`, `paste`, `no_focus`, `since`, `last_command`, `agent`, `direction`, `cwd`, `layout`, `title`, `value`, `text`, `id`, `color`, `bg`, `index`, `float_val`, `cmd` and `items`. `pane` 0 is the pane with the keyboard. The keys of `key` are in `items`.
+`op` is the name of the command. The other fields are `pane`, `tab`, `lines`, `all`, `fill`, `enter`, `raw`, `paste`, `no_focus`, `since`, `last_command`, `window`, `agent`, `direction`, `cwd`, `layout`, `title`, `value`, `text`, `id`, `color`, `bg`, `index`, `float_val`, `cmd` and `items`. `pane` 0 is the pane with the keyboard. The keys of `key` are in `items`. The file of `shot` is in `value`, with its full path.
 
 ## Rules
 

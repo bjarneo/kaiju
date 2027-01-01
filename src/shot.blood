@@ -1,0 +1,75 @@
+/// Pictures of a pane and of the window, for `kaiju ctl shot`.
+namespace kaiju
+
+/// Draw one pane into a PNG file, and return the size of the picture. The pane can be in a tab behind the others.
+/// The picture has the text and the cursor of the program. It has no shader, no background picture and no labels.
+pub fn App.shoot_pane(mut a: App, i: u64, path: str) -> Result<(u64, u64), str> needs { Host, std.sys.Fs } {
+    let problem = a.start_gl()
+    if !problem.is_empty() { return .Err(problem) }
+    let plain = a.r.looks.find_index { look => look.name == "none" } ?? return .Err("There is no shader `none`")
+    let (look, picture) = (a.r.look, a.r.picture_w)
+    let (cursor, before, moved) = (a.r.cursor, a.r.cursor_before, a.r.cursor_moved)
+    let view = a.panes[i].term.view
+    // The user can scroll in the history. The picture shows the screen of the program.
+    a.panes[i].term.view = 0
+    a.r.picture_w = 0
+    a.r.ui.clear()
+    a.r.new_back()
+    let failed = a.r.set_look(plain, false)
+
+    let c = a.r.fonts.cell
+    let (cols, rows) = (a.panes[i].term.cols, a.panes[i].term.rows)
+    // An edge of 1 column is around the text.
+    let (w, h) = ((cols + 2) * c.w, rows * c.h + 2 * c.w)
+    let l = Layout { w, h, sw: w, sh: h, x: c.w, y: c.w, cols, rows, area: Area { x: 0, y: 0, w, h } }
+    let colors = a.panes[i].term.colors.copy_of()
+    let target = Target {}
+    if failed.is_empty() {
+        let _ = target.fit(w, h, 0x8058, false)
+        a.r.content(mut a.panes, [View { at: i, id: a.panes[i].id, l }], colors, l, a.cfg, 1.0, a.scale)
+        a.r.present(colors, Scene {}, l, a.cfg, 1.0, target.frame)
+    }
+    let result: Result<(u64, u64), str> = if failed.is_empty() { write_target(target, path) } else { .Err("The graphics driver does not accept a shader: $failed") }
+    target.drop_gl()
+
+    a.panes[i].term.view = view
+    a.r.picture_w = picture
+    let _ = a.r.set_look(look, a.cfg.trail)
+    a.r.cursor = cursor
+    a.r.cursor_before = before
+    a.r.cursor_moved = moved
+    a.r.new_back()
+    a.dirty = true
+    result
+}
+
+/// Draw the window into a PNG file as the user sees it, but not transparent, and return the size of the picture.
+pub fn App.shoot_window(mut a: App, path: str) -> Result<(u64, u64), str> needs { Host, std.sys.Fs } {
+    let problem = a.start_gl()
+    if !problem.is_empty() { return .Err(problem) }
+    let (opacity, see_through) = (a.cfg.opacity, a.see_through)
+    a.cfg.opacity = 1.0
+    a.see_through = false
+    a.r.new_back()
+    a.dirty = true
+    let target = Target {}
+    let _ = target.fit(a.w, a.h, 0x8058, false)
+    a.draw(Sys.now(), target.frame)
+    let result = write_target(target, path)
+    target.drop_gl()
+    a.cfg.opacity = opacity
+    a.see_through = see_through
+    a.r.new_back()
+    a.dirty = true
+    result
+}
+
+/// Write the pixels of a target into a PNG file.
+priv fn write_target(t: Target, path: str) -> Result<(u64, u64), str> needs { Host } {
+    let pixels: Vec<u8> = Vec.filled(t.w * t.h * 4, 0u8)
+    Gl.bind_frame(0x8d40, t.frame)
+    Gl.read(0, 0, t.w.to_i32(), t.h.to_i32(), 0x1908, 0x1401, mut pixels)
+    Gl.bind_frame(0x8d40, 0)
+    if !Sys.save_png(path, t.w.to_u32(), t.h.to_u32(), pixels) { return .Err("Kaiju cannot write `$path`") }
+    .Ok((t.w, t.h))
+}

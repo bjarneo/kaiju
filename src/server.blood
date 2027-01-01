@@ -106,7 +106,7 @@ priv struct HostedWin {
 
 /// Run Kaiju in multi-window server mode (`kaiju --server`), sharing Wayland, EGL, and font caches.
 pub fn start_server(base_start: Start, sock_path: str, inherited_fd: i32, print_pid: str) -> Result<u8, str> needs { Host, std.sys.Fs, std.sys.Env } {
-    Sys.start()
+    Sys.start(false)
     let paths = Paths.new(base_start.config)
     let base_cfg = load_config(paths, base_start)
     let depth = if base_cfg.surface_depth > 0 { base_cfg.surface_depth } else if base_cfg.gamma_correct { 16 } else { 8 }

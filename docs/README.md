@@ -11,7 +11,7 @@ Kaiju is a terminal for Linux with Wayland. These pages describe version 0.8.
 | [Panes and layouts](panes.md) | Splits, the 9 layouts, and how to write one |
 | [Keys](keys.md) | All keys, all actions, link hints, search and pipes |
 | [Settings](settings.md) | The settings file, fonts, colors, backgrounds, bells and notifications |
-| [Scripts](scripting.md) | `kaiju ctl`, events, menus, the socket, and server mode |
+| [Scripts](scripting.md) | `kaiju ctl`, events, menus, pictures, the socket, a window without a screen, and server mode |
 | [Compatibility](compatibility.md) | The escape sequences and protocols that Kaiju supports |
 | [Development](development.md) | Build, test, source files, the web page and releases |
 

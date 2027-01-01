@@ -67,6 +67,8 @@ Details: [Plugins](plugins.md).
 
 - **Remote control.** `kaiju ctl` opens panes, sends keys, reads text and changes the look of a window. A script can read only the new text, and it does not take the keyboard from you.
 - **The label `REMOTE`.** A pane shows this label while a script or a coding agent controls it.
+- **Pictures.** `kaiju ctl shot` writes a pane or the window to a PNG file.
+- **Without a screen.** `kaiju --headless` runs in CI, in a container or over SSH. Use it to test terminal programs.
 - **Events.** `kaiju ctl subscribe` prints one line of JSON for each event, such as a bell or the end of a command.
 - **Menus.** `kaiju ctl picker` shows your list in the window and prints the choice.
 - **Status.** `kaiju ctl status-item` and `kaiju ctl badge` show a short text in the window or on a pane.
