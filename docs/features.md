@@ -15,7 +15,7 @@ Details: [Panes and layouts](panes.md).
 
 ## Look
 
-- **Shaders.** 19 shaders run on the graphics card. Kaiju starts without a shader. `ctrl+shift+s` opens the menu.
+- **Shaders.** 20 shaders run on the graphics card. Kaiju starts without a shader. `ctrl+shift+s` opens the menu.
 - **Per pane or per window.** Toggle the target scope (`this pane`, `this window`, or `all windows`) with `Tab` or `←`/`→` in the menu. `ctrl+shift+x` toggles the window shader and `ctrl+shift+alt+x` toggles the active pane's shader.
 - **Live updater.** When a new release is live, Kaiju shows an `↑ vX.Y.Z` badge you can click — or run `kaiju update` to download with a live progress bar, verify SHA-256, and swap the binary atomically.
 - **Your own shaders.** Kaiju runs Shadertoy and Ghostty shaders. Open windows load the file again when you save it.

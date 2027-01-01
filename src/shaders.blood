@@ -42,6 +42,7 @@ pub fn looks() -> Vec<Look> {
         Look { name: "gameboy", note: "Four-shade olive dot-matrix handheld screen", glow: true, fade: true, fps: 30.0, code: GAMEBOY }
         Look { name: "blueprint", note: "Architectural cyanotype grid with white drafting ink", glow: true, code: BLUEPRINT }
         Look { name: "cyber", note: "Edge chromatic aberration, hex grid, and cursor pulse", glow: true, wide: true, fps: 30.0, code: CYBER }
+        Look { name: "monster", note: "A monster made of the word omarchy, behind the text", glow: true, fps: 30.0, code: MONSTER }
         Look { name: "none", note: "No effect", code: "vec4 look(vec2 at) { return scene(at / iResolution); }" }
     ]
 }
@@ -1216,5 +1217,62 @@ vec4 look(vec2 at) {
     color *= 1.0 - 0.20 * pow(clamp(dot(p, p) * 0.5, 0.0, 1.0), 1.6);
     color += grain(at) * 0.010;
     return vec4(color, max(mid.a, f.a));
+}
+"
+
+priv const MONSTER: str = "
+// The monster has 16 rows of 16 pixels, from the top. Its eyes are a prompt and a cursor.
+const int BODY[16] = int[16](0x0000, 0x2004, 0x300c, 0x3a5c, 0x7ffe, 0x7ffe, 0x79e6, 0x79ce, 0x799e, 0x79ce, 0x79e6, 0x7ffe, 0x7ffe, 0x766e, 0x6246, 0x0000);
+// The letters o, m, a, r, c, h and y have 8 rows of 5 dots. Each number has 4 rows.
+const int WORD[14] = int[14](0x8b800, 0x03a31, 0xaac00, 0x056b5, 0x83800, 0x07a3e, 0x9b400, 0x00421, 0x8b800, 0x03a21, 0x9b421, 0x04631, 0x8c400, 0x743d1);
+
+bool body(ivec2 p) { return p.x >= 0 && p.y >= 0 && p.x < 16 && p.y < 16 && ((BODY[p.y] >> p.x) & 1) == 1; }
+
+// The ink of the letters. `p` counts the dots from the top left corner of the monster.
+float letters(vec2 p) {
+    ivec2 cell = ivec2(floor(p / vec2(6.0, 8.0))), d = ivec2(floor(mod(p, vec2(6.0, 8.0))));
+    int i = (cell.x + cell.y * 2) % 7;
+    return d.x > 4 ? 0.0 : float((WORD[i * 2 + d.y / 4] >> (d.y % 4 * 5 + d.x)) & 1);
+}
+
+// The red of the icon. It does not come from the theme, because the red of a theme can be green or gray.
+const vec3 RED = vec3(1.0, 0.23, 0.25);
+
+vec4 look(vec2 at) {
+    vec2 uv = at / iResolution;
+    vec4 f = front(uv);
+    vec4 b = back(uv);
+
+    // The monster has 384 x 384 dots. In a wide window it stands at the right, away from the text.
+    float side = min(iResolution.x, iResolution.y), size = side * 0.86 / 384.0;
+    vec2 p = vec2(at.x - iResolution.x + side * 0.07, iResolution.y * 0.5 - at.y) / size + vec2(384.0, 192.0);
+    vec4 ink = vec4(0.0);
+    if (f.a < 0.998 && p.x >= 0.0 && p.y >= 0.0 && p.x < 384.0 && p.y < 384.0) {
+        // A pixel of the monster has 4 x 3 letters.
+        ivec2 pixel = ivec2(p / 24.0), cell = ivec2(p / vec2(6.0, 8.0));
+        bool eyes = pixel.x > 2 && pixel.x < 13 && pixel.y > 5 && pixel.y < 11;
+        bool closed = mod(iTime, 6.5) > 6.3 && cell.y != 25;
+        float a = random(vec2(cell.x, 3.0)), c = random(vec2(float(cell.x) * 1.7, 9.0)), y = float(cell.y);
+        // The first drop of each column writes the monster.
+        float wrote = (iOpen - 0.5 * a) * 75.0 - y;
+        if (wrote > 0.0 && (body(pixel) || (eyes && closed))) {
+            float len = 16.0 + 22.0 * c, behind = floor(mod(iTime * (5.0 + 7.0 * c) + a * 90.0, 48.0 + len + 20.0 * a)) - y;
+            float lit = behind < 0.0 ? 0.0 : max(1.0 - behind / len, 0.0);
+            float hot = max(behind < 0.0 ? 0.0 : exp(-behind * 1.1), exp(-wrote * 0.35));
+            // In a small pane the letters are too small to read, and the monster becomes solid.
+            float s = 0.0;
+            for (int i = 0; i < 4; i++) s += letters(p + (vec2(i & 1, i >> 1) - 0.5) * 0.5 / size) * 0.25;
+            float sharp = smoothstep(0.7, 1.1, size);
+            s = mix(0.38, s, sharp);
+            hot *= mix(0.5, 1.0, sharp);
+            bool day = light(iBackgroundColor) > 0.5;
+            ink.rgb = mix(RED, day ? RED * 0.5 : vec3(1.0, 0.89, 0.87), hot);
+            ink.a = 0.10 + s * min(0.34 + 0.34 * lit + 0.08 * random(vec2(cell)) + 0.5 * hot, 0.9);
+            // The monster gives way to the text.
+            ink.a *= exp(-texture(iGlow, uv).a * 9.0) * mix(0.55, 1.0, iFocus);
+        }
+    }
+    vec4 under = vec4(mix(b.rgb, ink.rgb, ink.a), mix(b.a, 1.0, ink.a));
+    return f + under * (1.0 - f.a);
 }
 "

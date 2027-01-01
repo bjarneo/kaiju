@@ -2,7 +2,7 @@
 
 A shader changes how the window looks. The text, the keys and the programs stay the same. Kaiju starts without a shader.
 
-![The shaders of Kaiju](../assets/preview.webp)
+![The 20 shaders of Kaiju, each with its name](../assets/preview.webp)
 
 ## Choose a shader
 
@@ -43,7 +43,7 @@ kaiju ctl shader --pane=2 amber    # target a specific pane via ctl
 kaiju --shader=matrix              # a new window
 ```
 
-## The 19 shaders
+## The 20 shaders
 
 | Name | Look |
 |---|---|
@@ -66,6 +66,7 @@ kaiju --shader=matrix              # a new window
 | `gameboy` | Handheld screen with 4 shades of olive |
 | `blueprint` | White ink on a blue grid |
 | `cyber` | Color edges, a hexagon grid, and a pulse from the cursor |
+| `monster` | A red monster made of the word omarchy, behind the text |
 | `none` | No effect. This is the default |
 
 ## Change the strength

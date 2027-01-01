@@ -7,7 +7,7 @@
   </a>
 </h1>
 
-Kaiju is a fast terminal for Linux with Wayland, written in Blood. It has 19 shaders, split panes with layouts, plugins, and the colors of your Omarchy theme.
+Kaiju is a fast terminal for Linux with Wayland, written in Blood. It has 20 shaders, split panes with layouts, plugins, and the colors of your Omarchy theme.
 
 **Linux only.** Kaiju needs a Wayland desktop. It does not run on macOS, Windows or X11.
 
@@ -20,7 +20,7 @@ Click the picture to see the film with sound.
 ## Features
 
 - **Panes and tabs.** Split to the right or down, or choose one of 9 layouts. Tabs show numbered labels, with optional kanji numbers.
-- **Shaders.** 19 looks, from an old green monitor to a Game Boy screen — runnable per split pane, per window, or across all windows. Shadertoy and Ghostty shaders also work.
+- **Shaders.** 20 looks, from an old green monitor to a Game Boy screen — runnable per split pane, per window, or across all windows. Shadertoy and Ghostty shaders also work.
 - **Glass and pictures.** Make the window transparent, or put a picture behind the text.
 - **Command palette.** Find an action, a tab, a shader or a layout by its name.
 - **Sessions.** Save your tabs, folders and layouts, and open them again later.

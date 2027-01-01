@@ -7,7 +7,7 @@ Kaiju is a terminal for Linux with Wayland, written in Blood. These pages descri
 | [Features](features.md) | Everything that Kaiju can do, in one list |
 | [Install](install.md) | The release archives, a build from source, and the default terminal |
 | [Plugins](plugins.md) | The 6 built-in plugins, and your own plugin packs |
-| [Shaders](shaders.md) | The 19 shaders, and how to write one |
+| [Shaders](shaders.md) | The 20 shaders, and how to write one |
 | [Panes and layouts](panes.md) | Splits, the 9 layouts, and how to write one |
 | [Keys](keys.md) | All keys, all actions, link hints, search and pipes |
 | [Settings](settings.md) | The settings file, fonts, colors, backgrounds, bells and notifications |

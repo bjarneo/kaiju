@@ -625,11 +625,11 @@ test "session snapshot preserves per-pane shaders" {
     assert decoded.shader == "neon" && decoded.tabs[0].panes[0].shader == "matrix" && decoded.tabs[0].panes[1].shader == "amber"
 }
 
-test "built-in shaders include all 19 effects plus none last" {
+test "built-in shaders include all 20 effects plus none last" {
     let all = looks()
-    assert all.len() == 20
+    assert all.len() == 21
     assert all[all.len() - 1].name == "none"
-    let expected = ["ember", "snow", "starfield", "water", "amber", "gameboy", "blueprint", "cyber"]
+    let expected = ["ember", "snow", "starfield", "water", "amber", "gameboy", "blueprint", "cyber", "monster"]
     for name in expected {
         let found = false
         for l in all { if l.name == name && !l.code.is_empty() && !l.note.is_empty() { found = true } }

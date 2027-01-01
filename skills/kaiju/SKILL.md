@@ -129,7 +129,7 @@ kaiju set <KEY> <VALUE>
 kaiju update [--check|--yes|--force]
 ```
 
-The shaders are `kaiju`, `phosphor`, `matrix`, `trinitron`, `plasma`, `vhs`, `hologram`, `neon`, `aurora`, `rain`, `paper`, `ember`, `snow`, `starfield`, `water`, `amber`, `gameboy`, `blueprint`, `cyber` and `none`. The default is `none`.
+The shaders are `kaiju`, `phosphor`, `matrix`, `trinitron`, `plasma`, `vhs`, `hologram`, `neon`, `aurora`, `rain`, `paper`, `ember`, `snow`, `starfield`, `water`, `amber`, `gameboy`, `blueprint`, `cyber`, `monster` and `none`. The default is `none`.
 
 ## Sessions, broadcast and agents
 

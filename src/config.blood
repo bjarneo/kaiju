@@ -519,7 +519,7 @@ pub const EXAMPLE: str = "# Settings of Kaiju. Remove the # in front of a line t
 
 # ---- Shader ----
 # none, kaiju, phosphor, matrix, trinitron, plasma, vhs, hologram, neon, aurora, rain, paper,
-# ember, snow, starfield, water, amber, gameboy, blueprint or cyber.
+# ember, snow, starfield, water, amber, gameboy, blueprint, cyber or monster.
 # A file from ~/.config/kaiju/shaders also works. Use its name without the extension.
 # shader = none
 # Default scope for ctrl+shift+s and next/previous shader keys: auto, pane, window or all.
