@@ -268,6 +268,8 @@ Each script gets these variables:
 | `KAIJU_PLUGIN` | The name of the pack |
 | `KAIJU_PLUGIN_DIR` | The folder of the pack |
 
+A script controls the whole window, also with [`remote-control = own`](scripting.md#limit-a-program-to-its-own-panes).
+
 This hook shows a message when a command fails:
 
 ```sh

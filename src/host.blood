@@ -186,6 +186,8 @@ pub shareable extern service Sys {
     fn ctl_start(path: [u8], mut out: [u8], mut out_len: u64) -> bool = "kj_ctl_start"
     fn ctl_reply(req_id: u32, data: [u8]) = "kj_ctl_reply"
     fn ctl_hold(req_id: u32) = "kj_ctl_hold"
+    fn ctl_trust() = "kj_ctl_trust"
+    fn ctl_trusts(session: i32) -> bool = "kj_ctl_trusts"
     fn ctl_subscribe(req_id: u32) = "kj_ctl_subscribe"
     fn ctl_subscribers() -> u32 = "kj_ctl_subscribers"
     fn ctl_emit(data: [u8]) = "kj_ctl_emit"

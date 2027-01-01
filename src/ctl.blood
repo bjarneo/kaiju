@@ -103,6 +103,8 @@ pub struct CtlPane {
     pub shader_override: bool = false
     /// A program controls the pane, and the pane has the label `REMOTE`.
     pub remote: bool = false
+    /// The pane of the program that opened this pane, or 0 for a pane of the user.
+    pub owner: u64 = 0
 }
 
 @derive(std.Json)
@@ -135,6 +137,8 @@ pub struct CtlStatus {
     pub tabs: u64 = 0
     pub panes: u64 = 0
     pub title: str = ""
+    /// `own` when the caller controls only its own pane and the panes that it opened.
+    pub remote_control: str = "all"
 }
 
 @derive(std.Json)
@@ -319,16 +323,78 @@ pub fn parse_pid_stat(text: str) -> Option<(i32, i32)> {
     .Some((std.num.parse_i32(parts[1]) ?? return .None, std.num.parse_i32(parts[3]) ?? return .None))
 }
 
-/// The pane that a process runs in, or 0. An agent can start its programs in a new session, so the parents count too.
-priv fn App.pane_of_process(a: App, pid: i32) -> u64 needs { std.sys.Fs } {
+/// The caller is a program that the window started, such as the hook of a plugin, and not a program in a pane.
+const OF_WINDOW: u64 = std.u64.MAX
+
+/// The pane that a process runs in, `OF_WINDOW`, or 0. An agent can start its programs in a new session, so the parents count too.
+priv fn App.pane_of_process(a: App, pid: i32) -> u64 needs { Host, std.sys.Fs } {
     let now = pid
     for _ in 0..64 {
         if now <= 1 { return 0 }
         let .Some((parent, session)) = parse_pid_stat(read_file("/proc/$now/stat") ?? "") else { return 0 }
         for p in a.panes { if p.child > 0 && (p.child == session || p.child == now) { return p.id } }
+        if Sys.ctl_trusts(session) { return OF_WINDOW }
         now = parent
     }
     0
+}
+
+// ---- The limit `remote-control = own` ----
+
+/// These commands work for each program. They do not read or change a pane of the user.
+priv const OPEN_COMMANDS: [str; 8] = ["ls", "status", "agents", "plugins", "toast", "status-item", "picker", "new-tab"]
+/// These commands work on one pane. `App.resolve_pane` looks if the program can control it.
+priv const PANE_COMMANDS: [str; 14] = ["get-text", "mark", "shot", "run", "wait", "send", "key", "split", "close", "focus", "badge", "title", "shader", "agent-state"]
+
+/// Whether the program that sent the request controls only its own panes.
+priv fn App.is_limited(a: App) -> bool { (a.cfg.remote_own || a.own_kept) && a.ctl_caller != OF_WINDOW }
+
+/// Whether the caller can control the pane `i`: its own pane, a pane that it opened, or a pane that a program in such a pane opened.
+priv fn App.controls(a: App, i: u64) -> bool {
+    if !a.is_limited() { return true }
+    let owners: Vec<(u64, u64)> = []
+    for p in a.panes { owners.push((p.id, p.owner)) }
+    is_owned(owners, a.ctl_caller, a.panes[i].id)
+}
+
+/// Whether a pane is the caller, or belongs to the caller through its owners. `owners` has each pane and its owner.
+priv fn is_owned(owners: [(u64, u64)], caller: u64, pane: u64) -> bool {
+    // The panes of the user have the owner 0 too.
+    if caller == 0 { return false }
+    let id = pane
+    for _ in 0..owners.len() {
+        if id == caller { return true }
+        let at = owners.find_index { p => p.0 == id } ?? return false
+        id = owners[at].1
+    }
+    false
+}
+
+/// Whether a request is about one pane, and not about a tab or the window.
+priv fn is_for_pane(req: CtlRequest) -> bool {
+    if !one_of(PANE_COMMANDS, req.op) { return false }
+    match req.op {
+        "shot" => !req.window
+        "title" => req.pane > 0
+        "focus" | "close" => req.tab == 0 && req.direction.is_empty()
+        "shader" => shader_scope_of(req) == .Some(.Pane)
+        _ => true
+    }
+}
+
+/// Why the caller cannot use a command for the whole window, or none.
+priv fn App.refusal(a: App, req: CtlRequest) -> Option<str> {
+    if !a.is_limited() || one_of(OPEN_COMMANDS, req.op) || options_of(req.op) is .None || is_for_pane(req) { return .None }
+    let hint = if one_of(PANE_COMMANDS, req.op) { ". Give a pane of this program with `--pane=ID`" } else { "" }
+    .Some("$OWN_IS_SET, so a program cannot use `${req.op}` for the whole window$hint")
+}
+
+priv const OWN_IS_SET: str = "`remote-control = own` is set"
+
+/// A program opened the pane `i`.
+priv fn App.opened(mut a: App, i: u64) needs { Host } {
+    if a.ctl_caller != OF_WINDOW { a.panes[i].owner = a.ctl_caller }
+    a.note_remote(i, true)
 }
 
 /// Handle one request of the process `pid`, and reply immediately on its client socket (or keep open for subscribe/picker).
@@ -336,6 +402,7 @@ pub fn App.ctl(mut a: App, req_id: u32, pid: i32, raw: [u8]) needs { Host, std.s
     a.ctl_caller = a.pane_of_process(pid)
     match decode_request(raw) {
         .Ok(req) => {
+            if a.refusal(req) is .Some(problem) { Sys.ctl_reply(req_id, ctl_err(problem)); return }
             if req.op == "subscribe" { Sys.ctl_subscribe(req_id); return }
             if req.op == "picker" {
                 if a.ctl_open_picker(req_id, req) { return }
@@ -389,7 +456,7 @@ priv fn App.ctl_later(mut a: App, req_id: u32, req: CtlRequest) -> Option<str> n
         match a.split_pane(i, dir, folder, cmd, false) { .Ok(id) => id, .Err(e) => return .Some(e) }
     }
     let Some(k) = a.index(id) else { return .Some("The system has no free PTY") }
-    a.note_remote(k, true)
+    a.opened(k)
     a.panes[k].hold = req.keep
     // The user sees the command above its output.
     a.panes[k].term.feed_str("\x1b[2m$$ $title\x1b[0m\r\n")
@@ -432,14 +499,11 @@ pub fn App.pane_fg(a: App, i: u64) -> str needs { Host } {
 }
 
 priv fn App.resolve_pane(a: App, id: u64) -> Result<u64, str> {
-    if id == 0 {
-        if a.panes.is_empty() { return .Err("No active pane") }
-        return .Ok(a.at)
-    }
-    match a.index(id) {
-        .Some(i) => .Ok(i)
-        .None => .Err("There is no pane $id")
-    }
+    if a.panes.is_empty() { return .Err("No active pane") }
+    let i = if id == 0 { a.at } else { a.index(id) ?? return .Err("There is no pane $id") }
+    if a.controls(i) { return .Ok(i) }
+    if a.ctl_caller == 0 { return .Err("$OWN_IS_SET, and this program does not run in a pane of the window. It controls no pane") }
+    .Err("$OWN_IS_SET. This program controls only its own pane and the panes that it opened, and not pane ${a.panes[i].id}")
 }
 
 pub fn App.tab_of_pane(a: App, pane_id: u64) -> u64 {
@@ -511,7 +575,8 @@ priv fn App.ctl_run(mut a: App, req: CtlRequest) -> str needs { Host, std.sys.Fs
         "title" => a.ctl_title(req),
         "toast" => { a.say(req.text); let (pid, tid) = a.ctl_active_ids(); ctl_ok(pid, tid, req.text) }
         "reload" => {
-            if a.gl_ready { a.reload() }
+            // A window that still starts does this later.
+            if a.has_loop() { a.reload() } else { a.reload_at = Sys.now() }
             let (pid, tid) = a.ctl_active_ids()
             ctl_ok(pid, tid, "reloaded")
         }
@@ -519,7 +584,11 @@ priv fn App.ctl_run(mut a: App, req: CtlRequest) -> str needs { Host, std.sys.Fs
         "badge" => a.ctl_badge(req),
         "shader-var" => a.ctl_shader_var(req),
         "session" => a.ctl_session(req),
-        "agents" => std.json.encode(CtlAgents { ok: true, agents: a.find_agents(Sys.now()) }),
+        "agents" => {
+            let agents = a.find_agents(Sys.now())
+            agents.retain { info => if a.index(info.pane) is .Some(i) { a.controls(i) } else { false } }
+            std.json.encode(CtlAgents { ok: true, agents })
+        }
         "agent-state" => a.ctl_agent_state(req),
         "broadcast" => {
             match req.value.lower() {
@@ -680,12 +749,16 @@ priv fn App.ctl_status(a: App) -> str {
         tabs: a.tabs.len()
         panes: a.panes.len()
         title
+        remote_control: if a.is_limited() { "own" } else { "all" }
     })
 }
 
 priv fn App.ctl_ls(a: App) -> str needs { Host } {
     let tabs: Vec<CtlTab> = []
     for t in 0..a.tabs.len() {
+        let shown: Vec<u64> = []
+        for id in a.tabs[t].order { if a.index(id) is .Some(i) { if a.controls(i) { shown.push(id) } } }
+        if shown.is_empty() { continue }
         let layout = if a.tabs[t].plan is .Some(p) { p.name.clone() } else { "none" }
         tabs.push(CtlTab {
             index: t + 1
@@ -694,11 +767,12 @@ priv fn App.ctl_ls(a: App) -> str needs { Host } {
             zoomed: a.tabs[t].zoom
             focus: a.tabs[t].focus
             title: a.title_of(t)
-            panes: a.tabs[t].order.clone()
+            panes: shown
         })
     }
     let panes: Vec<CtlPane> = []
     for i in 0..a.panes.len() {
+        if !a.controls(i) { continue }
         let p = a.panes[i]
         panes.push(CtlPane {
             id: p.id
@@ -716,6 +790,7 @@ priv fn App.ctl_ls(a: App) -> str needs { Host } {
             shader: a.pane_shader_name(i)
             shader_override: !p.shader_local.is_empty()
             remote: a.is_remote(i)
+            owner: p.owner
         })
     }
     let pid = if a.panes.is_empty() { 0 } else { a.panes[a.at].id }
@@ -758,7 +833,7 @@ priv fn App.ctl_new_tab(mut a: App, req: CtlRequest) -> str needs { Host } {
     let folder = if req.cwd.is_empty() { a.pane_cwd(from) } else { expand(a.paths, req.cwd) }
     match a.open_tab_in(folder, [], req.layout, req.title, req.cmd, !req.no_focus) {
         .Ok((tab_idx, pane_id)) => {
-            for id in a.tabs[tab_idx - 1].order.clone() { if a.index(id) is .Some(i) { a.note_remote(i, true) } }
+            for id in a.tabs[tab_idx - 1].order.clone() { if a.index(id) is .Some(i) { a.opened(i) } }
             ctl_ok(pane_id, tab_idx, "$pane_id")
         }
         .Err(msg) => ctl_err(msg)
@@ -774,7 +849,7 @@ priv fn App.ctl_split(mut a: App, req: CtlRequest) -> str needs { Host } {
     let folder = if req.cwd.is_empty() { a.pane_cwd(i) } else { expand(a.paths, req.cwd) }
     match a.split_pane(i, dir, folder, req.cmd, !req.no_focus) {
         .Ok(pane_id) => {
-            if a.index(pane_id) is .Some(new) { a.note_remote(new, true) }
+            if a.index(pane_id) is .Some(new) { a.opened(new) }
             ctl_ok(pane_id, a.tab_of_pane(pane_id), "$pane_id")
         }
         .Err(msg) => ctl_err(msg)
@@ -872,17 +947,14 @@ priv fn App.ctl_key(mut a: App, req: CtlRequest) -> str needs { Host } {
 
 priv fn no_key(name: str) -> str { "There is no key `$name`. Use a character, or a name such as `enter`, `up`, `f5` or `ctrl+c`" }
 
+/// What the command `shader` changes, or none for a scope that does not exist.
+priv fn shader_scope_of(req: CtlRequest) -> Option<ShaderScope> {
+    if !req.scope.is_empty() { return parse_shader_scope(req.scope) }
+    .Some(if req.all { ShaderScope.All } else if req.pane > 0 { ShaderScope.Pane } else { ShaderScope.Window })
+}
+
 priv fn App.ctl_shader(mut a: App, req: CtlRequest) -> str needs { Host, std.sys.Fs } {
-    let scope: ShaderScope = if !req.scope.is_empty() {
-        let .Some(sc) = parse_shader_scope(req.scope) else { return ctl_err("Invalid shader scope `${req.scope}`. Use `pane`, `window`, or `all`") }
-        sc
-    } else if req.all {
-        ShaderScope.All
-    } else if req.pane > 0 {
-        ShaderScope.Pane
-    } else {
-        ShaderScope.Window
-    }
+    let .Some(scope) = shader_scope_of(req) else { return ctl_err("Invalid shader scope `${req.scope}`. Use `pane`, `window`, or `all`") }
     let pane_idx: u64 = if scope == .Pane {
         match a.resolve_pane(req.pane) { .Ok(i) => i, .Err(e) => return ctl_err(e) }
     } else if !a.panes.is_empty() { a.at } else { 0 }
@@ -1018,9 +1090,13 @@ priv fn ctl_rpc(socket: str, req_json: str, limit: u32) -> Result<str, str> need
     let n = Sys.ctl_call(socket, req_json, limit)
     if n == -1 { return .Err("Cannot connect to Kaiju socket `$socket`") }
     if n <= 0 { return .Err("The window closed, or it did not answer") }
-    let buf: Vec<u8> = Vec.filled(n.to_u64(), 0u8)
-    if n > 0 { Sys.ctl_take(mut buf) }
-    .Ok(std.text.from_utf8_lossy(buf))
+    .Ok(take_answer(n.to_u64()))
+}
+
+priv fn take_answer(n: u64) -> str needs { Sys } {
+    let buf: Vec<u8> = Vec.filled(n, 0u8)
+    Sys.ctl_take(mut buf)
+    std.text.from_utf8_lossy(buf)
 }
 
 /// Discover all live Kaiju window sockets under `$XDG_RUNTIME_DIR/kaiju/`.
@@ -1304,6 +1380,10 @@ pub fn ctl_command_with_code(args: [str], initial_socket: str, mut code: u8) -> 
     if op == "subscribe" {
         let sock = resolve_socket(socket)?
         let rc = Sys.ctl_stream(sock, "{\"op\":\"subscribe\"}")
+        if rc > 0 {
+            let resp = take_answer(rc.to_u64())
+            return if as_json { .Err(resp) } else { format_human(op, resp) }
+        }
         return if rc == 0 { .Ok("") } else { .Err("Cannot connect to Kaiju socket `$sock`") }
     }
 
@@ -1575,6 +1655,29 @@ priv fn has_line_with(text: str, start: str) -> bool {
 
 priv fn done_of(op: str, done: CtlDone) -> (str, str, u8) {
     match read_done(op, 60.0, std.json.encode(done)) { .Ok(shown) => shown, .Err(e) => (e, "", 255u8) }
+}
+
+test "remote-control = own: the panes of a program" {
+    // The panes 1 and 2 belong to the user. The program in 2 opened 4, and the program in 4 opened 5.
+    let owners: [(u64, u64); 5] = [(1, 0), (2, 0), (4, 2), (5, 4), (6, 6)]
+    for (caller, pane) in [(2u64, 2u64), (2u64, 4u64), (2u64, 5u64), (4u64, 5u64), (1u64, 1u64)] { assert is_owned(owners, caller, pane) }
+    for (caller, pane) in [(2u64, 1u64), (1u64, 2u64), (4u64, 2u64), (5u64, 4u64), (1u64, 5u64), (1u64, 6u64), (1u64, 9u64)] { assert !is_owned(owners, caller, pane) }
+    // A program outside the panes has the number 0.
+    for (pane, _) in owners { assert !is_owned(owners, 0, pane) }
+}
+
+test "remote-control = own: the commands for one pane" {
+    for (op, _) in COMMANDS {
+        let for_one = is_for_pane(CtlRequest { op: op.clone(), pane: 2, cmd: [], items: [] })
+        assert for_one == one_of(PANE_COMMANDS, op)
+        assert !(for_one && one_of(OPEN_COMMANDS, op))
+    }
+    assert !is_for_pane(CtlRequest { op: "shot", pane: 2, window: true, cmd: [], items: [] })
+    assert !is_for_pane(CtlRequest { op: "title", cmd: [], items: [] })
+    assert !is_for_pane(CtlRequest { op: "close", tab: 1, cmd: [], items: [] })
+    assert !is_for_pane(CtlRequest { op: "focus", direction: "left", cmd: [], items: [] })
+    assert !is_for_pane(CtlRequest { op: "shader", pane: 2, all: true, cmd: [], items: [] })
+    assert !is_for_pane(CtlRequest { op: "shader", pane: 2, scope: "window", cmd: [], items: [] })
 }
 
 test "ctl run and wait: times, messages and exit codes" {

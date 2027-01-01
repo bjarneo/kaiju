@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -232,6 +233,29 @@ bool kj_ctl_start(const uint8_t *path, size_t path_len, uint8_t *out, size_t roo
     return true;
 }
 
+// The sessions of the programs that belong to the window, such as the hooks of a plugin.
+#define MAX_SESSIONS 256
+static pid_t sessions[MAX_SESSIONS];
+static size_t next_session;
+
+// The program that the window started last belongs to the window. Its session replaces one without programs, or else the oldest one.
+void kj_ctl_trust(void) {
+    pid_t sid = kj_last_session();
+    if (sid <= 0) return;
+    size_t at = next_session;
+    for (size_t i = 0; i < MAX_SESSIONS; i++) {
+        size_t k = (next_session + i) % MAX_SESSIONS;
+        if (sessions[k] == 0 || (kill(-sessions[k], 0) < 0 && errno == ESRCH)) { at = k; break; }
+    }
+    sessions[at] = sid;
+    next_session = (at + 1) % MAX_SESSIONS;
+}
+
+bool kj_ctl_trusts(int32_t sid) {
+    for (size_t i = 0; i < MAX_SESSIONS; i++) if (sid > 0 && sessions[i] == sid) return true;
+    return false;
+}
+
 // The client of a request that waits for its answer went away.
 static void on_held_gone(int fd, void *data) {
     (void)fd;
@@ -328,6 +352,7 @@ void kj_ctl_emit(const uint8_t *data, size_t len) {
 }
 
 // Client side: subscribe and stream newline-delimited JSON events to stdout until closed.
+// The result is 0 at the end, -1 when there is no window, or the length of the answer of a window that refuses.
 int32_t kj_ctl_stream(const uint8_t *path, size_t path_len, const uint8_t *req, size_t req_len) {
     struct sockaddr_un addr = {0};
     addr.sun_family = AF_UNIX;
@@ -357,9 +382,21 @@ int32_t kj_ctl_stream(const uint8_t *path, size_t path_len, const uint8_t *req, 
         return -1;
     }
     char buf[4096];
+    bool first = true;
     while (true) {
         ssize_t n = read(fd, buf, sizeof buf);
         if (n > 0) {
+            static const char no[] = "{\"ok\":false";
+            if (first && (size_t)n >= sizeof no && memcmp(buf, no, sizeof no - 1) == 0) {
+                while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) n--;
+                free(call_resp);
+                call_resp = malloc((size_t)n + 1);
+                if (call_resp) { memcpy(call_resp, buf, (size_t)n); call_resp[n] = 0; }
+                call_resp_len = call_resp ? (size_t)n : 0;
+                close(fd);
+                return call_resp ? (int32_t)n : -1;
+            }
+            first = false;
             size_t off = 0;
             while (off < (size_t)n) {
                 ssize_t w = write(STDOUT_FILENO, buf + off, (size_t)n - off);

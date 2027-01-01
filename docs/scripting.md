@@ -121,7 +121,7 @@ The JSON has the cause in `reason`: `exit`, `text`, `idle`, `agent`, `ended` or 
 | `kaiju ctl agents` | List the coding agents and their states |
 | `kaiju ctl plugins` | List the plugins |
 
-In the JSON of `ls`, `program` is the first program of the pane, such as the shell. `foreground` is the program that the shell started. It is empty while the shell waits for a command. `remote` is true while the pane has the label `REMOTE`.
+In the JSON of `ls`, `program` is the first program of the pane, such as the shell. `foreground` is the program that the shell started. It is empty while the shell waits for a command. `remote` is true while the pane has the label `REMOTE`. `owner` is the pane of the program that opened the pane, or 0 for a pane of the user.
 
 ### Read only the new text
 
@@ -224,6 +224,29 @@ A pane that a program controls shows the label `REMOTE` in its corner, as a pane
 - The label starts when a program outside the pane uses `send` or `key` on it, or opens the pane with `split`, `new-tab` or `run`.
 - The label ends when you type in the pane, or 60 seconds after the last command for the pane. `get-text`, `mark` and `wait` keep the label, but they do not start it.
 - To hide the label, set `remote-control-label = false` in the [settings](settings.md#remote-control).
+
+### Limit a program to its own panes
+
+A program in a pane can read and control all panes of its window. To limit each program to its own pane and the panes that it opened, add this line to your [settings](settings.md#remote-control):
+
+```ini
+remote-control = own
+```
+
+A coding agent can then open a pane, type there and read it. It cannot read, change or close your other panes.
+
+| Command | With `own` |
+|---|---|
+| `get-text`, `mark`, `shot`, `run`, `wait`, `send`, `key`, `split`, `close`, `focus`, `badge`, `title`, `shader --pane`, `agent-state` | For the panes of the program |
+| `ls`, `agents` | Show the panes of the program |
+| `new-tab`, `toast`, `picker`, `status-item`, `status`, `plugins` | No limit |
+| Each other command, and the options for a tab or the window | Refused |
+
+- The limit also applies to a command that you type in a shell. Your keys and menus have no limit.
+- Plugin packs and the commands in your settings have no limit, because you chose them.
+- A program outside the panes controls no pane. Examples are a script for a key of your desktop, and a program in `tmux`.
+- An open window follows the change from `all` to `own`. The change back to `all` works in new windows.
+- The limit prevents mistakes. It does not stop a hostile program, because this program has the rights of your user. Start a program that you do not trust in a sandbox.
 
 To tell Kaiju the state of a coding agent, run `kaiju ctl agent-state` in a hook of the agent. See [Let the agent report its state](plugins.md#let-the-agent-report-its-state).
 
@@ -352,7 +375,7 @@ kill $!
 
 - `--socket=PATH` is necessary. Only `kaiju ctl` with this path reaches the window.
 - `-W 100x30` sets the columns and the rows. The default is `80x24`.
-- Kaiju reads your settings file. To use the default settings, add `--config=/dev/null`.
+- Kaiju reads your settings file at the start. After a change, run `kaiju ctl reload`. To use the default settings, add `--config=/dev/null`.
 - The window closes when its last program ends, and the exit code is the code of this program. To keep the last screen, add `--hold`.
 - `SIGTERM` and `SIGINT` end the programs and remove the socket. The exit code is then 0.
 - Only `shot` uses the graphics driver. On a computer without a graphics card, it needs the software driver of Mesa. A larger font, such as `--font-size=18`, gives a larger picture.

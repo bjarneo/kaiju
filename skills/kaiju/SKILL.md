@@ -90,7 +90,7 @@ kaiju ctl shot --window window.png        # the window as the user sees it
 - A full-screen program, such as an editor, always gives its screen. For a program that draws its text again, read the screen.
 - `--last-command` needs a shell that sends `OSC 133`. If the command fails for this reason, use a mark.
 
-`program` is the first program of the pane, such as the shell. `foreground` is the program that the shell started. It is empty while the shell waits for a command. `remote` is true while a program controls the pane.
+`program` is the first program of the pane, such as the shell. `foreground` is the program that the shell started. It is empty while the shell waits for a command. `remote` is true while a program controls the pane. `owner` is the pane of the program that opened the pane, or 0 for a pane of the user.
 
 ## Tabs and panes
 
@@ -292,6 +292,7 @@ printf '{"op":"split","direction":"right"}\n' | socat - UNIX-CONNECT:"$KAIJU_SOC
 
 ## Rules
 
+- If an error says that `remote-control = own` is set, you control only your own pane and the panes that you opened. Do not change this setting, and do not go around it. Ask the user when you need another pane.
 - Change one window with `kaiju ctl`. Change the settings file only when the user asks for a permanent change.
 - Do not close a tab or a pane that you did not open.
 - If `remote` is false less than 60 seconds after your last command for the pane, the user typed there. Ask the user before you send more keys to it.

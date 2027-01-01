@@ -756,7 +756,7 @@ pub fn App.plugins_sync(mut a: App) needs { Host, std.sys.Fs } {
         if !p.exec.is_empty() && !a.socket.is_empty() && !a.plugins.started_daemons.contains(p.name) {
             a.plugins.started_daemons.push(p.name.clone())
             let argv = pack_plugin_exec(a.socket, p.name, p.dir, p.exec)
-            if !argv.is_empty() { let _ = Sys.launch(argv.view_of(), p.dir) }
+            if !argv.is_empty() && Sys.launch(argv.view_of(), p.dir) { Sys.ctl_trust() }
         }
     }
 }
@@ -774,7 +774,7 @@ pub fn App.emit_event(a: App, name: str, pane_id: u64, tab_idx: u64, value: str,
             for (ev, cmd) in p.hooks {
                 if ev == name || ev == "*" {
                     let argv = pack_plugin_exec(a.socket, p.name, p.dir, cmd)
-                    if !argv.is_empty() { let _ = Sys.pipe_cmd(argv.view_of(), p.dir, "$payload\n") }
+                    if !argv.is_empty() && Sys.pipe_cmd(argv.view_of(), p.dir, "$payload\n") { Sys.ctl_trust() }
                 }
             }
         }
@@ -788,7 +788,7 @@ pub fn App.run_plugin_command(mut a: App, pack: str, cmd_name: str) needs { Host
         for (k, cmd) in p.commands {
             if k == cmd_name {
                 let argv = pack_plugin_exec(a.socket, p.name, p.dir, cmd)
-                if !argv.is_empty() { let _ = Sys.launch(argv.view_of(), a.folder()) }
+                if !argv.is_empty() && Sys.launch(argv.view_of(), a.folder()) { Sys.ctl_trust() }
                 a.say("$pack:$cmd_name")
                 return
             }

@@ -26,7 +26,7 @@ Click the picture to see the film with sound.
 - **Sessions.** Save your tabs, folders and layouts, and open them again later.
 - **Broadcast.** Type in all panes at the same time.
 - **Safe production.** The window changes when you work on a production server, as root or over SSH.
-- **Coding agents.** See which agent works and which agent waits for you, and go to it with one key.
+- **Coding agents.** See which agent works and which agent waits for you, and go to it with one key. You can limit an agent to the panes that it opened.
 - **Reactive shaders.** The shader reacts to the load of your computer and to your typing.
 - **Plugin packs.** Put shaders, layouts, themes, commands and scripts in one folder.
 - **Scripts.** `kaiju ctl` opens panes, runs commands, sends keys, reads text, makes pictures and prints events. A pane shows the label `REMOTE` while a program controls it. `kaiju --headless` runs without a screen, for CI and for tests of terminal programs.

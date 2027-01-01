@@ -47,6 +47,7 @@ int kj_pty_read_fd(int32_t fd);
 bool kj_pty_has_data(int32_t fd);
 const char *kj_ctl_path(void);
 void kj_ctl_stop(void);
+int32_t kj_last_session(void);
 void kj_server_stop(void);
 void kj_gl_clear_cache(void);
 void kj_reap_notifies(void);

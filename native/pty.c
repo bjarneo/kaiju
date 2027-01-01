@@ -684,6 +684,10 @@ size_t kj_folder(int32_t fd, int32_t child, uint8_t *to, size_t room) {
     return n > 0 ? n : 0;
 }
 
+// The session of the last program that started outside a pane.
+static pid_t last_session;
+int32_t kj_last_session(void) { return last_session; }
+
 bool kj_launch(const uint8_t *args, size_t len, const uint8_t *cwd, size_t cwd_len) {
     char *copy = malloc(len + 1), *dir = strndup((const char *)cwd, cwd_len);
     if (!copy || !dir) { free(copy); free(dir); return false; }
@@ -715,6 +719,7 @@ bool kj_launch(const uint8_t *args, size_t len, const uint8_t *cwd, size_t cwd_l
         _exit(127);
     }
     if (pid > 0) while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+    last_session = pid;
     env_free(&env); free(argv); free(copy); free(dir);
     return pid > 0;
 }
@@ -768,6 +773,7 @@ bool kj_pipe_cmd(const uint8_t *args, size_t len, const uint8_t *cwd, size_t cwd
         _exit(0);
     }
     if (pid > 0) while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+    last_session = pid;
     env_free(&env); free(argv); free(copy); free(dir);
     return pid > 0;
 }

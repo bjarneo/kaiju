@@ -50,6 +50,8 @@ pub struct Pane {
     pub status: i32 = -1
     /// The pane stays open when its program ends.
     pub hold: bool = false
+    /// The pane of the program that opened this pane with `kaiju ctl`, or 0 for a pane of the user.
+    pub owner: u64 = 0
     /// The pane is in the window now.
     pub shown: bool = false
     /// The pane with the highest number had the keyboard last.
@@ -132,8 +134,10 @@ pub struct App {
     pub color_dark: bool = true
     pub paths: Paths
     pub hostname: str = ""
-    /// The pane of the program that sent the remote command, or 0 when the program is not in a pane.
+    /// The pane of the program that sent the remote command, `OF_WINDOW`, or 0 when the program is not in a pane.
     pub ctl_caller: u64 = 0
+    /// The window had `remote-control = own`, and it keeps this limit.
+    pub own_kept: bool = false
     pub r: Renderer
     /// The programs of all tabs, in the order of their start.
     pub panes: Vec<Pane>
@@ -1003,6 +1007,7 @@ pub fn App.drop_pane(mut a: App, i: u64) needs { Host, std.sys.Fs } {
     Sys.hangup(a.panes[i].child)
     Sys.close_pty(a.panes[i].pty)
     let gone = a.panes.remove(i) ?? return
+    for p in 0..a.panes.len() { if a.panes[p].owner == id { a.panes[p].owner = gone.owner } }
     a.r.free_pictures(gone.term)
     a.r.free_pane_targets(id)
     let t = a.tabs.find_index { tab => tab.order.contains(id) } ?? return
@@ -1237,7 +1242,7 @@ priv fn App.paste(mut a: App, text: [u8]) needs { Host } {
 priv fn App.pipe_text(mut a: App, cmd: str, text: str) needs { Host } {
     let argv = pack_argv(split_argv(cmd))
     if argv.is_empty() { a.say("Empty pipe command"); return }
-    if !Sys.pipe_cmd(argv.view_of(), a.folder(), text) { a.say("Failed to run pipe command") }
+    if Sys.pipe_cmd(argv.view_of(), a.folder(), text) { Sys.ctl_trust() } else { a.say("Failed to run pipe command") }
 }
 
 priv fn dropped_path_host(uri: str, local_host: str) -> str {
@@ -3402,7 +3407,8 @@ pub fn App.reload(mut a: App) needs { Host, std.sys.Fs } {
     let name = a.window_shader_name()
     let same = a.r.look < a.r.looks.len() && a.r.looks[a.r.look].name == name
     let changed = !same || a.r.looks[a.r.look].code != prev_code || a.r.looks[a.r.look].fps != prev_fps
-    if changed || old.trail != a.cfg.trail { if !a.use_shader(name) { if a.r.look >= a.r.looks.len() { let _ = a.use_shader("none") } } }
+    // A window without a screen starts the graphics driver later, and then uses these settings.
+    if a.gl_ready && (changed || old.trail != a.cfg.trail) { if !a.use_shader(name) { if a.r.look >= a.r.looks.len() { let _ = a.use_shader("none") } } }
     if a.has_pane_shader_overrides() { a.dirty = true }
     Sys.watch("${a.paths.config_dir}/shaders")
     Sys.watch("${a.paths.config_dir}/layouts")
@@ -3411,11 +3417,13 @@ pub fn App.reload(mut a: App) needs { Host, std.sys.Fs } {
     a.sync_update_cache()
     if a.cfg.opacity != old.opacity { a.see_through = false }
     let background = a.cfg.background.clone()
-    a.use_background(background)
+    if a.gl_ready { a.use_background(background) }
     let fresh_fonts = a.reload_fonts
     a.reload_fonts = false
     if fresh_fonts || font_config_changed(old, a.cfg) { a.new_font(fresh_fonts) } else { a.arrange() }
     a.show_opacity()
+    // A program can write the settings file, so an open window keeps the limit.
+    if old.remote_own && !a.cfg.remote_own { a.own_kept = true; a.say("remote-control = all works in new windows") }
     if !a.cfg.problems.is_empty() { a.say(a.cfg.problems[0]) }
 }
 
@@ -3561,7 +3569,7 @@ priv fn App.answer(mut a: App, i: u64) needs { Host } {
                     a.spawn_notification(i, NotifyReq { title: a.title_of(a.tab), body: "Bell", occasion: if a.cfg.notify_inhibit_focused { 1 } else { 0 }, buttons: [] })
                 }
                 if !a.cfg.bell_command.is_empty() && (!a.focus || a.cfg.bell_command_focused) {
-                    let _ = Sys.launch(pack_argv(split_argv(a.cfg.bell_command)).view_of(), a.folder())
+                    if Sys.launch(pack_argv(split_argv(a.cfg.bell_command)).view_of(), a.folder()) { Sys.ctl_trust() }
                 }
                 a.emit_event("bell", pid, tab_idx, a.panes[i].term.title, 0, 0)
             }
@@ -3868,7 +3876,7 @@ priv fn App.init_update_check(mut a: App) needs { Host, std.sys.Fs } {
 }
 
 /// Whether the timers of the window run. They start with the graphics driver, and a window without a screen does not wait for it.
-priv fn App.has_loop(a: App) -> bool { a.gl_ready || a.start.headless }
+pub fn App.has_loop(a: App) -> bool { a.gl_ready || a.start.headless }
 
 pub fn App.tick(mut a: App, now: f64) needs { Host, std.sys.Fs } {
     if !a.has_loop() || a.quit || a.panes.is_empty() { return }
