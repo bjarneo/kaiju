@@ -1226,23 +1226,21 @@ vec4 look(vec2 at) {
 }
 "
 
-priv fn copy_dir_recursive(src: str, dst: str) -> bool needs { std.sys.Fs } {
-    try {
+/// Copy the folder of a pack without its Git history. `cp` keeps the permission to run the scripts.
+priv fn copy_pack(src: str, dst: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let ok = try {
         std.sys.Fs.make_dir_all(dst)?
-        for e in std.sys.Fs.list(src)? {
-            if e.name == ".git" { continue }
-            let sp = "$src/${e.name}"
-            let dp = "$dst/${e.name}"
-            let is_dir = try { let _ = std.sys.Fs.list(sp)?; true } catch { std.sys.IoError { .. } => false }
-            if is_dir {
-                if !copy_dir_recursive(sp, dp) { return false }
-            } else {
-                let data = std.sys.Fs.read(sp)?
-                std.sys.Fs.write(dp, data)?
-            }
-        }
-        true
+        let cmd = std.sys.command("cp")
+        std.sys.arg(mut cmd, "-R")
+        std.sys.arg(mut cmd, "--")
+        std.sys.arg(mut cmd, "$src/.")
+        std.sys.arg(mut cmd, dst)
+        let res = std.sys.Process.run_status(cmd)?
+        res.status is .Code { code: 0 }
     } catch { std.sys.IoError { .. } => false }
+    let extra = if ok { "$dst/.git" } else { dst.clone() }
+    if path_exists(extra) { let _ = remove_dir_recursive(extra) }
+    ok
 }
 
 priv fn remove_dir_recursive(dir: str) -> bool needs { std.sys.Fs } {
@@ -1347,7 +1345,7 @@ pub fn plugin_command(paths: Paths, cfg: Config, words: [str]) -> Result<str, st
             try { std.sys.Fs.make_dir_all("${paths.config_dir}/plugins")? } catch { std.sys.IoError { .. } => return .Err("Cannot create plugins directory") }
             let expanded_src = expand(paths, src)
             if path_exists(expanded_src) {
-                if !copy_dir_recursive(expanded_src, dir) { return .Err("Failed to copy `$expanded_src` into `$dir`") }
+                if !copy_pack(expanded_src, dir) { return .Err("Failed to copy `$expanded_src` into `$dir`") }
             } else {
                 let url = if src.starts_with("github:") { "https://github.com/${src[7..]}" } else { src.clone() }
                 let ok = try {
