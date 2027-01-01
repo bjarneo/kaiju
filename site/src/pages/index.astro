@@ -1,31 +1,94 @@
 ---
 import { LOOKS } from 'virtual:kaiju'
 import End from '../components/End.astro'
-import Features from '../components/Features.astro'
-import Film from '../components/Film.astro'
 import Install from '../components/Install.astro'
 import Keys from '../components/Keys.astro'
+import Monster from '../components/Monster.astro'
 import Plugins from '../components/Plugins.astro'
-import Scripts from '../components/Scripts.astro'
-import Settings from '../components/Settings.astro'
-import Stage from '../components/Stage.astro'
+import Section from '../components/Section.astro'
 import Page from '../layouts/Page.astro'
-import { LAYOUTS } from '../live/panes.js'
+
+const base = import.meta.env.BASE_URL
+const repo = 'https://github.com/bjarneo/kaiju'
+const shaders = LOOKS.map(({ name }) => name).filter((name) => name !== 'none')
 ---
 
-<Page
-  title="Kaiju: a terminal written in Blood"
-  description={`Kaiju is a terminal for Linux with Wayland. It has ${LOOKS.length - 1} shaders, split panes with ${LAYOUTS.length} layouts, plugins, transparent glass, and the colors of your Omarchy theme.`}
->
-  <main>
-    <Stage />
-    <Film />
-    <Features />
-    <Plugins />
-    <Scripts />
+<Page title="Kaiju: a terminal written in Blood" description="Kaiju is a terminal for Linux only. It has shaders, split panes, plugins, and the colors of your Omarchy theme.">
+  {/* The film was a part of this page. Old links still find it. */}
+  <script slot="head" is:inline>if (location.hash === '#film') location.replace('film/')</script>
+
+  <a class="absolute -top-16 left-4 z-9 bg-sun px-4 py-2 text-paper focus:top-4" href="#install">Go to the install commands</a>
+
+  <header class="mx-auto flex w-column flex-wrap items-center justify-between gap-x-12 gap-y-8 pt-7">
+    <div class="flex-[1_1_380px]">
+      <h1 class="text-[clamp(56px,7vw,96px)] leading-[1.05]">kaiju(1)</h1>
+      <p class="mt-2.5 text-2xl leading-[1.4] text-bone">Written in <a href="https://blood-lang.org">Blood</a>.</p>
+      <p class="mt-2.5">For Linux only.</p>
+      <nav class="mt-8 flex flex-wrap items-center gap-x-7 gap-y-2" aria-label="Start">
+        <a class="button py-[9px]" href="#install">Install</a>
+        <a class="py-[9px]" href={repo}>GitHub</a>
+        <a class="py-[9px]" href={`${base}film/`}>Film</a>
+      </nav>
+    </div>
+    <div class="max-w-[680px] flex-[1_1_420px]"><Monster /></div>
+  </header>
+
+  <main class="mx-auto w-column space-y-16 pt-[clamp(48px,6vw,88px)]">
+    <div class="flex flex-wrap gap-x-20 gap-y-12">
+      <div class="flex-[1_1_460px] space-y-10">
+        <Section title="NAME">
+          <p><b>kaiju</b> - a terminal for Linux, written in Blood</p>
+        </Section>
+        <Section title="SYNOPSIS">
+          <p><b>kaiju</b> [<i>options</i>] [-e <i>program</i>]</p>
+          <p><b>kaiju shader</b> [<i>name</i>]</p>
+          <p><b>kaiju layout</b> [<i>name</i>]</p>
+          <p><b>kaiju plugin enable</b> <i>name</i></p>
+          <p><b>kaiju ctl</b> <i>command</i></p>
+        </Section>
+        <Section title="DESCRIPTION">
+          <div class="max-w-[53ch] space-y-3.5">
+            <p>Kaiju is a terminal for Wayland. It uses the 16 colors of your Omarchy theme. When the theme changes, the open windows follow.</p>
+            <p>Kaiju starts without a shader, and all plugins are off. Turn on only what you want.</p>
+            <p>Scripts and coding agents control each window with <b>kaiju ctl</b>.</p>
+          </div>
+        </Section>
+        <Section title="SHADERS">
+          <div class="max-w-[58ch] space-y-3.5">
+            <p>{shaders.join(', ')}. Shaders from Shadertoy and Ghostty also work.</p>
+            <p><a href={`${base}try/`}>Try them in your browser</a></p>
+          </div>
+        </Section>
+      </div>
+      <div class="flex-[1_1_460px] space-y-10">
+        <Keys />
+        <Plugins />
+      </div>
+    </div>
+
+    <figure class="space-y-4.5">
+      <img
+        class="h-auto w-full"
+        src={`${base}media/agents.webp`}
+        width="2000"
+        height="1125"
+        loading="lazy"
+        alt="A Kaiju window with 4 panes and a red frame like an old monitor. 3 panes show coding agents, and one agent waits for an answer."
+      />
+      <figcaption class="max-w-[78ch]">The plugin <b>agent-monitor</b> with the shader <b>kaiju</b>. One key goes to the agent that waits for you. The agents in this picture are demo programs.</figcaption>
+    </figure>
+
     <Install />
-    <Keys />
-    <Settings />
+
+    <Section title="SEE ALSO">
+      <p class="flex flex-wrap gap-x-9">
+        <a class="py-[9px]" href={`${repo}/blob/main/docs/README.md`}>Documentation</a>
+        <a class="py-[9px]" href={repo}>Source</a>
+        <a class="py-[9px]" href={`${repo}/issues`}>Issues</a>
+        <a class="py-[9px]" href="https://github.com/bjarneo/omarchy-kaiju-theme">Theme for Omarchy</a>
+      </p>
+    </Section>
   </main>
-  <End />
+
+  <End name="kaiju(1)" />
 </Page>

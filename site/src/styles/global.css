@@ -1,40 +1,44 @@
 @import "tailwindcss";
 
+/* The pages use Plex. The terminal on the page `try` uses the other two. */
+@font-face { font-family: "IBM Plex Mono"; src: url(../assets/fonts/plex-400.woff2) format("woff2"); font-weight: 400; font-display: swap }
+@font-face { font-family: "IBM Plex Mono"; src: url(../assets/fonts/plex-700.woff2) format("woff2"); font-weight: 700; font-display: swap }
+@font-face { font-family: "IBM Plex Mono"; src: url(../assets/fonts/plex-400-italic.woff2) format("woff2"); font-weight: 400; font-style: italic; font-display: swap }
 @font-face { font-family: "Kaiju Mono"; src: url(../assets/fonts/mono-400.woff2) format("woff2"); font-weight: 400; font-display: swap }
 @font-face { font-family: "Kaiju Mono"; src: url(../assets/fonts/mono-700.woff2) format("woff2"); font-weight: 700; font-display: swap }
 @font-face { font-family: "Kaiju Sans"; src: url(../assets/fonts/sans-400.woff2) format("woff2"); font-weight: 400; font-display: swap }
 @font-face { font-family: "Kaiju Sans"; src: url(../assets/fonts/sans-700.woff2) format("woff2"); font-weight: 700; font-display: swap }
-@font-face { font-family: "Kaiju Serif"; src: url(../assets/fonts/serif-900.woff2) format("woff2"); font-weight: 900; font-display: swap }
 
-/* The colors come from the theme of the terminal, and from the paint of the picture. There are no other colors. */
+/* The colors come from the monster. Only the terminal on the page `try` has its own colors. */
 @theme {
   --color-*: initial;
-  --color-paper: #191917;
+  --color-paper: #120304;
   --color-ink: #121111;
-  --color-bone: #fff4ea;
-  --color-ash: #ddd6ca;
-  --color-smoke: #a9a198;
-  --color-sun: #b1241b;
-  --color-ember: #e5484d;
+  --color-bone: #fff1ee;
+  --color-ash: #e9bdb7;
+  --color-smoke: #b98a84;
+  --color-sun: #ff3b3f;
+  --color-ember: #ff5a57;
 
   --font-*: initial;
-  --font-mono: "Kaiju Mono", "Kaiju Sans", ui-monospace, monospace;
-  --font-serif: "Kaiju Serif", serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, monospace;
   --default-font-family: var(--font-mono);
 
-  --spacing-side: clamp(1.25rem, 5vw, 5.5rem);
+  --spacing-side: clamp(20px, 5vw, 64px);
 }
 
-/* The shape of the window decides the place of the painting, because many people tile their windows.
-   In a tall window, the painting is below the title. On a phone, it also fills the width. */
-@custom-variant tall (@media (max-aspect-ratio: 6/5));
-@custom-variant phone (@media (max-aspect-ratio: 2/3));
+/* All parts of a page share this column, so they have the same left edge. */
+@utility w-column { width: min(100% - 2 * var(--spacing-side), 72rem) }
 
-/* All sections share this column, so they have the same left edge. */
-@utility w-column { width: min(100% - 2 * var(--spacing-side), 81rem) }
+/* The text below a heading moves to the right, as in a manual page. On a phone it uses the full width. */
+@utility pl-manual { padding-left: clamp(0px, 4vw, 5ch) }
 
 /* The terminal and its commands fit into one screen. */
-@utility w-window { width: min(100%, max(40rem, (100svh - 15rem) * 104 / 66)) }
+@utility w-window { width: min(100%, max(40rem, (100svh - 22rem) * 104 / 66)) }
+
+@utility button {
+  @apply bg-sun px-[22px] font-bold text-paper no-underline transition-colors hover:bg-bone hover:text-paper;
+}
 
 @utility slider {
   appearance: none;
@@ -47,13 +51,15 @@
 }
 
 @layer base {
-  html { color-scheme: dark; scroll-behavior: smooth; scrollbar-color: #5b5250 var(--color-paper) }
-  body { @apply overflow-x-clip bg-paper leading-[1.7] text-ash caret-bone }
-  h2 { @apply text-3xl leading-tight font-bold tracking-[-.01em] text-balance text-bone md:text-4xl }
-  a { @apply text-bone underline decoration-bone/30 decoration-1 underline-offset-[.3em] transition-colors hover:decoration-bone }
+  html { color-scheme: dark; scroll-behavior: smooth; scrollbar-color: #6b3532 var(--color-paper) }
+  body { @apply overflow-x-clip bg-paper text-[17px] leading-[1.6] text-ash caret-bone }
+  h1 { @apply font-bold tracking-[-.04em] text-bone }
+  h2 { @apply mb-1.5 font-bold text-ember }
+  b { @apply font-bold text-bone }
+  a { @apply text-bone underline decoration-sun underline-offset-[.3em] transition-colors hover:text-[#ff6a66] }
   button:not(:disabled) { cursor: pointer }
   code { font-variant-ligatures: none }
-  ::selection { background: #3a2a2b; color: var(--color-bone) }
+  ::selection { background: var(--color-sun); color: var(--color-paper) }
   :focus-visible { outline: 2px solid var(--color-bone); outline-offset: 4px }
   @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto } }
 }

@@ -285,7 +285,7 @@ const TEXT = {
     }
   },
 }
-export const PROGRAMS = ['king', 'code', 'rain', 'torus', 'eye', 'ridge', 'fire', 'waves', 'radar', 'bars']
+export const PROGRAMS = ['code', 'rain', 'torus', 'eye', 'ridge', 'fire', 'waves', 'radar', 'bars', 'king']
 
 // ---- Panes ----
 

@@ -49,7 +49,15 @@ build/kaiju --config=/dev/null --shader=neon --shot=neon.png --shot-size=720x450
 
 ## The web page
 
-The page at https://bjarneo.github.io/kaiju/ runs the shaders of the terminal in WebGL 2. It uses Astro and Tailwind CSS. The build reads the shaders, the version and the help text from `src/`.
+The site uses Astro and Tailwind CSS. The build reads the shaders, the version and the help text from `src/`.
+
+| Page | Content |
+|---|---|
+| https://bjarneo.github.io/kaiju/ | The manual page with the monster |
+| https://bjarneo.github.io/kaiju/try/ | The live terminal. It runs the shaders of Kaiju in WebGL 2 |
+| https://bjarneo.github.io/kaiju/film/ | The film |
+
+The monster is in 3 places: the shader `monster` in `src/shaders.blood`, `site/src/live/monster.js`, and the icon `assets/org.omarchy.kaiju.svg`. The favicon `site/public/favicon.svg` is a copy of the icon.
 
 You need Node.js 22.23.4 or newer.
 
@@ -61,7 +69,7 @@ npm run dev
 
 Then open `http://localhost:4321/kaiju/`.
 
-After a push to `main`, the workflow `.github/workflows/site.yml` builds the page and publishes it.
+After a push to `main`, the workflow `.github/workflows/site.yml` builds the site and publishes it.
 
 ## Release
 

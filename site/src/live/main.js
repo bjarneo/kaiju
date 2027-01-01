@@ -6,7 +6,7 @@ import { LAYOUTS, PROGRAMS, tree, divide, split, remove, move_gap, even_gap, mak
 const $ = (q) => document.querySelector(q)
 const $$ = (q) => [...document.querySelectorAll(q)]
 const still = matchMedia('(prefers-reduced-motion: reduce)')
-const NONE = LOOKS.length - 1
+const NONE = LOOKS.length - 1, MONSTER = LOOKS.findIndex(({ name }) => name === 'monster')
 const BASE = import.meta.env.BASE_URL
 const TOUR = 15                        // seconds for each shader
 const PACE = 0.7                       // the speed of the animations in the panes
@@ -204,11 +204,10 @@ function switch_look() {
 
 // ---- The tour ----
 
-// The panes and the music player come in turn. The tour changes one thing at a time, and it waits at least 5 seconds between two changes.
-// It opens two panes first. After that, each turn of the panes shows one more layout: the seconds, the layout and the number of panes.
-const FIRST = [[5, 'right'], [10, 'down']]
-const LATER = [[5, 'grid', 4], [5, 'focus', 3], [5, 'golden', 4], [5, 'main-right', 3]]
-let moves = FIRST, turn = 0
+// The shell is first. Then the panes and the music player come in turn. The tour changes one thing at a time, and it waits at least 5 seconds between two changes.
+// Each turn of the panes shows one more layout: the seconds, the layout and the number of panes.
+const MOVES = [[5, 'grid', 4], [5, 'focus', 3], [5, 'golden', 4], [5, 'main-right', 3]]
+let moves = [], turn = 0
 
 function stop_tour() { touring = false }
 /** The tour also shows the glass: the hologram is transparent, and the rain falls in front of a city. */
@@ -216,18 +215,16 @@ function tour_to(i) {
   const { name } = LOOKS[i]
   set_opacity(name === 'hologram' ? 0.6 : 1)
   set_picture(name === 'rain' ? 'film' : 'none').catch(() => {})
-  if (i % 2) go(1); else { go(0); moves = [LATER[turn++ % LATER.length]]; fetch_reel(recording(LOOKS[i + 1].name)).catch(() => {}) }
+  if (i % 2) go(1); else { go(0); moves = [MOVES[turn++ % MOVES.length]]; fetch_reel(recording(LOOKS[i + 1].name)).catch(() => {}) }
   show(i)
 }
 function step_tour() {
   const t = clock - opened_look
   if (t > TOUR) { if (wanted === term.look) tour_to((term.look + 1) % NONE); return }
   if (!on(desk) || !moves.length || t < moves[0][0]) return
-  const [[, what, count], ...rest] = moves
-  moves = rest
-  if (!count) return open_pane(what)
+  const [, name, count] = moves.shift()
   use_count(count)
-  use_layout(LAYOUTS.find((l) => l.name === what))
+  use_layout(LAYOUTS.find((l) => l.name === name))
 }
 /** Open or close panes until there are `n`. A small window shows 4 at most. */
 function use_count(n) {
@@ -417,22 +414,22 @@ function frame(now) {
   if (slow > 24 && quality > 0.5) { quality *= 0.7; slow = 0; open_screens() }
 }
 
-/** The window opens without a shader. The tube starts when the window is on the screen, as in the film. */
+/** The window opens without a shader. The monster comes when the window is on the screen. */
 function wake() {
   if (awake) return
   awake = true
   opened_look = clock
-  if (wanted === NONE) show(0)
+  if (wanted === NONE) show(MONSTER)
 }
 
 async function main() {
   term = new Terminal(canvas)
   const fonts = [400, 700].flatMap((w) => [document.fonts.load(`${w} 16px "Kaiju Mono"`), document.fonts.load(`${w} 16px "Kaiju Sans"`, '一ｱ')])
   await Promise.race([Promise.all(fonts), new Promise((done) => setTimeout(done, 2500))])
-  term.look_program(NONE); term.look_program(0)
+  term.look_program(NONE); term.look_program(MONSTER)
   await open_screens()
-  if (still.matches) { awake = true; show(0); use_count(4); use_layout(LAYOUTS.at(-1)); desk.screen.toast = '' }
-  go(0)
+  if (still.matches) { awake = true; show(MONSTER); use_count(4); use_layout(LAYOUTS.at(-1)); desk.screen.toast = '' }
+  go(programs.indexOf(shell))
   set_playing(playing)
   load_king().then(draw_panes).catch(() => {})
 
@@ -441,7 +438,7 @@ async function main() {
   new IntersectionObserver(([e]) => { if (e.isIntersecting) wake() }, { threshold: 0.45 }).observe(canvas)
   requestAnimationFrame((now) => { before = now; frame(now); live.dataset.live = 'on' })
   // Make the other shaders while the page has nothing to do.
-  let next = 1
+  let next = 0
   const idle = window.requestIdleCallback || ((f) => setTimeout(f, 200))
   const more = () => { if (next < NONE) { term.look_program(next++); idle(more) } }
   setTimeout(() => idle(more), 1200)
@@ -508,5 +505,5 @@ keys.addEventListener('keydown', (e) => {
 main().catch((e) => {
   console.warn(`The live terminal does not run: ${e.message}`)
   live.dataset.live = 'off'
-  canvas.replaceWith(Object.assign(new Image(), { src: `${BASE}media/still.webp`, alt: 'The Kaiju terminal with six panes', className: 'absolute inset-0 size-full' }))
+  canvas.replaceWith(Object.assign(new Image(), { src: `${BASE}media/still.webp`, alt: 'The Kaiju terminal with a red monster behind the text', className: 'absolute inset-0 size-full' }))
 })

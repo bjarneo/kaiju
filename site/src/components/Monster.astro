@@ -1,0 +1,15 @@
+---
+// The monster beside the title. A click on it stops the movement.
+const label = 'A square red monster with 2 horns. Its body is the word omarchy, again and again. Its eyes are a prompt and a cursor.'
+---
+
+<div class="relative aspect-square w-full">
+  <canvas class="block size-full" id="monster" role="img" aria-label={label}></canvas>
+  <button class="absolute inset-0" id="pause" type="button" aria-label="Pause the monster" aria-pressed="false"></button>
+  <noscript><img class="absolute inset-0 size-full" src={`${import.meta.env.BASE_URL}favicon.svg`} alt={label} /></noscript>
+</div>
+
+<script>
+  import { monster } from '../live/monster.js'
+  monster(document.querySelector('#monster'), document.querySelector('#pause'))
+</script>

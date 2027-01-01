@@ -2,8 +2,8 @@
 const media = `${import.meta.env.BASE_URL}media`
 ---
 
-<figure class="mx-auto mt-16 w-column scroll-mt-8 md:mt-24" id="film">
-  <h2 class="sr-only">The film</h2>
+<figure class="space-y-4.5">
+  <p class="max-w-[78ch]">If flashing light is dangerous for you, stop the film at 48 seconds. Small parts of the picture flash there for one second.</p>
   <video
     class="aspect-video w-full bg-ink"
     controls
@@ -16,12 +16,8 @@ const media = `${import.meta.env.BASE_URL}media`
   >
     <source src={`${media}/film.mp4`} type="video/mp4" />
   </video>
-  <figcaption class="mt-5 grid gap-x-12 gap-y-3 text-sm text-smoke lg:grid-cols-[1fr_2fr]">
-    <p>56 seconds, with sound.</p>
-    <div class="max-w-[50rem] space-y-3 [&_code]:text-ash">
-      <p class="text-ash">If flashing light is dangerous for you, stop the film at 48 seconds. Small parts of the picture flash there for one second.</p>
-      <p>The film shows the plugins of version 0.7 with the shaders <code>blueprint</code> and <code>gameboy</code>. The agents, the server and the games in it are small demo programs.</p>
-      <p>Music: “Level 3” by <a href="https://freemusicarchive.org/music/holiznacc0/chiptunes">HoliznaCC0</a>, in the <a href="https://creativecommons.org/publicdomain/zero/1.0/">public domain</a>.</p>
-    </div>
+  <figcaption class="max-w-[78ch] space-y-3.5">
+    <p>56 seconds, with sound. The film shows the plugins of version 0.7 with the shaders <b>blueprint</b> and <b>gameboy</b>. The agents, the server and the games in it are small demo programs.</p>
+    <p>Music: “Level 3” by <a href="https://freemusicarchive.org/music/holiznacc0/chiptunes">HoliznaCC0</a>, in the <a href="https://creativecommons.org/publicdomain/zero/1.0/">public domain</a>.</p>
   </figcaption>
 </figure>

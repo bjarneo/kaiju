@@ -1,0 +1,9 @@
+---
+// The top of a page below the home page: its name, and the way back.
+const { name } = Astro.props
+---
+
+<header class="mx-auto flex w-column flex-wrap items-baseline justify-between gap-x-12 gap-y-1 pt-7">
+  <h1 class="text-[clamp(34px,4.4vw,56px)] leading-[1.15]">{name}</h1>
+  <a class="py-[9px]" href={import.meta.env.BASE_URL}>kaiju(1)</a>
+</header>

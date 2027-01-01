@@ -1,28 +1,26 @@
 ---
-import Fact from './Fact.astro'
+import { LOOKS } from 'virtual:kaiju'
+import { LAYOUTS } from '../live/panes.js'
 import Section from './Section.astro'
 
 const keys = {
-  'ctrl+shift+s': 'Choose a shader',
-  'ctrl+shift+b': 'Choose a background',
-  'ctrl+shift+o': 'Turn the transparent mode on or off',
   'ctrl+shift+t': 'Open a tab',
-  'ctrl+shift+r': 'Split to the right',
-  'ctrl+shift+d': 'Split down',
-  'ctrl+shift+l': 'Choose a layout for the panes',
-  'ctrl+shift+enter': 'Open a pane in the next place of the layout',
-  'ctrl+alt+arrows': 'Go to the pane in that direction',
-  'ctrl+shift+z': 'Show only this pane, or show all panes again',
+  'ctrl+shift+r': 'Open a pane at the right',
+  'ctrl+shift+d': 'Open a pane below',
+  'ctrl+shift+l': `Choose one of ${LAYOUTS.length} layouts`,
+  'ctrl+shift+s': `Choose one of ${LOOKS.length - 1} shaders`,
   'ctrl+shift+f': 'Search the scrollback',
-  'ctrl+shift+y': 'Show a label on each link, and open one with its label',
-  'ctrl+shift+u': 'Write a character with its Unicode number',
-  'ctrl+shift+x': 'Turn the shader of this window off or on',
   'ctrl+shift+f1': 'Show all keys',
 }
 ---
 
-<Section title="Keys">
-  <dl class="space-y-3 max-sm:space-y-5">
-    {Object.entries(keys).map(([key, text]) => <Fact name={key}>{text}</Fact>)}
-  </dl>
+<Section title="KEYS">
+  <table class="w-full text-left [&_td]:py-0.5 [&_th]:w-[46%] [&_th]:py-0.5 [&_th]:pr-3">
+    <thead>
+      <tr><th class="font-normal" scope="col">Key</th><td>Action</td></tr>
+    </thead>
+    <tbody>
+      {Object.entries(keys).map(([key, text]) => <tr><th class="font-bold text-bone" scope="row">{key}</th><td>{text}</td></tr>)}
+    </tbody>
+  </table>
 </Section>

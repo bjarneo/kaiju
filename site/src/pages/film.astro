@@ -1,0 +1,14 @@
+---
+import End from '../components/End.astro'
+import Film from '../components/Film.astro'
+import Top from '../components/Top.astro'
+import Page from '../layouts/Page.astro'
+---
+
+<Page title="The film of Kaiju" description="A film of 56 seconds: the plugins and the shaders of Kaiju, a terminal for Linux only, written in Blood." path="film/">
+  <Top name="kaiju-film(1)" />
+  <main class="mx-auto w-column pt-8">
+    <Film />
+  </main>
+  <End name="kaiju-film(1)" />
+</Page>

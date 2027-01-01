@@ -11,9 +11,9 @@ Kaiju is a fast terminal for Linux with Wayland, written in Blood. It has 20 sha
 
 **Linux only.** Kaiju needs a Wayland desktop. It does not run on macOS, Windows or X11.
 
-**[Try it in your browser](https://bjarneo.github.io/kaiju/).** The page runs the same shader code as the terminal, and you can split its panes.
+**[Try it in your browser](https://bjarneo.github.io/kaiju/try/).** The page runs the same shader code as the terminal, and you can split its panes.
 
-[![Kaiju puts a red border around a production server, becomes a blueprint with 4 agents, and then plays 9 games on a handheld screen](assets/kaiju.webp)](https://bjarneo.github.io/kaiju/#film)
+[![Kaiju puts a red border around a production server, becomes a blueprint with 4 agents, and then plays 9 games on a handheld screen](assets/kaiju.webp)](https://bjarneo.github.io/kaiju/film/)
 
 Click the picture to see the film with sound.
 
