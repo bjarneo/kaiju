@@ -60,6 +60,8 @@ pub struct Pane {
     pub typed_at: f64 = 0.0
     /// Monotonic timestamp of the latest OSC 133;C command-start marker.
     pub cmd_started: f64 = 0.0
+    /// The exit code of the last command of the shell, or -1 while it runs and when the shell does not tell it.
+    pub last_code: i32 = -1
     /// Per-pane shader override (empty means inherit window shader).
     pub shader_local: str = ""
     /// Last non-"none" shader active in this pane before toggling off.
@@ -707,13 +709,12 @@ priv fn App.attach(mut a: App, hole: Hole, pty: i32, child: i32, first: bool) ne
 
 /// Start a shell in each empty place of the tab. `folders` has the folder of each pane in the order of the tab.
 /// A pane without an entry there starts in `folder`.
-priv fn App.fill_with(mut a: App, folder: str, folders: [str], first: bool, target_id: u64, custom_args: [u8], custom_title: str) -> bool needs { Host } {
+priv fn App.fill_with(mut a: App, t: u64, holes: Vec<Hole>, folder: str, folders: [str], first: bool, target_id: u64, custom_args: [u8], custom_title: str) -> bool needs { Host } {
     let c = a.r.fonts.cell
-    let holes = std.mem.take(mut a.holes)
-    let order = a.tabs[a.tab].order.clone()
+    let order = a.tabs[t].order.clone()
     let done = true
     for hole in holes {
-        let main = first && hole.id == a.tabs[a.tab].focus
+        let main = first && hole.id == a.tabs[t].focus
         let is_target = target_id > 0 && hole.id == target_id
         let args = std.bytes.Bytes.new()
         if is_target && !custom_args.is_empty() { args.push_bytes(custom_args) }
@@ -725,7 +726,7 @@ priv fn App.fill_with(mut a: App, folder: str, folders: [str], first: bool, targ
         let own = if place < folders.len() && !folders[place].is_empty() { folders[place].clone() } else { folder.clone() }
         a.configure_spawn(main && !a.start.existing_pty.is_empty())
         let pty = Sys.spawn(args, own, VERSION, l.cols.to_u32(), l.rows.to_u32(), (l.cols * c.w).to_u32(), (l.rows * c.h).to_u32(), hole.id, mut child)
-        if pty < 0 { a.tabs[a.tab].close(hole.id); done = false } else {
+        if pty < 0 { a.tabs[t].close(hole.id); done = false } else {
             a.attach(hole, pty, child, main)
             if is_target && !custom_title.is_empty() {
                 if a.index(hole.id) is .Some(pi) { a.panes[pi].term.title = custom_title.clone() }
@@ -737,7 +738,20 @@ priv fn App.fill_with(mut a: App, folder: str, folders: [str], first: bool, targ
     done
 }
 
-pub fn App.fill(mut a: App, folder: str, first: bool) -> bool needs { Host } { a.fill_with(folder, [], first, 0, [], "") }
+pub fn App.fill(mut a: App, folder: str, first: bool) -> bool needs { Host } {
+    let holes = std.mem.take(mut a.holes)
+    a.fill_with(a.tab, holes, folder, [], first, 0, [], "")
+}
+
+/// The places of a tab without a program. The tab can be behind another tab, and a zoomed pane does not hide them.
+priv fn App.holes_of(a: App, t: u64) -> Vec<Hole> {
+    let tab = a.tabs[t].clone()
+    tab.zoom = false
+    let edges: Vec<Edge> = []
+    let out: Vec<Hole> = []
+    for hole in a.divide(tab, mut edges) { if a.index(hole.id) is .None { out.push(hole.clone()) } }
+    out
+}
 
 priv fn pack_cmd(cmd: Vec<str>) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
@@ -746,49 +760,64 @@ priv fn pack_cmd(cmd: Vec<str>) -> std.bytes.Bytes {
 }
 
 pub fn App.open_tab_custom(mut a: App, folder: str, layout: str, title: str, cmd: Vec<str>) -> Result<(u64, u64), str> needs { Host } {
-    a.open_tab_in(folder, [], layout, title, cmd)
+    a.open_tab_in(folder, [], layout, title, cmd, true)
 }
 
-/// Open a tab, and start each pane of its layout in its own folder from `folders`.
-pub fn App.open_tab_in(mut a: App, folder: str, folders: [str], layout: str, title: str, cmd: Vec<str>) -> Result<(u64, u64), str> needs { Host } {
+/// Open a tab with its own folder for each pane. Without `focus`, the tab opens as the last one, and the user stays in the tab in front.
+pub fn App.open_tab_in(mut a: App, folder: str, folders: [str], layout: str, title: str, cmd: Vec<str>, focus: bool) -> Result<(u64, u64), str> needs { Host } {
     let old = a.tab
-    if !a.tabs.is_empty() { a.tell_focus(false) }
+    let front = focus || a.tabs.is_empty()
+    if front && !a.tabs.is_empty() { a.tell_focus(false) }
     let plan_name = if layout.is_empty() { a.cfg.layout.clone() } else { layout.clone() }
     let tab = Tab.new(a.cfg.preset(plan_name), a.last_id + 1)
     a.last_id += tab.order.len()
     let focus_id = tab.focus
-    let at = if a.tabs.is_empty() { 0 } else { a.tab + 1 }
+    let at = if a.tabs.is_empty() { 0 } else if front { a.tab + 1 } else { a.tabs.len() }
     a.tabs.insert(at, move tab) ?? ()
-    a.tab = at
+    if front { a.tab = at }
     a.arrange()
     let packed = pack_cmd(cmd)
-    let _ = a.fill_with(folder, folders, false, focus_id, packed.view_of(), title)
-    let new = a.tab
-    if a.tabs[new].order.is_empty() {
-        let _ = a.tabs.remove(new) ?? return .Err("The system has no free PTY")
+    let holes = a.holes_of(at)
+    let _ = a.fill_with(at, holes, folder, folders, false, focus_id, packed.view_of(), title)
+    if a.tabs[at].order.is_empty() {
+        let _ = a.tabs.remove(at) ?? return .Err("The system has no free PTY")
         if !a.tabs.is_empty() { a.tab = old }
         a.arrange()
         return .Err("The system has no free PTY")
     }
-    a.tab_changed()
-    a.arrange()
-    .Ok((a.tab + 1, a.tabs[a.tab].focus))
+    if front {
+        a.tab_changed()
+        a.arrange()
+    } else if a.index(a.tabs[at].focus) is .None { a.tabs[at].focus = a.panes[a.last_used(at)].id }
+    .Ok((at + 1, a.tabs[at].focus))
 }
 
-pub fn App.split_custom(mut a: App, dir: str, folder: str, cmd: Vec<str>) -> Result<u64, str> needs { Host } {
+/// Divide the pane `i`, also in a tab behind the others. Without `focus`, the tab in front and the keyboard stay where they are.
+pub fn App.split_pane(mut a: App, i: u64, dir: str, folder: str, cmd: Vec<str>, focus: bool) -> Result<u64, str> needs { Host } {
     let id = a.last_id + 1
-    let area = a.layout_of(a.at).area
+    let from = a.panes[i].id
+    let t = a.tabs.find_index { tab => tab.order.contains(from) } ?? return .Err("There is no pane $from")
+    let (old_focus, old_zoom) = (a.tabs[t].focus, a.tabs[t].zoom)
+    let next = a.tabs[t].clone()
+    next.focus = from
+    next.zoom = false
+    let area = a.l.area
+    let edges: Vec<Edge> = []
+    for hole in a.divide(next, mut edges) { if hole.id == from { area = hole.l.area } }
     let across = if dir == "right" { true } else if dir == "down" { false } else { area.w >= area.h }
-    let own = dir == "right" || dir == "down"
-    let next = a.tabs[a.tab].clone()
-    if own { next.split(id, across) } else { next.add(id, across) }
+    if dir == "right" || dir == "down" { next.split(id, across) } else { next.add(id, across) }
     if !a.has_room(next) { return .Err("There is no room for one more pane") }
+    if !focus { next.focus = old_focus; next.zoom = old_zoom }
     a.last_id = id
-    a.tabs[a.tab] = move next
+    a.tabs[t] = move next
     a.arrange()
     let packed = pack_cmd(cmd)
-    if !a.fill_with(folder, [], false, id, packed.view_of(), "") { return .Err("The system has no free PTY") }
-    if a.index(id) is .Some(i) { a.go_pane(i) }
+    let holes = a.holes_of(t)
+    if !a.fill_with(t, holes, folder, [], false, id, packed.view_of(), "") { return .Err("The system has no free PTY") }
+    if focus {
+        if t != a.tab { a.go_tab(t) }
+        if a.index(id) is .Some(k) { a.go_pane(k) }
+    }
     .Ok(id)
 }
 
@@ -3358,11 +3387,13 @@ priv fn App.answer(mut a: App, i: u64) needs { Host } {
             }
             .CommandStart => {
                 a.panes[i].cmd_started = Sys.now()
+                a.panes[i].last_code = -1
                 a.emit_event("command-start", pid, tab_idx, a.panes[i].term.folder, 0, 0)
             }
             .CommandEnd(code) => {
                 let dur: u64 = if a.panes[i].cmd_started > 0.0 { std.f64.max((Sys.now() - a.panes[i].cmd_started) * 1000.0, 0.0).to_u64() } else { 0 }
                 a.panes[i].cmd_started = 0.0
+                a.panes[i].last_code = code
                 a.emit_event("command-end", pid, tab_idx, a.panes[i].term.folder, code, dur)
             }
             .Flash => { a.flash_until = Sys.now() + 0.16; a.dirty = true }

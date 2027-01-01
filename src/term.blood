@@ -195,6 +195,12 @@ pub struct Term {
     /// Answer DECRQCRA. A program can read the screen with it, so only the tests turn it on.
     pub testing: bool = false
     pub saved_modes: Map<u32, bool>
+    /// The places from which a script reads the new text, with the oldest first.
+    pub marks: Vec<TextMark>
+    pub last_mark: u64 = 0
+    /// Where the output of the last command starts and ends, from `OSC 133;C` and `OSC 133;D`.
+    pub output_from: Option<Point> = .None
+    pub output_to: Option<Point> = .None
     /// The number of styles at which the tables get a cleanup.
     pub sweep_at: u64 = 16384
     pub p: Parser
@@ -269,6 +275,7 @@ pub fn Term.new(cols: u64, rows: u64, history: u64) -> Term {
         events: []
         images: Images.new()
         saved_modes: Map.new()
+        marks: []
         p: Parser.new()
     }
 }
@@ -877,6 +884,7 @@ pub fn Term.erase_screen(mut t: Term, how: u32, keep: bool) {
         0 => {
             t.erase_cells(t.cur.y, t.cur.x, t.cols, keep)
             for y in t.cur.y + 1..t.rows { t.erase_cells(y, 0, t.cols, keep) }
+            t.pull_marks(t.cur.y, t.cur.x)
         }
         1 => {
             for y in 0..t.cur.y { t.erase_cells(y, 0, t.cols, keep) }
@@ -886,6 +894,7 @@ pub fn Term.erase_screen(mut t: Term, how: u32, keep: bool) {
             if !t.on_alt && !keep { t.keep_screen() }
             t.images.drop_screen(t.grid.dropped + t.grid.history(), t.on_alt)
             for y in 0..t.rows { t.erase_cells(y, 0, t.cols, keep); let slot = t.grid.line(y); t.grid.info[slot].flags = 0 }
+            t.pull_marks(0, 0)
         }
         3 => {
             t.images.drop_before(t.grid.dropped + t.grid.history())
@@ -981,6 +990,7 @@ pub fn Term.reset(mut t: Term) {
     t.images.clear()
     for y in 0..t.rows { let slot = t.grid.line(y); t.grid.clear_row(slot, 0) }
     t.grid.clear_history()
+    t.pull_marks(0, 0)
     t.grid.touch_all()
     t.events.push(.Colors)
 }
@@ -1021,9 +1031,24 @@ pub fn Term.resize(mut t: Term, cols: u64, rows: u64) {
         Mark { row: first + std.num.min(t.saved.y, t.rows - 1), col: t.saved.x }
     ]
     if t.on_alt { marks[1] = marks[0] }
+    // The places in the text move with it. The text of a place above the first row is gone, so the place goes to the first row.
+    let places: Vec<Point> = []
+    for m in t.marks { places.push(Point { row: m.row, col: m.col }) }
+    if t.output_from is .Some(p) { places.push(p) }
+    if t.output_to is .Some(p) { places.push(p) }
+    let old_first = t.grid.dropped
+    for p in places {
+        let gone = p.row < old_first
+        marks.push(Mark { row: if gone { 0 } else { std.num.min(p.row - old_first, t.grid.count - 1) }, col: if gone { 0 } else { p.col } })
+    }
     let grid = t.grid.reflow(cols, rows, t.history, mut marks)
     t.images.moved(t.grid, grid)
     t.grid = move grid
+    for i in 0..places.len() { places[i] = Point { row: t.grid.dropped + marks[i + 2].row, col: marks[i + 2].col } }
+    for i in 0..t.marks.len() { t.marks[i].row = places[i].row; t.marks[i].col = places[i].col }
+    let next = t.marks.len()
+    if t.output_from is .Some(_) { t.output_from = .Some(places[next]); next += 1 }
+    if t.output_to is .Some(_) { t.output_to = .Some(places[next]) }
     let top = t.grid.history()
     let alt_y = if t.on_alt { t.cur.y } else { 0 }
     let shift = if alt_y >= rows { alt_y + 1 - rows } else { 0 }
@@ -1054,6 +1079,42 @@ pub fn Term.report_size(mut t: Term) {
 
 pub fn Term.report_visibility(mut t: Term) {
     t.reply.push_str(if t.visible { "\x1b[?999;1n" } else { "\x1b[?999;2n" })
+}
+
+// ---- Marks for scripts ----
+
+/// A place in the text of the main screen. `before` is the text of its line up to the mark.
+pub struct TextMark { pub id: u64, pub row: u64, pub col: u64, pub before: str }
+
+const MAX_MARKS: u64 = 32
+
+/// The place of the cursor in the text of the main screen.
+pub fn Term.cursor_place(t: Term) -> Point {
+    let c = if t.on_alt { t.saved_other } else { t.cur }
+    let first = if t.on_alt { t.other.dropped + t.other.history() } else { t.grid.dropped + t.grid.history() }
+    Point { row: first + c.y, col: c.x + (if c.wrap { 1 } else { 0 }) }
+}
+
+/// Put a mark at the cursor of the main screen and return its number.
+pub fn Term.set_mark(mut t: Term) -> u64 {
+    let (row, col) = { let p = t.cursor_place(); (p.row, p.col) }
+    let before = if t.on_alt { "" } else { t.line_before(row, col) }
+    for m in t.marks { if m.row == row && m.col == col && m.before == before { return m.id } }
+    if t.marks.len() >= MAX_MARKS { let _ = t.marks.remove(0) ?? return 0 }
+    t.last_mark += 1
+    t.marks.push(TextMark { id: t.last_mark, row, col, before })
+    t.last_mark
+}
+
+/// The program erased the screen from this place on. The marks after it move to it, so that they stay before the new text.
+priv fn Term.pull_marks(mut t: Term, y: u64, x: u64) {
+    if t.on_alt { return }
+    let to = Point { row: t.grid.dropped + t.grid.history() + y, col: x }
+    for i in 0..t.marks.len() {
+        if to.before(Point { row: t.marks[i].row, col: t.marks[i].col }) { t.marks[i].row = to.row; t.marks[i].col = to.col; t.marks[i].before = "" }
+    }
+    if t.output_from is .Some(p) { if to.before(p) { t.output_from = .Some(to) } }
+    if t.output_to is .Some(p) { if to.before(p) { t.output_to = .Some(to) } }
 }
 
 // ---- The view of the user ----

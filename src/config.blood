@@ -889,10 +889,10 @@ pub fn key_sym(name: str) -> u32 {
         if n >= 1 && n <= 35 { return 0xffbd + n.to_u32() }
     }
     match lo {
-        "enter" | "return" => 0xff0d, "tab" => 0xff09, "iso_left_tab" => 0xfe20, "escape" => 0xff1b
+        "enter" | "return" => 0xff0d, "tab" => 0xff09, "iso_left_tab" => 0xfe20, "escape" | "esc" => 0xff1b
         "backspace" => 0xff08, "space" => 32, "insert" => 0xff63, "delete" => 0xffff, "print" => 0xff61
         "pause" => 0xff13, "menu" => 0xff67, "home" => 0xff50, "end" => 0xff57
-        "page_up" | "prior" => 0xff55, "page_down" | "next" => 0xff56
+        "page_up" | "pageup" | "prior" => 0xff55, "page_down" | "pagedown" | "next" => 0xff56
         "up" => 0xff52, "down" => 0xff54, "left" => 0xff51, "right" => 0xff53
         "plus" => 43, "minus" => 45, "equal" => 61, "comma" => 44, "period" => 46, "slash" => 47, "backslash" => 92
         "semicolon" => 59, "colon" => 58, "apostrophe" => 39, "quotedbl" => 34
@@ -959,6 +959,19 @@ priv fn parse_combo_raw(combo: view str) -> (u32, u32, str) {
 priv fn parse_combo(combo: view str) -> (u32, u32) {
     let (m, s, _) = parse_combo_raw(combo)
     (m, s)
+}
+
+/// The key event of a name such as `ctrl+c`, `enter`, `f5` or `A`, for a script that types.
+pub fn key_named(name: str) -> Option<Key> {
+    let (mods, sym) = parse_combo(name)
+    if sym == 0 { return .None }
+    // A letter of an alphabet that is not Latin has the number of its character and a mark.
+    if sym >= 0x100 && sym < 0xfe00 || sym > 0xffff && sym < 0x1000000 { sym |= 0x1000000 }
+    let c = sym_char(sym)
+    if c >= 'A' && c <= 'Z' { mods |= SHIFT } else if c >= 'a' && c <= 'z' && mods & SHIFT != 0 { c -= 32; sym = c }
+    let plain = if c >= 'A' && c <= 'Z' { c + 32 } else { sym }
+    if c == 0 && sym >= 0xffb0 && sym <= 0xffb9 { c = sym - 0xffb0 + '0' }
+    .Some(Key { sym, plain, mods, text: if c == 0 { "" } else { std.text.from_scalar(c) } })
 }
 
 priv fn looks_like_xkb_name(s: str) -> bool {

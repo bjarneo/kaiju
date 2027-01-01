@@ -269,10 +269,13 @@ pub fn Term.osc(mut t: Term, d: [u8]) {
                 'A' => { t.grid.info[slot].flags |= PROMPT }
                 'C' => {
                     t.grid.info[slot].flags = (t.grid.info[slot].flags & (OUTPUT_END ^ 0xff)) | OUTPUT
+                    t.output_from = .Some(t.cursor_place())
+                    t.output_to = .None
                     t.events.push(.CommandStart)
                 }
                 'D' => {
                     t.grid.info[slot].flags |= OUTPUT_END
+                    if t.output_to is .None { t.output_to = .Some(t.cursor_place()) }
                     let exit_code: i32 = -1
                     if rest.len() >= 3 && rest[1] == ';' {
                         let (c_part, _) = cut(rest[2..])

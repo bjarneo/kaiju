@@ -3,8 +3,8 @@
 `kaiju ctl` controls an open window. It works in a shell, in a script and in a coding agent.
 
 ```sh
-# Open a pane at the right, and run the tests in it
-pane=$(kaiju ctl split --direction=right)
+# Open a pane at the right, and run the tests in it. You stay in your pane
+pane=$(kaiju ctl split --no-focus --direction=right)
 kaiju ctl send --pane=$pane --enter "make test"
 
 # Read the last 5 lines of that pane
@@ -28,7 +28,7 @@ kaiju ctl get-text --pane=$pane --lines=5
 
 ## Which pane
 
-A command with `--pane=ID` uses this pane. Without `--pane`, these commands use the pane that they run in: `get-text`, `send`, `split`, `close`, `badge`, `new-tab`, `agent-state` and `shader --pane`. Kaiju writes the ID of this pane to `$KAIJU_PANE`.
+A command with `--pane=ID` uses this pane. Without `--pane`, these commands use the pane that they run in: `get-text`, `mark`, `send`, `key`, `split`, `close`, `badge`, `new-tab`, `agent-state` and `shader --pane`. Kaiju writes the ID of this pane to `$KAIJU_PANE`.
 
 - `--pane=focused` is the pane with the keyboard. A command that does not run in a pane also uses it.
 - `focus`, `layout`, `resize`, `swap`, `zoom`, `even` and `broadcast` change the tab in front.
@@ -43,17 +43,59 @@ A command with `--pane=ID` uses this pane. Without `--pane`, these commands use 
 | `kaiju ctl windows` | List the open windows |
 | `kaiju ctl get-text [--pane=ID] [--lines=N]` | Print the screen, or the last lines |
 | `kaiju ctl get-text --all` | Print the screen and the scrollback |
+| `kaiju ctl get-text --since=MARK` | Print only the text after a mark |
+| `kaiju ctl get-text --last-command` | Print the output of the last command |
+| `kaiju ctl mark [--pane=ID]` | Put a mark at the end of the text, and print it |
 | `kaiju ctl agents` | List the coding agents and their states |
 | `kaiju ctl plugins` | List the plugins |
 
 In the JSON of `ls`, `program` is the first program of the pane, such as the shell. `foreground` is the program that the shell started. It is empty while the shell waits for a command.
 
+### Read only the new text
+
+Put a mark before you send a command. Then read the text after the mark:
+
+```sh
+mark=$(kaiju ctl mark --pane=2)
+kaiju ctl send --pane=2 --enter "git status"
+sleep 1
+kaiju ctl get-text --pane=2 --since=$mark
+```
+
+- The JSON of `get-text` has a new mark in `mark`. Use it for the next read, and you do not miss text.
+- A mark stays at its text when the size of the pane changes. A pane keeps its last 32 marks.
+- A program that draws its screen again, such as an editor, can change the text above a mark. Read the screen of such a program. A full-screen program always gives its screen.
+
+### Read the output of the last command
+
+`get-text --last-command` prints the output without the prompt and the command. In the JSON, `code` is the exit code. It is -1 while the command runs.
+
+The shell must mark its commands with `OSC 133`. Fish does this without a change. For Bash, add these lines at the end of `~/.bashrc`:
+
+```sh
+__kaiju_mark() { local code=$?; printf '\e]133;D;%s\a\e]133;A\a' "$code"; return "$code"; }
+PROMPT_COMMAND="__kaiju_mark${PROMPT_COMMAND:+; $PROMPT_COMMAND}"
+PS0='\e]133;C\a'
+```
+
+For Zsh, add these lines to `~/.zshrc`:
+
+```sh
+autoload -Uz add-zsh-hook
+__kaiju_end() { print -n "\e]133;D;$?\a\e]133;A\a" }
+__kaiju_start() { print -n "\e]133;C\a" }
+add-zsh-hook precmd __kaiju_end
+add-zsh-hook preexec __kaiju_start
+```
+
+The [events](#events) `command-start` and `command-end` and the key for the output of the last command use the same marks.
+
 ## Tabs and panes
 
 | Command | Effect |
 |---|---|
-| `kaiju ctl new-tab [--cwd=DIR] [--layout=NAME] [--title=TEXT] [-- CMD...]` | Open a tab, and print the ID of its pane |
-| `kaiju ctl split [--pane=ID] [--direction=right\|down\|auto] [--cwd=DIR] [-- CMD...]` | Open a pane, and print its ID |
+| `kaiju ctl new-tab [--cwd=DIR] [--layout=NAME] [--title=TEXT] [--no-focus] [-- CMD...]` | Open a tab, and print the ID of its pane |
+| `kaiju ctl split [--pane=ID] [--direction=right\|down\|auto] [--cwd=DIR] [--no-focus] [-- CMD...]` | Open a pane, and print its ID |
 | `kaiju ctl close [--pane=ID \| --tab=N]` | Close a pane or a tab |
 | `kaiju ctl focus [--pane=ID \| --tab=N \| left \| right \| up \| down]` | Move the focus |
 | `kaiju ctl layout NAME [--fill]` | Use a layout. `--fill` starts a shell in each empty place |
@@ -63,7 +105,7 @@ In the JSON of `ls`, `program` is the first program of the pane, such as the she
 | `kaiju ctl zoom` | Show only this pane, or show all panes again |
 | `kaiju ctl even` | Give all panes the same size |
 
-`new-tab` and `split` move the focus to the new pane. A split ends the layout of the tab.
+`new-tab` and `split` move the focus to the new pane. With `--no-focus`, the keyboard and the tab in front stay as they are, and a new tab opens as the last one. A split ends the layout of the tab.
 
 ## Send keys
 
@@ -72,14 +114,19 @@ In the JSON of `ls`, `program` is the first program of the pane, such as the she
 | `kaiju ctl send [--pane=ID] [--enter] [TEXT...]` | Send text to a pane. Without text, the command reads standard input |
 | `kaiju ctl send --raw TEXT` | Send the text without a change to `\n`, `\t` or `\x03` |
 | `kaiju ctl send --paste TEXT` | Send the text as a paste, without a change. Add `--enter` to press Enter after it |
+| `kaiju ctl key [--pane=ID] KEY...` | Press keys, such as `enter`, `up`, `ctrl+c` or `f5` |
 | `kaiju ctl action NAME` | Run an action from [Keys](keys.md) |
 | `kaiju ctl broadcast [on\|off\|toggle]` | Send your keys to all panes of the tab |
 
-To stop a program, send `ctrl+c`:
+`key` sends the bytes that the program in the pane expects. A key is a character, or one of these names with `ctrl+`, `alt+` or `shift+` before it: `enter`, `escape`, `tab`, `space`, `backspace`, `delete`, `insert`, `up`, `down`, `left`, `right`, `home`, `end`, `page_up`, `page_down`, and `f1` to `f20`.
 
 ```sh
-kaiju ctl send --pane=2 '\x03'
+kaiju ctl key --pane=2 ctrl+c           # stop a program
+kaiju ctl key --pane=2 up enter         # run the last command again
+kaiju ctl key --pane=2 escape : w q enter
 ```
+
+After `escape`, the command waits 0.1 seconds. Without this time, the program reads `escape` and the next key as one key with Alt.
 
 Use `--paste` for a text with 2 or more lines. A program such as an editor or a coding agent then gets one text, and the end of a line does not send it:
 
@@ -144,7 +191,7 @@ Give the items as arguments, or one item on each line of standard input. An item
 | `shader-changed` | The shader changes | The name |
 | `broadcast-changed` | The broadcast mode changes | `on` or `off` |
 
-The first line is `{"ok":true,"subscribed":true}`. `command-start` and `command-end` need a shell that sends `OSC 133`.
+The first line is `{"ok":true,"subscribed":true}`. `command-start` and `command-end` need a shell that [marks its commands](#read-the-output-of-the-last-command).
 
 This script sends a notification when a command takes more than 10 seconds:
 
@@ -161,7 +208,7 @@ A program can also use the socket without `kaiju ctl`. Send one JSON object and 
 printf '{"op":"status"}\n' | socat - UNIX-CONNECT:"$KAIJU_SOCKET"
 ```
 
-`op` has the name of the command. The other fields are `pane`, `tab`, `lines`, `all`, `fill`, `enter`, `raw`, `paste`, `agent`, `direction`, `cwd`, `layout`, `title`, `value`, `text`, `id`, `color`, `bg`, `index`, `float_val`, `cmd` and `items`. `pane` 0 is the pane with the keyboard.
+`op` has the name of the command. The other fields are `pane`, `tab`, `lines`, `all`, `fill`, `enter`, `raw`, `paste`, `no_focus`, `since`, `last_command`, `agent`, `direction`, `cwd`, `layout`, `title`, `value`, `text`, `id`, `color`, `bg`, `index`, `float_val`, `cmd` and `items`. `pane` 0 is the pane with the keyboard. The keys of `key` are in `items`.
 
 ## A script in Blood
 

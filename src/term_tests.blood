@@ -37,6 +37,81 @@ test "the last rows of text do not count the empty rows below" {
     assert term(10, 6).last_text(5) == ""
 }
 
+test "a mark gives only the new text" {
+    let t = term(10, 4)
+    t.feed_str("one\r\n$$ ")
+    let m = t.set_mark()
+    assert t.set_mark() == m
+    assert t.text_since(m) == .Some("")
+    t.feed_str("ls\r\na\r\nb\r\nc\r\nd\r\n$$ ")
+    assert t.text_since(m) == .Some("ls\na\nb\nc\nd\n$$")
+    let m2 = t.set_mark()
+    assert m2 != m && t.text_since(m2) == .Some("")
+    assert t.text_since(99).is_none()
+}
+
+test "a mark stays at its text when the size changes" {
+    let t = term(20, 4)
+    for i in 0..30u64 { t.feed_str("line $i with words\r\n") }
+    t.feed_str("$$ ")
+    let m = t.set_mark()
+    t.feed_str("a command with 30 cells ......\r\nfirst\r\nsecond\r\n")
+    let want = t.text_since(m)
+    assert want == .Some("a command with 30 cells ......\nfirst\nsecond")
+    for (cols, rows) in [(7u64, 9u64), (60u64, 3u64), (11u64, 2u64), (20u64, 4u64)] {
+        t.resize(cols, rows)
+        assert t.text_since(m) == want
+    }
+}
+
+test "a mark and a program that erases or writes the line again" {
+    // `clear` in a shell: the old text goes to the history, and the new text starts at the top.
+    let t = term(20, 4)
+    t.feed_str("one\r\ntwo\r\n$$ ")
+    let m = t.set_mark()
+    t.feed_str("\x1b[H\x1b[2Jnew")
+    assert t.text_since(m) == .Some("\nnew") || t.text_since(m) == .Some("new")
+    let t = term(20, 4)
+    t.feed_str("one\r\ntwo\r\n$$ ")
+    let m = t.set_mark()
+    t.feed_str("\x1b[H\x1b[Jnew")
+    assert t.text_since(m) == .Some("new")
+    // A progress bar writes its line again.
+    let t = term(20, 4)
+    t.feed_str("build 10%")
+    let m = t.set_mark()
+    t.feed_str("\r\x1b[Kok a\r\nbuild 20%")
+    assert t.text_since(m) == .Some("ok a\nbuild 20%")
+    // The history is gone: everything that is left is new.
+    let t = term(20, 4)
+    t.feed_str("one\r\n")
+    let m = t.set_mark()
+    for i in 0..200u64 { t.feed_str("$i\r\n") }
+    let all = t.all_text()
+    assert t.text_since(m) == .Some(all)
+    t.feed_str("\x1bcnew")
+    assert t.text_since(m) == .Some("new")
+}
+
+test "a mark and a full-screen program" {
+    let t = term(20, 3)
+    t.feed_str("$$ ")
+    let m = t.set_mark()
+    t.feed_str("vim\r\n\x1b[?1049h\x1b[Hthe file")
+    assert t.text_since(m) == .Some("the file\n\n")
+    let inside = t.set_mark()
+    t.feed_str("\x1b[2J\x1b[?1049lsaved")
+    assert t.text_since(m) == .Some("vim\nsaved")
+    assert t.text_since(inside) == .Some("saved")
+}
+
+test "a pane keeps the last 32 marks" {
+    let t = term(20, 3)
+    for i in 0..40u64 { t.feed_str("$i\r\n"); let _ = t.set_mark() }
+    assert t.marks.len() == 32
+    assert t.text_since(8).is_none() && t.text_since(9) is .Some(_)
+}
+
 test "the cursor moves and stops at the edges" {
     assert shows(5, 3, "\x1b[2;3Hx\x1b[Ay\x1b[9Dz\x1b[99Bw") == "z  y/  x/ w"
     assert shows(5, 3, "\x1b[99;99Hx") == "//    x"

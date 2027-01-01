@@ -180,4 +180,4 @@ key = alt+c=pipe-selected:[wl-copy]
 key = alt+o=pipe-command-output:[wl-copy]
 ```
 
-`pipe-command-output` sends the output of the last command. The shell must mark its commands with `OSC 133;C` and `OSC 133;D`.
+`pipe-command-output` sends the output of the last command. The shell must [mark its commands](scripting.md#read-the-output-of-the-last-command) with `OSC 133;C` and `OSC 133;D`.

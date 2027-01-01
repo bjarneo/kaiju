@@ -373,50 +373,50 @@ pub fn Term.last_text(t: Term, n: u64) -> str {
     t.text_of(Range { from: Point { row: first, col: 0 }, to: Point { row: last, col: t.cols - 1 } }).trim_end()
 }
 
-/// The output of the last command delimited by OSC 133;C (`OUTPUT`) and OSC 133;D (`OUTPUT_END`) / next `PROMPT`.
+/// The first row of the line that `row` belongs to. A wrapped line has 2 or more rows.
+priv fn Term.line_start(t: Term, row: u64) -> u64 {
+    let first = row
+    while first > t.grid.dropped && row - first < 64 && t.wraps(first - 1) { first -= 1 }
+    first
+}
+
+/// The text of a line from its start to a column of `row`.
+pub fn Term.line_before(t: Term, row: u64, col: u64) -> str {
+    let first = t.line_start(row)
+    if col == 0 {
+        if first == row { return "" }
+        return t.text_of(Range { from: Point { row: first, col: 0 }, to: Point { row: row - 1, col: t.cols - 1 } })
+    }
+    t.text_of(Range { from: Point { row: first, col: 0 }, to: Point { row, col: std.num.min(col, t.cols) - 1 } })
+}
+
+/// The text after a mark, or none when the pane does not have the mark. A full-screen program has no history, so it gives its screen.
+pub fn Term.text_since(t: Term, id: u64) -> Option<str> {
+    let at = t.marks.find_index { m => m.id == id } ?? return .None
+    if t.on_alt { return .Some(t.screen_text()) }
+    let from = Point { row: t.marks[at].row, col: t.marks[at].col }
+    // The program wrote this line again, such as a progress bar. Then the whole line is new.
+    if from.row >= t.grid.dropped && t.line_before(from.row, from.col) != t.marks[at].before { from = Point { row: t.line_start(from.row), col: 0 } }
+    .Some(t.text_between(from, t.text_end()))
+}
+
+/// The output of the last command, from `OSC 133;C` to `OSC 133;D`, or none when the shell does not send them.
 pub fn Term.last_command_output(t: Term) -> Option<str> {
-    if t.grid.count == 0 { return .None }
-    let first = t.grid.dropped
-    let last = first + t.grid.count - 1
-    let head = t.grid.head
-    let cap = t.grid.cap
-    let order = t.grid.order.view_of()
-    let info = t.grid.info.view_of()
-    // Find the most recent OUTPUT row.
-    let start: Option<u64> = .None
-    let r = last + 1
-    while r > first {
-        r -= 1
-        let idx = head + (r - first)
-        if idx >= cap { idx -= cap }
-        let slot = order_slot(order, idx)
-        if info[slot].flags & OUTPUT != 0 { start = .Some(r); break }
-    }
-    let .Some(from_row) = start else { return .None }
-    // Find matching OUTPUT_END or next PROMPT after from_row.
-    let end_row = last
-    let y = from_row
-    while y <= last {
-        let idx = head + (y - first)
-        if idx >= cap { idx -= cap }
-        let slot = order_slot(order, idx)
-        let f = info[slot].flags
-        if y > from_row && f & (OUTPUT_END | PROMPT) != 0 {
-            end_row = if f & OUTPUT_END != 0 && f & PROMPT == 0 { y } else { y - 1 }
-            break
-        }
-        if y == from_row && f & OUTPUT_END != 0 {
-            end_row = y
-            break
-        }
-        y += 1
-    }
-    if end_row < from_row { return .Some("") }
-    let raw = t.text_of(Range { from: Point { row: from_row, col: 0 }, to: Point { row: end_row, col: t.cols - 1 } })
-    let rb: [u8] = raw
-    let rlen = rb.len()
-    if rlen == 0 || (rb[rlen - 1] > 32) { return .Some(move raw) }
-    .Some(raw.trim_end())
+    let .Some(from) = t.output_from else { return .None }
+    if t.on_alt { return .Some(t.screen_text()) }
+    .Some(t.text_between(from, t.output_to ?? t.text_end()))
+}
+
+/// The place after the last row.
+priv fn Term.text_end(t: Term) -> Point { Point { row: t.grid.dropped + t.grid.count, col: 0 } }
+
+/// The text from one place up to another, without the spaces and the empty rows at its end.
+priv fn Term.text_between(t: Term, from: Point, to: Point) -> str {
+    let start = if from.row < t.grid.dropped { Point { row: t.grid.dropped, col: 0 } } else { from }
+    if !start.before(to) { return "" }
+    let last = if to.col > 0 { Point { row: to.row, col: std.num.min(to.col, t.cols) - 1 } } else { Point { row: to.row - 1, col: t.cols - 1 } }
+    if last.before(start) { return "" }
+    t.text_of(Range { from: start, to: last }).trim_end()
 }
 
 // ---- Links & Hints ----

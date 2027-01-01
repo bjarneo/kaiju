@@ -119,10 +119,29 @@ test "cat3: OSC 133 command output tracking, visible_text, and real Sys.pipe_cmd
     assert out2 is .Some(_)
     if out2 is .Some(text) { assert text.contains("two") && text.contains("three") }
     assert t.visible_text().contains("line one")
-    // Verify flags survive reflow.
-    t.resize(25, 8)
-    verify_invariants(t)
-    assert t.last_command_output() is .Some(_)
+    // The places of the output move with the text.
+    for (cols, rows) in [(25u64, 8u64), (4u64, 3u64), (60u64, 20u64)] {
+        t.resize(cols, rows)
+        verify_invariants(t)
+        assert t.last_command_output() == .Some("line one\nline two")
+    }
+    // A command without output, a command without a newline at its end, a command that runs, and `clear`.
+    let t3 = Term.new(40, 6, 20)
+    assert t3.last_command_output().is_none()
+    t3.feed_str("\x1b]133;D;0\x07\x1b]133;A\x07$$ false\r\n\x1b]133;C\x07\x1b]133;D;1\x07\x1b]133;A\x07$$ ")
+    assert t3.last_command_output() == .Some("")
+    t3.feed_str("printf foo\r\n\x1b]133;C\x07foo\x1b]133;D;0\x07\x1b]133;A\x07$$ ")
+    assert t3.last_command_output() == .Some("foo")
+    t3.feed_str("make\r\n\x1b]133;C\x07a\r\nb\r\n")
+    assert t3.last_command_output() == .Some("a\nb")
+    t3.feed_str("\x1b]133;D;0\x07$$ clear\r\n\x1b]133;C\x07\x1b[H\x1b[2J\x1b[3J\x1b]133;D;0\x07$$ ")
+    assert t3.last_command_output() == .Some("")
+    // The start of a long output can leave the history.
+    t3.feed_str("seq\r\n\x1b]133;C\x07")
+    for i in 0..99u64 { t3.feed_str("$i\r\n") }
+    t3.feed_str("\x1b]133;D;0\x07$$ ")
+    let long = t3.last_command_output() ?? ""
+    assert long.starts_with("7") && long.ends_with("\n98")
     // Verify real native pipe_cmd spawns and writes payload cleanly to child stdin.
     provide { Host } {
         let argv = pack_argv(["sh", "-c", "cat > /dev/null"])

@@ -833,7 +833,7 @@ pub fn App.session_restore(mut a: App, raw_name: str) -> Result<str, str> needs 
         let empty_cmd: Vec<str> = []
         let folders: Vec<str> = []
         for p in st.panes { folders.push(p.cwd.clone()) }
-        if a.open_tab_in(first_cwd, folders, layout_name, st.title, empty_cmd) is .Ok((t_idx, _)) {
+        if a.open_tab_in(first_cwd, folders, layout_name, st.title, empty_cmd, true) is .Ok((t_idx, _)) {
             if st.active { active_tab_idx = t_idx - 1 }
             restored += 1
             // Add any extra panes beyond what the layout preset opened.
@@ -841,7 +841,7 @@ pub fn App.session_restore(mut a: App, raw_name: str) -> Result<str, str> needs 
             for pi in have..st.panes.len() {
                 let pcwd = if !st.panes[pi].cwd.is_empty() { st.panes[pi].cwd.clone() } else { a.folder() }
                 let ecmd: Vec<str> = []
-                let _ = a.split_custom("auto", pcwd, ecmd)
+                let _ = a.split_pane(a.at, "auto", pcwd, ecmd, true)
             }
             // Restore per-pane shaders for panes in this tab.
             let ord = a.tabs[a.tab].order.clone()

@@ -27,7 +27,7 @@ kaiju ctl --socket=/run/user/1000/kaiju/kaiju-12345.sock --json ls
 
 - `--json` gives the answer as JSON. Use it when you parse the answer.
 - The exit code is 0, or 2 with a message when the command fails.
-- Without `--pane`, the commands `get-text`, `send`, `split`, `close`, `badge`, `new-tab` and `agent-state` use the pane that they run in, `$KAIJU_PANE`. `--pane=focused` is the pane with the keyboard.
+- Without `--pane`, the commands `get-text`, `mark`, `send`, `key`, `split`, `close`, `badge`, `new-tab` and `agent-state` use the pane that they run in, `$KAIJU_PANE`. `--pane=focused` is the pane with the keyboard.
 
 ## Read
 
@@ -37,15 +37,22 @@ kaiju ctl --json ls                       # all tabs and panes: id, cwd, title, 
 kaiju ctl get-text --pane=2               # the screen of pane 2
 kaiju ctl get-text --pane=2 --lines=80    # the last 80 lines
 kaiju ctl get-text --pane=2 --all         # the screen and the scrollback
+kaiju ctl get-text --pane=2 --last-command   # the output of the last command. In the JSON, code is its exit code
+mark=$(kaiju ctl mark --pane=2)           # a mark at the end of the text
+kaiju ctl get-text --pane=2 --since=$mark    # only the text after the mark
 ```
+
+- The JSON of `get-text` has a new mark in `mark`. Use it for the next read with `--since`.
+- A full-screen program, such as an editor, always gives its screen. For a program that draws its text again, read the screen.
+- `--last-command` needs a shell that sends `OSC 133`. If the command fails for this reason, use a mark.
 
 `program` is the first program of the pane, such as the shell. `foreground` is the program that the shell started. It is empty while the shell waits for a command.
 
 ## Tabs and panes
 
 ```sh
-kaiju ctl new-tab [--cwd=DIR] [--layout=NAME] [--title=TEXT] [-- CMD...]
-kaiju ctl split [--pane=ID] [--direction=right|down|auto] [--cwd=DIR] [-- CMD...]
+kaiju ctl new-tab [--cwd=DIR] [--layout=NAME] [--title=TEXT] [--no-focus] [-- CMD...]
+kaiju ctl split [--pane=ID] [--direction=right|down|auto] [--cwd=DIR] [--no-focus] [-- CMD...]
 kaiju ctl close [--pane=ID | --tab=N]
 kaiju ctl focus [--pane=ID | --tab=N | left|right|up|down]
 kaiju ctl layout <NAME|next|previous> [--fill]
@@ -56,7 +63,7 @@ kaiju ctl even
 ```
 
 - `new-tab` and `split` print the ID of the new pane. With `--json`, the ID is in `pane`.
-- `new-tab` and `split` move the focus to the new pane. To give the focus back to the user, run `kaiju ctl focus --pane=$KAIJU_PANE`.
+- Always use `--no-focus`. Without it, the keyboard of the user moves to the new pane while they type.
 - A split ends the layout of the tab. To keep a layout, use `kaiju ctl layout NAME --fill`.
 - The layouts are `even`, `main`, `main-right`, `golden`, `focus`, `wide-centre`, `thirds`, `stacked`, `grid`, and the layouts of the user. `kaiju layout list` shows all of them.
 
@@ -64,7 +71,8 @@ kaiju ctl even
 
 ```sh
 kaiju ctl send --pane=2 --enter "make test"      # type the text and press Enter
-kaiju ctl send --pane=2 '\x03'                   # ctrl+c
+kaiju ctl key --pane=2 ctrl+c                    # press keys: a character, or enter, escape, tab, up, page_down, f5, shift+tab
+kaiju ctl key --pane=2 down down enter           # move in a menu
 kaiju ctl send --pane=2 --raw 'literal \n text'  # do not change \n, \r, \t and \xNN
 printf 'echo hi\n' | kaiju ctl send --pane=2     # read standard input
 kaiju ctl send --pane=2 --paste --enter < prompt.md   # a text with 2 or more lines, as one paste
@@ -74,8 +82,7 @@ kaiju ctl action fullscreen                      # run an action of the settings
 ## Run a command in a side pane and read its output
 
 ```sh
-pane=$(kaiju ctl split --direction=right --cwd="$PWD")
-kaiju ctl focus --pane="$KAIJU_PANE"
+pane=$(kaiju ctl split --no-focus --direction=right --cwd="$PWD")
 kaiju ctl send --pane="$pane" --enter "make test; echo finished-\$?"
 until kaiju ctl get-text --pane="$pane" --lines=20 | grep -q '^finished-[0-9]'; do sleep 1; done
 kaiju ctl get-text --pane="$pane" --lines=60
@@ -215,7 +222,7 @@ Send one JSON object and a line feed. The answer is one JSON object with `"ok": 
 printf '{"op":"split","direction":"right"}\n' | socat - UNIX-CONNECT:"$KAIJU_SOCKET"
 ```
 
-`op` is the name of the command. The other fields are `pane`, `tab`, `lines`, `all`, `fill`, `enter`, `raw`, `paste`, `agent`, `direction`, `cwd`, `layout`, `title`, `value`, `text`, `id`, `color`, `bg`, `index`, `float_val`, `cmd` and `items`. `pane` 0 is the pane with the keyboard.
+`op` is the name of the command. The other fields are `pane`, `tab`, `lines`, `all`, `fill`, `enter`, `raw`, `paste`, `no_focus`, `since`, `last_command`, `agent`, `direction`, `cwd`, `layout`, `title`, `value`, `text`, `id`, `color`, `bg`, `index`, `float_val`, `cmd` and `items`. `pane` 0 is the pane with the keyboard. The keys of `key` are in `items`.
 
 ## Rules
 

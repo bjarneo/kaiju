@@ -15,13 +15,15 @@ Inspection:
   ls                                       List tabs and panes
   windows                                  List running Kaiju windows
   status                                   Show window state (shader, opacity, layout, socket)
-  get-text [--pane=ID] [--all|--lines=N]   Read screen or scrollback text
+  get-text [--pane=ID] [--all|--lines=N|--since=MARK|--last-command]
+                                           Read the screen, the history, or only the new text
+  mark [--pane=ID]                         Print a mark for get-text --since
   agents                                   List the coding agents and their states
   plugins                                  List built-in and community plugins
 
 Tabs, panes, and layouts:
-  new-tab [--cwd=DIR] [--layout=NAME] [--title=TEXT] [-- CMD...]
-  split [--pane=ID] [--direction=right|down|auto] [--cwd=DIR] [-- CMD...]
+  new-tab [--cwd=DIR] [--layout=NAME] [--title=TEXT] [--no-focus] [-- CMD...]
+  split [--pane=ID] [--direction=right|down|auto] [--cwd=DIR] [--no-focus] [-- CMD...]
   close [--pane=ID | --tab=N]
   focus [--pane=ID | --tab=N | left|right|up|down]
   layout <NAME|next|previous> [--fill]
@@ -32,6 +34,7 @@ Tabs, panes, and layouts:
 
 Input and actions:
   send [--pane=ID] [--enter] [--raw|--paste] [TEXT...]   Send text (or stdin) to a pane
+  key [--pane=ID] KEY...                                 Press keys by name, such as ctrl+c, up or enter
   action <NAME>                                          Run any keybinding action
   broadcast [on|off|toggle]                              Send your keys to all panes of the tab
 
@@ -141,6 +144,10 @@ pub struct CtlText {
     pub ok: bool = true
     pub pane: u64 = 0
     pub text: str = ""
+    /// The next read with `--since` starts here.
+    pub mark: u64 = 0
+    /// The exit code of the last command, or -1 while it runs and when the shell does not tell it.
+    pub code: i32 = -1
 }
 
 @derive(std.Json)
@@ -175,6 +182,9 @@ priv struct CtlRequest {
     enter: bool = false
     raw: bool = false
     paste: bool = false
+    no_focus: bool = false
+    since: u64 = 0
+    last_command: bool = false
     agent: str = ""
     direction: str = ""
     cwd: str = ""
@@ -233,6 +243,9 @@ priv fn decode_request(raw: [u8]) -> Result<CtlRequest, str> {
             enter: cur.bool_or("enter", false)?
             raw: cur.bool_or("raw", false)?
             paste: cur.bool_or("paste", false)?
+            no_focus: cur.bool_or("no_focus", false)?
+            since: cur.u64_or("since", 0)?
+            last_command: cur.bool_or("last_command", false)?
             agent: cur.str_or("agent", "")?
             direction: cur.str_or("direction", "")?
             cwd: cur.str_or("cwd", "")?
@@ -311,6 +324,10 @@ priv fn App.ctl_run(mut a: App, req: CtlRequest) -> str needs { Host, std.sys.Fs
         "ls" => a.ctl_ls(),
         "status" => a.ctl_status(),
         "get-text" => a.ctl_get_text(req),
+        "mark" => {
+            let i = match a.resolve_pane(req.pane) { .Ok(i) => i, .Err(e) => return ctl_err(e) }
+            ctl_ok(a.panes[i].id, a.tab_of_pane(a.panes[i].id), "${a.panes[i].term.set_mark()}")
+        }
         "new-tab" => a.ctl_new_tab(req),
         "split" => a.ctl_split(req),
         "close" => a.ctl_close(req),
@@ -335,6 +352,7 @@ priv fn App.ctl_run(mut a: App, req: CtlRequest) -> str needs { Host, std.sys.Fs
             ctl_ok(a.panes[a.at].id, a.tab + 1, "even")
         }
         "send" => a.ctl_send(req),
+        "key" => a.ctl_key(req),
         "action" => {
             let .Some(act) = parse_action(req.value) else { return ctl_err("There is no action `${req.value}`") }
             a.act(act)
@@ -541,17 +559,21 @@ priv fn App.ctl_ls(a: App) -> str needs { Host } {
     std.json.encode(CtlLs { ok: true, socket: a.socket.clone(), tab: a.tab + 1, pane: pid, tabs, panes })
 }
 
-priv fn App.ctl_get_text(a: App, req: CtlRequest) -> str {
+priv fn App.ctl_get_text(mut a: App, req: CtlRequest) -> str {
     let i = match a.resolve_pane(req.pane) { .Ok(i) => i, .Err(e) => return ctl_err(e) }
-    let t = a.panes[i].term
-    let text = if req.all {
-        t.all_text()
+    let pane = a.panes[i].id
+    let text = if req.since > 0 {
+        a.panes[i].term.text_since(req.since) ?? return ctl_err("Pane $pane has no mark ${req.since}. Kaiju keeps the last 32 marks of a pane")
+    } else if req.last_command {
+        a.panes[i].term.last_command_output() ?? return ctl_err("The shell in pane $pane does not mark its commands with `OSC 133`")
+    } else if req.all {
+        a.panes[i].term.all_text()
     } else if req.lines > 0 {
-        t.last_text(req.lines)
+        a.panes[i].term.last_text(req.lines)
     } else {
-        t.screen_text()
+        a.panes[i].term.screen_text()
     }
-    std.json.encode(CtlText { ok: true, pane: a.panes[i].id, text })
+    std.json.encode(CtlText { ok: true, pane, text, mark: a.panes[i].term.set_mark(), code: a.panes[i].last_code })
 }
 
 priv fn App.ctl_new_tab(mut a: App, req: CtlRequest) -> str needs { Host } {
@@ -560,26 +582,21 @@ priv fn App.ctl_new_tab(mut a: App, req: CtlRequest) -> str needs { Host } {
     }
     let from = a.index(req.pane) ?? a.at
     let folder = if req.cwd.is_empty() { a.pane_cwd(from) } else { expand(a.paths, req.cwd) }
-    match a.open_tab_custom(folder, req.layout, req.title, req.cmd) {
+    match a.open_tab_in(folder, [], req.layout, req.title, req.cmd, !req.no_focus) {
         .Ok((tab_idx, pane_id)) => ctl_ok(pane_id, tab_idx, "$pane_id")
         .Err(msg) => ctl_err(msg)
     }
 }
 
 priv fn App.ctl_split(mut a: App, req: CtlRequest) -> str needs { Host } {
-    if req.pane > 0 {
-        let i = match a.resolve_pane(req.pane) { .Ok(i) => i, .Err(e) => return ctl_err(e) }
-        let t = a.tab_of_pane(req.pane)
-        if t > 0 && t - 1 != a.tab { a.go_tab(t - 1) }
-        if a.index(req.pane) is .Some(k) { a.go_pane(k) }
-    }
+    let i = match a.resolve_pane(req.pane) { .Ok(i) => i, .Err(e) => return ctl_err(e) }
     let dir = if req.direction.is_empty() { "auto" } else { req.direction.clone() }
     if dir != "right" && dir != "down" && dir != "auto" {
         return ctl_err("`--direction` must be right, down, or auto")
     }
-    let folder = if req.cwd.is_empty() { a.folder() } else { expand(a.paths, req.cwd) }
-    match a.split_custom(dir, folder, req.cmd) {
-        .Ok(pane_id) => ctl_ok(pane_id, a.tab + 1, "$pane_id")
+    let folder = if req.cwd.is_empty() { a.pane_cwd(i) } else { expand(a.paths, req.cwd) }
+    match a.split_pane(i, dir, folder, req.cmd, !req.no_focus) {
+        .Ok(pane_id) => ctl_ok(pane_id, a.tab_of_pane(pane_id), "$pane_id")
         .Err(msg) => ctl_err(msg)
     }
 }
@@ -651,6 +668,27 @@ priv fn App.ctl_send(mut a: App, req: CtlRequest) -> str needs { Host } {
     a.type_to(i, out)
     ctl_ok(a.panes[i].id, a.tab_of_pane(a.panes[i].id), "${out.len()}")
 }
+
+/// Press keys by name. Each key gets the bytes that the modes of the program ask for.
+priv fn App.ctl_key(mut a: App, req: CtlRequest) -> str needs { Host } {
+    let i = match a.resolve_pane(req.pane) { .Ok(i) => i, .Err(e) => return ctl_err(e) }
+    if a.panes[i].ended { return ctl_err("Pane ${a.panes[i].id} has ended") }
+    let flags = a.panes[i].term.kitty.now()
+    let out = std.bytes.Bytes.new()
+    for name in req.items {
+        let .Some(k) = key_named(name) else { return ctl_err(no_key(name)) }
+        let before = out.len()
+        encode_key(k, a.panes[i].term.modes, flags, mut out)
+        if out.len() == before { return ctl_err("A terminal has no bytes for the key `$name`") }
+        // This program also asks for the release of a key.
+        if flags & 2 != 0 { k.action = 0; encode_key(k, a.panes[i].term.modes, flags, mut out) }
+    }
+    if out.is_empty() { return ctl_err("Give at least 1 key, such as `enter` or `ctrl+c`") }
+    a.type_to(i, out)
+    ctl_ok(a.panes[i].id, a.tab_of_pane(a.panes[i].id), "${out.len()}")
+}
+
+priv fn no_key(name: str) -> str { "There is no key `$name`. Use a character, or a name such as `enter`, `up`, `f5` or `ctrl+c`" }
 
 priv fn App.ctl_shader(mut a: App, req: CtlRequest) -> str needs { Host, std.sys.Fs } {
     let scope: ShaderScope = if !req.scope.is_empty() {
@@ -837,11 +875,11 @@ priv fn resolve_socket(explicit: str) -> Result<str, str> needs { Sys, std.sys.F
 }
 
 /// The commands of `kaiju ctl` and their options. An option with `=` needs a value.
-priv const COMMANDS: [(str, str); 32] = [
-    ("ls", ""), ("windows", ""), ("status", ""), ("get-text", "pane= all lines=")
-    ("new-tab", "cwd= layout= title="), ("split", "pane= direction= dir= cwd="), ("close", "pane= tab="), ("focus", "pane= tab= direction= dir=")
+priv const COMMANDS: [(str, str); 34] = [
+    ("ls", ""), ("windows", ""), ("status", ""), ("get-text", "pane= all lines= since= last-command"), ("mark", "pane=")
+    ("new-tab", "cwd= layout= title= no-focus"), ("split", "pane= direction= dir= cwd= no-focus"), ("close", "pane= tab="), ("focus", "pane= tab= direction= dir=")
     ("layout", "fill"), ("resize", "direction= dir="), ("swap", "direction= dir="), ("zoom", ""), ("even", "")
-    ("send", "pane= enter raw paste"), ("action", "")
+    ("send", "pane= enter raw paste"), ("key", "pane="), ("action", "")
     ("shader", "pane window this local all global scope="), ("background", ""), ("opacity", ""), ("title", "pane= title="), ("toast", ""), ("reload", "")
     ("subscribe", ""), ("picker", "title="), ("status-item", "id= color= fg= bg="), ("badge", "pane= color= fg="), ("shader-var", "")
     ("session", ""), ("agents", ""), ("agent-state", "pane= agent="), ("broadcast", ""), ("plugins", ""), ("help", "")
@@ -851,7 +889,7 @@ priv const COMMANDS: [(str, str); 32] = [
 priv const SHORT_OPTIONS: [str; 6] = ["dir=", "fg=", "this", "local", "global", "scope="]
 
 /// The commands that use the pane of the caller when `--pane` is not there.
-priv const OWN_PANE_COMMANDS: [str; 7] = ["get-text", "send", "split", "close", "badge", "new-tab", "agent-state"]
+priv const OWN_PANE_COMMANDS: [str; 9] = ["get-text", "mark", "send", "key", "split", "close", "badge", "new-tab", "agent-state"]
 
 priv fn options_of(op: str) -> Option<str> {
     for (name, options) in COMMANDS { if name == op { return .Some(options.clone()) } }
@@ -980,6 +1018,8 @@ pub fn ctl_command(args: [str], initial_socket: str) -> Result<str, str> needs {
                 "enter" => { req.enter = true }
                 "raw" => { req.raw = true }
                 "paste" => { req.paste = true }
+                "no-focus" => { req.no_focus = true }
+                "last-command" => { req.last_command = true }
                 _ => return .Err(unknown_option(op, name))
             }
             continue
@@ -994,6 +1034,10 @@ pub fn ctl_command(args: [str], initial_socket: str) -> Result<str, str> needs {
             "scope" => { req.scope = v }
             "tab" => { req.tab = std.num.parse_u64(v) ?? return .Err("`--tab=$v` must be a tab number") }
             "lines" => { req.lines = std.num.parse_u64(v) ?? return .Err("`--lines=$v` must be a number") }
+            "since" => {
+                req.since = std.num.parse_u64(v) ?? 0
+                if req.since == 0 { return .Err("`--since=$v` must be a mark from `kaiju ctl mark`") }
+            }
             "direction" | "dir" => { req.direction = v }
             "cwd" => { req.cwd = v }
             "layout" => { req.layout = v }
@@ -1014,7 +1058,7 @@ pub fn ctl_command(args: [str], initial_socket: str) -> Result<str, str> needs {
     }
 
     match op {
-        "ls" | "status" | "get-text" | "zoom" | "even" | "reload" | "close" | "agents" | "plugins" => {}
+        "ls" | "status" | "get-text" | "mark" | "zoom" | "even" | "reload" | "close" | "agents" | "plugins" => {}
         "new-tab" | "split" => {
             if req.cmd.is_empty() && !pos.is_empty() {
                 if op == "split" && pos.len() == 1 && (pos[0] == "right" || pos[0] == "down" || pos[0] == "auto") && req.direction.is_empty() {
@@ -1073,6 +1117,10 @@ pub fn ctl_command(args: [str], initial_socket: str) -> Result<str, str> needs {
             if pos.is_empty() { return .Err("`kaiju ctl toast` needs text") }
             req.text = std.text.join(pos, " ")
         }
+        "key" => {
+            if pos.is_empty() { return .Err("`kaiju ctl key` needs at least 1 key, such as `enter` or `ctrl+c`") }
+            for p in pos { if key_named(p) is .None { return .Err(no_key(p)) }; req.items.push(p.clone()) }
+        }
         "send" => {
             if pos.is_empty() { req.text = read_stdin_all() } else { req.text = std.text.join(pos, " ") }
         }
@@ -1083,6 +1131,18 @@ pub fn ctl_command(args: [str], initial_socket: str) -> Result<str, str> needs {
     let report = op == "agent-state"
     if report && socket.is_empty() && std.sys.Env.var_non_empty("KAIJU_SOCKET") is .None { return .Ok("") }
     let sock = resolve_socket(socket)?
+    // A program reads `escape` and the next key as one key with Alt when they come together.
+    while op == "key" {
+        let at = req.items.find_index { k => k == "escape" || k == "esc" } ?? break
+        if at + 1 >= req.items.len() { break }
+        let rest: Vec<str> = []
+        for k in req.items[at + 1..] { rest.push(k.clone()) }
+        req.items.truncate(at + 1)
+        let resp = ctl_rpc(sock, std.json.encode(req))?
+        if format_human(op, resp) is .Err(e) { return .Err(if as_json { resp } else { e }) }
+        Sys.sleep_ms(100)
+        req.items = move rest
+    }
     let answer = ctl_rpc(sock, std.json.encode(req))
     if report && answer is .Err(_) { return .Ok("") }
     let resp = answer?
@@ -1172,6 +1232,11 @@ test "ctl request json decodes partial payloads" {
     let .Ok(sh) = decode_request("{\"op\":\"shader\",\"scope\":\"pane\",\"pane\":2,\"value\":\"matrix\"}") else { assert false; return }
     assert sh.op == "shader" && sh.scope == "pane" && sh.pane == 2 && sh.value == "matrix"
     assert decode_request("{not json") is .Err(_)
+}
+
+test "ctl request options" {
+    let .Ok(req) = decode_request("{\"op\":\"get-text\",\"since\":3,\"last_command\":true,\"no_focus\":true,\"paste\":true,\"agent\":\"claude\"}") else { assert false; return }
+    assert req.since == 3 && req.last_command && req.no_focus && req.paste && req.agent == "claude"
 }
 
 test "ctl unix socket server and client roundtrip" {
