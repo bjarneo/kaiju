@@ -87,6 +87,8 @@ pub struct CtlPane {
     pub bell: bool = false
     pub shader: str = ""
     pub shader_override: bool = false
+    /// A program controls the pane, and the pane has the label `REMOTE`.
+    pub remote: bool = false
 }
 
 @derive(std.Json)
@@ -269,8 +271,32 @@ priv fn decode_request(raw: [u8]) -> Result<CtlRequest, str> {
 
 // ---- Server side (inside a running Kaiju window) ----
 
-/// Handle one remote control request and reply immediately on its client socket (or keep open for subscribe/picker).
-pub fn App.ctl(mut a: App, req_id: u32, raw: [u8]) needs { Host, std.sys.Fs } {
+/// The parent and the session of a process, from `/proc/PID/stat`. The name of the program can have spaces and brackets.
+pub fn parse_pid_stat(text: str) -> Option<(i32, i32)> {
+    let end: Option<u64> = .None
+    for i in 0..text.len() { if text.byte(i) == ')' { end = .Some(i) } }
+    let .Some(at) = end else { return .None }
+    let parts: Vec<str> = []
+    for part in text[at + 1..].split_whitespace() { parts.push(part.clone()) }
+    if parts.len() < 4 { return .None }
+    .Some((std.num.parse_i32(parts[1]) ?? return .None, std.num.parse_i32(parts[3]) ?? return .None))
+}
+
+/// The pane that a process runs in, or 0. An agent can start its programs in a new session, so the parents count too.
+priv fn App.pane_of_process(a: App, pid: i32) -> u64 needs { std.sys.Fs } {
+    let now = pid
+    for _ in 0..64 {
+        if now <= 1 { return 0 }
+        let .Some((parent, session)) = parse_pid_stat(read_file("/proc/$now/stat") ?? "") else { return 0 }
+        for p in a.panes { if p.child > 0 && (p.child == session || p.child == now) { return p.id } }
+        now = parent
+    }
+    0
+}
+
+/// Handle one request of the process `pid`, and reply immediately on its client socket (or keep open for subscribe/picker).
+pub fn App.ctl(mut a: App, req_id: u32, pid: i32, raw: [u8]) needs { Host, std.sys.Fs } {
+    a.ctl_caller = a.pane_of_process(pid)
     match decode_request(raw) {
         .Ok(req) => {
             if req.op == "subscribe" { Sys.ctl_subscribe(req_id); return }
@@ -326,6 +352,7 @@ priv fn App.ctl_run(mut a: App, req: CtlRequest) -> str needs { Host, std.sys.Fs
         "get-text" => a.ctl_get_text(req),
         "mark" => {
             let i = match a.resolve_pane(req.pane) { .Ok(i) => i, .Err(e) => return ctl_err(e) }
+            a.note_remote(i, false)
             ctl_ok(a.panes[i].id, a.tab_of_pane(a.panes[i].id), "${a.panes[i].term.set_mark()}")
         }
         "new-tab" => a.ctl_new_tab(req),
@@ -553,14 +580,16 @@ priv fn App.ctl_ls(a: App) -> str needs { Host } {
             bell: p.bell
             shader: a.pane_shader_name(i)
             shader_override: !p.shader_local.is_empty()
+            remote: a.is_remote(i)
         })
     }
     let pid = if a.panes.is_empty() { 0 } else { a.panes[a.at].id }
     std.json.encode(CtlLs { ok: true, socket: a.socket.clone(), tab: a.tab + 1, pane: pid, tabs, panes })
 }
 
-priv fn App.ctl_get_text(mut a: App, req: CtlRequest) -> str {
+priv fn App.ctl_get_text(mut a: App, req: CtlRequest) -> str needs { Host } {
     let i = match a.resolve_pane(req.pane) { .Ok(i) => i, .Err(e) => return ctl_err(e) }
+    a.note_remote(i, false)
     let pane = a.panes[i].id
     let text = if req.since > 0 {
         a.panes[i].term.text_since(req.since) ?? return ctl_err("Pane $pane has no mark ${req.since}. Kaiju keeps the last 32 marks of a pane")
@@ -583,7 +612,10 @@ priv fn App.ctl_new_tab(mut a: App, req: CtlRequest) -> str needs { Host } {
     let from = a.index(req.pane) ?? a.at
     let folder = if req.cwd.is_empty() { a.pane_cwd(from) } else { expand(a.paths, req.cwd) }
     match a.open_tab_in(folder, [], req.layout, req.title, req.cmd, !req.no_focus) {
-        .Ok((tab_idx, pane_id)) => ctl_ok(pane_id, tab_idx, "$pane_id")
+        .Ok((tab_idx, pane_id)) => {
+            for id in a.tabs[tab_idx - 1].order.clone() { if a.index(id) is .Some(i) { a.note_remote(i, true) } }
+            ctl_ok(pane_id, tab_idx, "$pane_id")
+        }
         .Err(msg) => ctl_err(msg)
     }
 }
@@ -596,7 +628,10 @@ priv fn App.ctl_split(mut a: App, req: CtlRequest) -> str needs { Host } {
     }
     let folder = if req.cwd.is_empty() { a.pane_cwd(i) } else { expand(a.paths, req.cwd) }
     match a.split_pane(i, dir, folder, req.cmd, !req.no_focus) {
-        .Ok(pane_id) => ctl_ok(pane_id, a.tab_of_pane(pane_id), "$pane_id")
+        .Ok(pane_id) => {
+            if a.index(pane_id) is .Some(new) { a.note_remote(new, true) }
+            ctl_ok(pane_id, a.tab_of_pane(pane_id), "$pane_id")
+        }
         .Err(msg) => ctl_err(msg)
     }
 }
@@ -666,6 +701,7 @@ priv fn App.ctl_send(mut a: App, req: CtlRequest) -> str needs { Host } {
     else { out.push_bytes(unescape(req.text)) }
     if req.enter { out.push_byte(13) }
     a.type_to(i, out)
+    a.note_remote(i, true)
     ctl_ok(a.panes[i].id, a.tab_of_pane(a.panes[i].id), "${out.len()}")
 }
 
@@ -685,6 +721,7 @@ priv fn App.ctl_key(mut a: App, req: CtlRequest) -> str needs { Host } {
     }
     if out.is_empty() { return ctl_err("Give at least 1 key, such as `enter` or `ctrl+c`") }
     a.type_to(i, out)
+    a.note_remote(i, true)
     ctl_ok(a.panes[i].id, a.tab_of_pane(a.panes[i].id), "${out.len()}")
 }
 
@@ -1184,7 +1221,7 @@ priv fn format_human(op: str, resp: str) -> Result<str, str> {
                             let front = if p.foreground.is_empty() { p.program.clone() } else { p.foreground.clone() }
                             let fg = if front.is_empty() { "" } else { " [$front]" }
                             let sh = if p.shader_override { " {shader:${p.shader}}" } else { "" }
-                            let st = if p.ended { " (ended:${p.status})" } else { "" }
+                            let st = if p.ended { " (ended:${p.status})" } else if p.remote { " (remote)" } else { "" }
                             out.push("\n    $pm pane ${p.id}  ${p.cols}x${p.rows}  ${p.cwd}$fg$sh$st")
                         }
                     }
@@ -1232,6 +1269,12 @@ test "ctl request json decodes partial payloads" {
     let .Ok(sh) = decode_request("{\"op\":\"shader\",\"scope\":\"pane\",\"pane\":2,\"value\":\"matrix\"}") else { assert false; return }
     assert sh.op == "shader" && sh.scope == "pane" && sh.pane == 2 && sh.value == "matrix"
     assert decode_request("{not json") is .Err(_)
+}
+
+test "the parent and the session of a process" {
+    assert parse_pid_stat("4242 (kaiju) S 4000 4242 3999 34816 4242 4194304 1 2") == .Some((4000, 3999))
+    assert parse_pid_stat("4242 (a (b) c) R 17 18 19 0 0") == .Some((17, 19))
+    assert parse_pid_stat("").is_none() && parse_pid_stat("1 (init) S 0").is_none()
 }
 
 test "ctl request options" {

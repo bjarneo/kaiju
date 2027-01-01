@@ -49,7 +49,7 @@ A command with `--pane=ID` uses this pane. Without `--pane`, these commands use 
 | `kaiju ctl agents` | List the coding agents and their states |
 | `kaiju ctl plugins` | List the plugins |
 
-In the JSON of `ls`, `program` is the first program of the pane, such as the shell. `foreground` is the program that the shell started. It is empty while the shell waits for a command.
+In the JSON of `ls`, `program` is the first program of the pane, such as the shell. `foreground` is the program that the shell started. It is empty while the shell waits for a command. `remote` is true while the pane has the label `REMOTE`.
 
 ### Read only the new text
 
@@ -133,6 +133,14 @@ Use `--paste` for a text with 2 or more lines. A program such as an editor or a 
 ```sh
 kaiju ctl send --pane=2 --paste --enter < prompt.md
 ```
+
+### The label `REMOTE`
+
+A pane that a program controls shows the label `REMOTE` in its corner, as a pane with SSH shows `SSH`. You then see that a script or a coding agent types there.
+
+- The label starts when a program outside the pane uses `send` or `key` on it, or opens the pane with `split` or `new-tab`.
+- The label ends when you type in the pane, or 60 seconds after the last command for the pane. `get-text` and `mark` keep the label, but they do not start it.
+- To hide the label, set `remote-control-label = false` in the [settings](settings.md#remote-control).
 
 To tell Kaiju the state of a coding agent, run `kaiju ctl agent-state` in a hook of the agent. See [Let the agent report its state](plugins.md#let-the-agent-report-its-state).
 

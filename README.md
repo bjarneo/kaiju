@@ -29,7 +29,7 @@ Click the picture to see the film with sound.
 - **Coding agents.** See which agent works and which agent waits for you, and go to it with one key.
 - **Reactive shaders.** The shader reacts to the load of your computer and to your typing.
 - **Plugin packs.** Put shaders, layouts, themes, commands and scripts in one folder.
-- **Scripts.** `kaiju ctl` opens panes, sends keys, reads text and prints events.
+- **Scripts.** `kaiju ctl` opens panes, sends keys, reads text and prints events. A pane shows the label `REMOTE` while a program controls it.
 - **Links and search.** Open links from the keyboard, search the scrollback, and send output to any program.
 - **Server mode.** Run all windows in one process.
 - **Self-updater.** Click the live `↑ vX.Y.Z` badge or run `kaiju update` for a live download bar, SHA-256 verification, and atomic install.

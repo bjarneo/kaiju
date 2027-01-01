@@ -58,6 +58,8 @@ pub struct Pane {
     pub last_output: f64 = 0.0
     /// When the user or a script typed in this pane last.
     pub typed_at: f64 = 0.0
+    /// When the label `REMOTE` ends, or 0 when no program controls the pane.
+    pub remote_until: f64 = 0.0
     /// Monotonic timestamp of the latest OSC 133;C command-start marker.
     pub cmd_started: f64 = 0.0
     /// The exit code of the last command of the shell, or -1 while it runs and when the shell does not tell it.
@@ -126,6 +128,8 @@ pub struct App {
     pub color_dark: bool = true
     pub paths: Paths
     pub hostname: str = ""
+    /// The pane of the program that sent the remote command, or 0 when the program is not in a pane.
+    pub ctl_caller: u64 = 0
     pub r: Renderer
     /// The programs of all tabs, in the order of their start.
     pub panes: Vec<Pane>
@@ -1047,10 +1051,32 @@ priv fn App.typed(mut a: App) needs { Host } {
     let i = a.at
     let now = Sys.now()
     a.panes[i].typed_at = now
-    if a.plugins.broadcast_on { for k in 0..a.panes.len() { if a.tabs[a.tab].order.contains(a.panes[k].id) { a.panes[k].typed_at = now } } }
+    if a.plugins.broadcast_on { for k in 0..a.panes.len() { if a.tabs[a.tab].order.contains(a.panes[k].id) { a.panes[k].typed_at = now; a.end_remote(k) } } }
+    a.end_remote(i)
     if a.panes[i].term.view != 0 { a.panes[i].term.view = 0; a.dirty = true }
     if a.panes[i].select.on { a.panes[i].select.on = false; a.dirty = true }
     a.plugin_note_activity(0.28)
+}
+
+/// How long the label `REMOTE` stays after the last command for the pane, in seconds.
+const REMOTE_SECONDS: f64 = 60.0
+const REMOTE_COLOR: u32 = 0xc084fc
+
+/// The remote control used this pane. A command that types or opens the pane starts the label, and a command that reads only keeps it.
+pub fn App.note_remote(mut a: App, i: u64, starts: bool) needs { Host } {
+    let on = a.is_remote(i)
+    // A program in the pane itself is not remote.
+    if a.panes[i].id == a.ctl_caller || (!on && !starts) { return }
+    a.panes[i].remote_until = Sys.now() + REMOTE_SECONDS
+    if !on { a.dirty = true }
+}
+
+/// Whether a program controls this pane now.
+pub fn App.is_remote(a: App, i: u64) -> bool needs { Host } { a.panes[i].remote_until > Sys.now() }
+
+/// The user types, or no command came for some time.
+priv fn App.end_remote(mut a: App, i: u64) {
+    if a.panes[i].remote_until > 0.0 { a.panes[i].remote_until = 0.0; a.dirty = true }
 }
 
 priv fn App.tell_focus(mut a: App, on: bool) needs { Host } { if a.panes[a.at].term.modes.focus { a.send(if on { "\x1b[I" } else { "\x1b[O" }) } }
@@ -2281,7 +2307,7 @@ priv fn App.draw_ui(mut a: App) needs { Host } {
     // Plugin status pills (right-aligned in the tab bar when shown, or compact top-right floating pills otherwise).
     let drew_pills = a.draw_status_pills(colors, line)
 
-    // Per-pane corner badges (from `ctl badge`, `context`, and `agent-monitor`).
+    // The labels in the corner of each pane: the remote control, `ctl badge` and `agent-monitor`.
     a.draw_pane_badges(colors, drew_pills)
 
     // Scrollback position indicator for scrolled panes.
@@ -2493,7 +2519,6 @@ priv fn App.draw_status_pills(mut a: App, colors: Colors, line: u64) -> bool nee
 }
 
 priv fn App.draw_pane_badges(mut a: App, colors: Colors, drew_top_pills: bool) needs { Host } {
-    if a.plugins.badges.is_empty() && a.plugins.agents.is_empty() { return }
     let c = a.r.fonts.cell
     for k in 0..a.views.len() {
         let pid = a.views[k].id
@@ -2517,15 +2542,24 @@ priv fn App.draw_pane_badges(mut a: App, colors: Colors, drew_top_pills: bool) n
                 }
             }
         }
-        if text.is_empty() { continue }
-        let bw = std.num.min(text_cells(text) + 2, pl.cols)
-        if bw < 3 { continue }
-        let bx = (pl.x + pl.cols.saturating_sub(bw) * c.w).to_i64()
         let shift_down = drew_top_pills && a.l.bar_h == 0 && pl.y <= a.l.y + c.h && pl.rows > 2
         let by = (pl.y + (if shift_down { c.h + c.h / 4 } else { 0 })).to_i64()
-        a.r.box(bx, by, bw * c.w, c.h, bg, 225)
-        let _ = a.r.label(bx + c.w.to_i64(), by, text, fg, true, bw.saturating_sub(2))
+        // The labels go from right to left, with the remote control first.
+        let end = pl.cols
+        if a.cfg.remote_label && a.is_remote(a.views[k].at) { end = a.draw_badge(pl, by, end, "REMOTE", 0x121111, REMOTE_COLOR) }
+        if !text.is_empty() { let _ = a.draw_badge(pl, by, end, text, fg, bg) }
     }
+}
+
+/// Draw a label that ends before the column `end`. Return the column where the next label ends.
+priv fn App.draw_badge(mut a: App, pl: Layout, y: i64, end: u64, text: str, fg: u32, bg: u32) -> u64 needs { Host } {
+    let c = a.r.fonts.cell
+    let w = std.num.min(text_cells(text) + 2, end)
+    if w < 3 { return end }
+    let x = (pl.x + (end - w) * c.w).to_i64()
+    a.r.box(x, y, w * c.w, c.h, bg, 225)
+    let _ = a.r.label(x + c.w.to_i64(), y, text, fg, true, w - 2)
+    (end - w).saturating_sub(1)
 }
 
 priv fn App.draw_list(mut a: App, colors: Colors) needs { Host } {
@@ -3180,7 +3214,7 @@ pub fn App.event(mut a: App, e: Event) needs { Host, std.sys.Fs } {
                 a.dirty = true
             }
         }
-        EV_CTL => a.ctl(e.a, text)
+        EV_CTL => a.ctl(e.a, e.b.to_i32(), text)
         _ => {}
     }
 }
@@ -3582,6 +3616,7 @@ pub fn App.next_wake(a: App, now: f64) -> f64 needs { Host } {
     if a.flash_until > 0.0 { wake = std.f64.min(wake, a.flash_until) }
     if a.reload_at > 0.0 { wake = std.f64.min(wake, a.reload_at) }
     if a.resize_due > 0.0 { wake = std.f64.min(wake, a.resize_due) }
+    for p in a.panes { if p.remote_until > 0.0 { wake = std.f64.min(wake, p.remote_until) } }
     if a.drag_scroll != 0 { wake = std.f64.min(wake, a.drag_at) }
     if !a.panes.is_empty() && a.panes[a.at].term.blink && a.focus {
         let half = std.f64.max(a.cfg.cursor_blink_rate.to_f64() / 2000.0, 0.05)
@@ -3681,6 +3716,7 @@ pub fn App.tick(mut a: App, now: f64) needs { Host, std.sys.Fs } {
     }
     if a.toast_until > 0.0 && now >= a.toast_until { a.toast_until = 0.0; a.dirty = true }
     if a.flash_until > 0.0 && now >= a.flash_until { a.flash_until = 0.0; a.dirty = true }
+    for i in 0..a.panes.len() { if now >= a.panes[i].remote_until { a.end_remote(i) } }
     if a.reload_at > 0.0 && now >= a.reload_at { a.reload_at = 0.0; a.reload() }
     if a.resize_due > 0.0 && now >= a.resize_due {
         a.resize_due = 0.0

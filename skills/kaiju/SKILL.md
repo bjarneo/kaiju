@@ -46,7 +46,7 @@ kaiju ctl get-text --pane=2 --since=$mark    # only the text after the mark
 - A full-screen program, such as an editor, always gives its screen. For a program that draws its text again, read the screen.
 - `--last-command` needs a shell that sends `OSC 133`. If the command fails for this reason, use a mark.
 
-`program` is the first program of the pane, such as the shell. `foreground` is the program that the shell started. It is empty while the shell waits for a command.
+`program` is the first program of the pane, such as the shell. `foreground` is the program that the shell started. It is empty while the shell waits for a command. `remote` is true while a program controls the pane.
 
 ## Tabs and panes
 
@@ -78,6 +78,8 @@ printf 'echo hi\n' | kaiju ctl send --pane=2     # read standard input
 kaiju ctl send --pane=2 --paste --enter < prompt.md   # a text with 2 or more lines, as one paste
 kaiju ctl action fullscreen                      # run an action of the settings
 ```
+
+A pane that you open or type in shows the label `REMOTE` to the user. The label ends when the user types there, or 60 seconds after your last command for the pane.
 
 ## Run a command in a side pane and read its output
 
@@ -228,6 +230,7 @@ printf '{"op":"split","direction":"right"}\n' | socat - UNIX-CONNECT:"$KAIJU_SOC
 
 - Change one window with `kaiju ctl`. Change the settings file only when the user asks for a permanent change.
 - Do not close a tab or a pane that you did not open.
+- If `remote` is false less than 60 seconds after your last command for the pane, the user typed there. Ask the user before you send more keys to it.
 - Before you send keys to a pane, look at it with `kaiju ctl --json ls` and `kaiju ctl get-text`. A program in the pane receives the keys.
 - Do not turn on the broadcast mode unless the user asks for it. If it is on, your keys go to all panes of the tab.
 - Do not install or turn on a plugin pack from the internet unless the user asks for it. A pack runs programs with the rights of the user.

@@ -18,6 +18,7 @@
 
 typedef struct {
     int fd;
+    pid_t pid;
     uint32_t req_id;
     char *in;
     size_t in_len, in_cap;
@@ -129,7 +130,7 @@ static void on_client_read(int fd, void *data) {
     kj_unwatch_fd(fd);
     c->req_id = next_req_id++;
     if (c->req_id == 0) c->req_id = next_req_id++;
-    kj_push((KjEvent){.kind = EV_CTL, .a = c->req_id}, c->in, len);
+    kj_push((KjEvent){.kind = EV_CTL, .a = c->req_id, .b = (uint32_t)c->pid}, c->in, len);
 }
 
 static void on_accept(int fd, void *data) {
@@ -147,6 +148,9 @@ static void on_accept(int fd, void *data) {
         CtlClient *c = calloc(1, sizeof *c);
         if (!c) { close(cfd); continue; }
         c->fd = cfd;
+        struct ucred peer = {0};
+        socklen_t peer_len = sizeof peer;
+        if (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &peer, &peer_len) == 0) c->pid = peer.pid;
         clients[slot] = c;
         kj_watch_fd(cfd, on_client_read, c);
     }

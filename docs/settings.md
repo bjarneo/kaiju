@@ -176,6 +176,12 @@ inhibit-when-focused = true
 command = notify-send ${title} ${body}
 ```
 
+## Remote control
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `remote-control-label` | `true` | Show the label `REMOTE` on a pane while a program [controls it](scripting.md#the-label-remote) with `kaiju ctl` |
+
 ## Programs and environment
 
 | Setting | Default | Meaning |
