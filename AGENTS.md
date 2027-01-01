@@ -31,8 +31,8 @@ blood lint
 - After a change in `native/`, build before you test. When the C code has an error, each test tries to compile it again, and this needs minutes.
 - To run one test, use `blood test --release -k "part of its name"`.
 - `blood lint` also shows findings in older code, and its exit code is then 1. Correct the findings in your code.
-- `make` builds the release in `build/kaiju`.
-- Put a test next to the code that it tests. A test of a bug fix must fail without the fix.
+- `make` builds the release in `build/kaiju`. `make check` starts it without a screen, and checks `kaiju ctl`, a plugin pack and real panes in 1 second. Run it after a change of processes, the socket, panes or plugins.
+- Put a test next to the code that it tests. A test that needs a program in a pane belongs in `tests/window.sh`. A test of a bug fix must fail without the fix.
 
 Then look at the change in a window without a screen. It does not touch the windows of the user:
 

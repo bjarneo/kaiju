@@ -5,6 +5,7 @@
 ```sh
 make                          # build build/kaiju
 make test                     # run all tests
+make check                    # start a window without a screen, and check `kaiju ctl` in it
 .toolchain/blood bench        # run the 10 benchmarks
 ```
 
@@ -53,6 +54,7 @@ To control a window without a screen step by step, use [`--headless`](scripting.
 | `src/config.blood`, `src/keys.blood`, `src/main.blood` | The settings, the keys and the command line |
 | `src/bench.blood`, `src/parity_tests.blood`, `src/qa_sim_tests.blood`, `src/term_tests.blood`, `src/docs_tests.blood` | The benchmarks and the tests |
 | `native/` | C code for Wayland, EGL, PTY, sockets, fonts and pictures |
+| `tests/window.sh` | The checks of `make check`, with real panes |
 | `skills/kaiju/` | The agent skill |
 | `AGENTS.md` | The guide for coding agents that change Kaiju |
 | `tools/` | Generators for the width table, the app icon, the skill in the program and the Wayland protocols |
@@ -89,7 +91,7 @@ After a push to `main`, the workflow `.github/workflows/site.yml` builds the sit
 
 ## Release
 
-The workflow `.github/workflows/release.yml` builds Kaiju on x86_64 and arm64. It runs the tests, draws a window with each shader, and publishes the archives with their SHA-256 sums.
+The workflow `.github/workflows/release.yml` builds Kaiju on x86_64 and arm64. It runs `make test` and `make check`, draws a window with each shader, and publishes the archives with their SHA-256 sums.
 
 1. Set `VERSION` in `src/osc.blood`, and commit the change.
 2. Push a tag with the same version:

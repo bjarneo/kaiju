@@ -1425,6 +1425,7 @@ pub fn ctl_command_with_code(args: [str], initial_socket: str, mut code: u8) -> 
         "layout" | "action" | "shader" | "background" | "opacity" | "agent-state" => {
             if pos.is_empty() { return .Err("`kaiju ctl $op` needs a value") }
             req.value = pos[0].clone()
+            if op == "background" && !one_of(["none", "omarchy", "next", "previous"], pos[0]) { req.value = full_path(pos[0]) }
             if op == "shader" {
                 if req.scope.is_empty() && req.all { req.scope = "all" }
                 if req.scope == "pane" && !focused && req.pane == 0 { req.pane = caller_pane(socket) }

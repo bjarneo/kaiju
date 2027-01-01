@@ -401,6 +401,8 @@ kaijuclient -D "$PWD" -T "Build" -- make test
 
 `kaijuclient` returns the exit code of the program. It returns 220 when it cannot reach the server, and 230 for an error in the server.
 
+The windows of the server have no control socket, so `kaiju ctl` does not reach them. Without `--socket`, a command in such a window uses the newest other window.
+
 ## Agent skill
 
 The [agent skill](../skills/kaiju/SKILL.md) teaches these commands to a coding agent:

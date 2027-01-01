@@ -74,6 +74,9 @@ jobs:
       - name: Build Kaiju
         run: make BLOOD=.toolchain/blood
 
+      - name: Check a window without a screen
+        run: make check BLOOD=.toolchain/blood
+
       - name: Draw a window with each shader
         run: |
           for shader in $(build/kaiju --config=/dev/null shader list | sed 's/^[* ]*//; s/ .*//'); do

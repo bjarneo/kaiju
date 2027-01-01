@@ -4,7 +4,7 @@ PREFIX ?= $(HOME)/.local
 SOURCES := package.blood $(wildcard src/*.blood native/*.c native/*.h native/protocol/*)
 ID := org.omarchy.kaiju
 
-.PHONY: all test install uninstall clean
+.PHONY: all test check install uninstall clean
 
 all: build/kaiju
 
@@ -14,6 +14,9 @@ build/kaiju: $(SOURCES)
 
 test:
 	$(BLOOD) test --release
+
+check: build/kaiju
+	sh tests/window.sh build/kaiju
 
 install: build/kaiju
 	install -Dm755 build/kaiju $(DESTDIR)$(PREFIX)/bin/kaiju
