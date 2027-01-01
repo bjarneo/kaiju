@@ -31,6 +31,7 @@ pub shareable extern service Gl {
     fn texture_set(kind: u32, p: u32, v: i32) = "glTexParameteri"
     fn pixel_store(p: u32, v: i32) = "glPixelStorei"
     fn new_frames(n: i32, mut f: u32) = "glGenFramebuffers"
+    fn delete_frames(n: i32, f: u32) = "kj_delete_frames"
     fn bind_frame(kind: u32, f: u32) = "glBindFramebuffer"
     fn frame_texture(kind: u32, a: u32, t: u32, id: u32, level: i32) = "glFramebufferTexture2D"
     fn copy_frame(x0: i32, y0: i32, x1: i32, y1: i32, tx0: i32, ty0: i32, tx1: i32, ty1: i32, mask: u32, filter: u32) = "glBlitFramebuffer"
@@ -193,6 +194,18 @@ pub shareable extern service Sys {
     fn server_reply(client_id: u32, data: [u8], close_after: bool) = "kj_server_reply"
     fn server_stop() = "kj_server_stop"
     fn client_run(sock_path: [u8], req: [u8], no_wait: bool) -> i32 = "kj_client_run"
+    fn is_tty() -> bool = "kj_is_tty"
+    fn term_cols() -> u32 = "kj_term_cols"
+    fn sleep_ms(ms: u32) = "kj_sleep_ms"
+    fn self_exe(mut to: [u8]) -> u64 = "kj_self_exe"
+    fn arch(mut to: [u8]) -> u64 = "kj_arch"
+    fn file_size(path: [u8]) -> i64 = "kj_file_size"
+    fn wall_time() -> u64 = "kj_wall_time"
+    fn can_write_dir(path: [u8]) -> bool = "kj_can_write_dir"
+    fn spawn_bg(args: [u8]) -> i32 = "kj_spawn_bg"
+    fn atomic_install(src: [u8], dst: [u8], mode: u32) -> bool = "kj_atomic_install"
+    fn symlink_atomic(target: [u8], linkpath: [u8]) -> bool = "kj_symlink_atomic"
+    fn read_line_stdin(mut to: [u8], mut out_len: u64) -> bool = "kj_read_line_stdin"
 }
 
 /// What Kaiju needs from the C side. `main` and the picture tests provide it.

@@ -29,9 +29,12 @@ Press `ctrl+shift+f1` in Kaiju to show all keys. The keys for panes and tabs are
 
 | Key | Action | Name for the settings |
 |---|---|---|
-| `ctrl+shift+s` | Choose a shader | `shaders` |
+| `ctrl+shift+s` | Choose a shader (`Tab`/`←→`: pane, window or all) | `shaders` |
 | `ctrl+shift+x` | Turn the shader of this window off or on | `toggle-shader` |
-| `ctrl+shift+period`, `ctrl+shift+comma` | Next and previous shader | `next-shader`, `previous-shader` |
+| `ctrl+shift+alt+x` | Turn the shader of this pane off or on | `toggle-pane-shader` |
+| `ctrl+shift+period`, `ctrl+shift+comma` | Next and previous shader (active scope) | `next-shader`, `previous-shader` |
+| `ctrl+shift+alt+period`, `ctrl+shift+alt+comma` | Next and previous shader for this pane | `next-pane-shader`, `previous-pane-shader` |
+| `ctrl+shift+alt+u` | Open the Kaiju update menu | `update` |
 | `ctrl+shift+b` | Choose a background | `backgrounds` |
 | `ctrl+shift+g` | Next background | `next-background` |
 | `ctrl+shift+o` | Turn the transparent mode on or off | `transparent` |
@@ -108,7 +111,7 @@ The other sections are `[search-bindings]`, `[mouse-bindings]`, `[url-bindings]`
 
 - Tabs and windows: `close-tab`, `minimize`, `maximize`, `quit`
 - Panes: `next-layout`, `previous-layout`, `swap-left`, `swap-right`, `swap-up`, `swap-down`
-- Look: `more-opaque`, `less-opaque`, `previous-background`, `color-theme-switch-dark`, `color-theme-switch-light`, `color-theme-toggle`
+- Look: `more-opaque`, `less-opaque`, `previous-background`, `toggle-shader-scope`, `next-window-shader`, `previous-window-shader`, `next-global-shader`, `previous-global-shader`, `color-theme-switch-dark`, `color-theme-switch-light`, `color-theme-toggle`
 - Scroll: `scroll-up`, `scroll-down`, `scroll-half-page-up`, `scroll-half-page-down`
 - Links: `show-urls-persistent`, `show-urls-copy`, `regex-launch:NAME`, `regex-copy:NAME`
 - Programs: `text:TEXT`, `pipe-visible:CMD`, `pipe-scrollback:CMD`, `pipe-selected:CMD`, `pipe-command-output:CMD`

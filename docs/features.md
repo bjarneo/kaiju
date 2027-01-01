@@ -1,6 +1,6 @@
 # Features
 
-This page lists the features of Kaiju 0.7. Each part links to the page with the details.
+This page lists the features of Kaiju 0.8. Each part links to the page with the details.
 
 ## Panes and tabs
 
@@ -16,7 +16,8 @@ Details: [Panes and layouts](panes.md).
 ## Look
 
 - **Shaders.** 19 shaders run on the graphics card. Kaiju starts without a shader. `ctrl+shift+s` opens the menu.
-- **One window.** Press `Shift+Enter` in the menu to set a shader for one window. `ctrl+shift+x` turns it off and on.
+- **Per pane or per window.** Toggle the target scope (`this pane`, `this window`, or `all windows`) with `Tab` or `←`/`→` in the menu. `ctrl+shift+x` toggles the window shader and `ctrl+shift+alt+x` toggles the active pane's shader.
+- **Live updater.** When a new release is live, Kaiju shows an `↑ vX.Y.Z` badge you can click — or run `kaiju update` to download with a live progress bar, verify SHA-256, and swap the binary atomically.
 - **Your own shaders.** Kaiju runs Shadertoy and Ghostty shaders. Open windows load the file again when you save it.
 - **Colors.** Kaiju uses the 16 colors of the Omarchy theme, and it follows a theme change. You can also set a dark theme and a light theme.
 - **Transparency.** `ctrl+shift+o` turns the transparent mode on or off. The compositor can blur the desktop behind the window.

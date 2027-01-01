@@ -20,7 +20,7 @@ Click the picture to see the film with sound.
 ## Features
 
 - **Panes and tabs.** Split to the right or down, or choose one of 9 layouts. Tabs show numbered labels, with optional kanji numbers.
-- **Shaders.** 19 looks, from an old green monitor to a Game Boy screen. Shadertoy and Ghostty shaders also work.
+- **Shaders.** 19 looks, from an old green monitor to a Game Boy screen — runnable per split pane, per window, or across all windows. Shadertoy and Ghostty shaders also work.
 - **Glass and pictures.** Make the window transparent, or put a picture behind the text.
 - **Command palette.** Find an action, a tab, a shader or a layout by its name.
 - **Sessions.** Save your tabs, folders and layouts, and open them again later.
@@ -32,6 +32,7 @@ Click the picture to see the film with sound.
 - **Scripts.** `kaiju ctl` opens panes, sends keys, reads text and prints events.
 - **Links and search.** Open links from the keyboard, search the scrollback, and send output to any program.
 - **Server mode.** Run all windows in one process.
+- **Self-updater.** Click the live `↑ vX.Y.Z` badge or run `kaiju update` for a live download bar, SHA-256 verification, and atomic install.
 
 The [full feature list](docs/features.md) has everything.
 
@@ -79,7 +80,8 @@ All open windows follow at once.
 
 | Key | Action |
 |---|---|
-| `ctrl+shift+s` | Choose a shader |
+| `ctrl+shift+s` | Choose a shader (`Tab`/`←→`: pane, window or all) |
+| `ctrl+shift+x`, `ctrl+shift+alt+x` | Toggle shader off/on (window, or active pane) |
 | `ctrl+shift+b` | Choose a background |
 | `ctrl+shift+o` | Turn the transparent mode on or off |
 | `ctrl+shift+t` | Open a tab |

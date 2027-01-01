@@ -108,24 +108,25 @@ kaiju ctl picker --title="Branch" "main|stable|main" "dev|new|dev"
 
 ## Look
 
-These commands change one window. They do not change the settings file:
+These commands change one window or one pane. They do not change the settings file:
 
 ```sh
-kaiju ctl shader <NAME|none|toggle|next|previous>
+kaiju ctl shader [--window|--pane[=ID]|--all] <NAME|none|toggle|next|previous|reset>
 kaiju ctl background <none|omarchy|FILE|next|previous>
 kaiju ctl opacity <0.0..1.0|toggle>
 kaiju ctl title [--pane=ID] "Text"
 kaiju ctl shader-var <0..7> <NUMBER>      # send a number to iPlugin[2] in the shader
 ```
 
-These commands change the settings file, and all windows follow:
+These commands change the settings file (or target one window/pane with `--window` / `--pane`):
 
 ```sh
-kaiju shader <NAME|list|next|previous>
+kaiju shader [--window|--pane[=ID]|--all] <NAME|list|toggle|next|previous|reset>
 kaiju background <none|omarchy|FILE|list|next>
 kaiju layout <NAME|none|list>
 kaiju opacity <0.0..1.0>
 kaiju set <KEY> <VALUE>
+kaiju update [--check|--yes|--force]
 ```
 
 The shaders are `kaiju`, `phosphor`, `matrix`, `trinitron`, `plasma`, `vhs`, `hologram`, `neon`, `aurora`, `rain`, `paper`, `ember`, `snow`, `starfield`, `water`, `amber`, `gameboy`, `blueprint`, `cyber` and `none`. The default is `none`.

@@ -32,8 +32,8 @@ Input and actions:
   send [--pane=ID] [--enter] [--raw] [TEXT...]   Send text (or stdin) to a pane
   action <NAME>                                  Run any keybinding action
 
-Per-window appearance (does not overwrite global config):
-  shader <NAME|none|toggle|next|previous>
+Per-window and per-pane appearance (does not overwrite global config unless --all):
+  shader [--window|--pane[=ID]|--all] <NAME|none|toggle|next|previous|reset>
   background <none|omarchy|FILE|next>
   opacity <NUMBER|toggle>
   title [--pane=ID] <TEXT>
@@ -72,6 +72,8 @@ pub struct CtlPane {
     pub ended: bool = false
     pub status: i32 = -1
     pub bell: bool = false
+    pub shader: str = ""
+    pub shader_override: bool = false
 }
 
 @derive(std.Json)
@@ -91,6 +93,8 @@ pub struct CtlStatus {
     pub version: str = ""
     pub socket: str = ""
     pub shader: str = ""
+    pub pane_shader: str = ""
+    pub shader_scope: str = ""
     pub background: str = ""
     pub opacity: f32 = 1.0
     pub fullscreen: bool = false
@@ -165,6 +169,7 @@ priv struct CtlRequest {
     layout: str = ""
     title: str = ""
     value: str = ""
+    scope: str = ""
     text: str = ""
     id: str = ""
     color: str = ""
@@ -215,6 +220,7 @@ priv fn decode_request(raw: [u8]) -> Result<CtlRequest, str> {
             layout: cur.str_or("layout", "")?
             title: cur.str_or("title", "")?
             value: cur.str_or("value", "")?
+            scope: cur.str_or("scope", "")?
             text: cur.str_or("text", "")?
             id: cur.str_or("id", "")?
             color: cur.str_or("color", "")?
@@ -317,7 +323,7 @@ priv fn App.ctl_run(mut a: App, req: CtlRequest) -> str needs { Host, std.sys.Fs
             let tid = if a.tabs.is_empty() { 0 } else { a.tab + 1 }
             ctl_ok(pid, tid, req.value)
         }
-        "shader" => a.ctl_shader(req.value),
+        "shader" => a.ctl_shader(req),
         "background" => a.ctl_background(req.value),
         "opacity" => a.ctl_opacity(req.value),
         "title" => a.ctl_title(req),
@@ -444,7 +450,9 @@ priv fn App.ctl_session(mut a: App, req: CtlRequest) -> str needs { Host, std.sy
 }
 
 priv fn App.ctl_status(a: App) -> str {
-    let shader = if a.gl_ready && a.r.look < a.r.looks.len() { a.r.looks[a.r.look].name.clone() } else { a.active_shader_name() }
+    let shader = if a.gl_ready && a.r.look < a.r.looks.len() { a.r.looks[a.r.look].name.clone() } else { a.window_shader_name() }
+    let pane_shader = if !a.panes.is_empty() { a.pane_shader_name(a.at) } else { shader.clone() }
+    let shader_scope = shader_scope_name(a.effective_shader_scope())
     let layout = if a.tab < a.tabs.len() {
         if a.tabs[a.tab].plan is .Some(p) { p.name.clone() } else { "none" }
     } else { "none" }
@@ -455,6 +463,8 @@ priv fn App.ctl_status(a: App) -> str {
         version: VERSION.clone()
         socket: a.socket.clone()
         shader
+        pane_shader
+        shader_scope
         background: a.cfg.background.clone()
         opacity: a.opacity()
         fullscreen: a.fullscreen
@@ -498,6 +508,8 @@ priv fn App.ctl_ls(a: App) -> str needs { Host } {
             ended: p.ended
             status: p.status
             bell: p.bell
+            shader: a.pane_shader_name(i)
+            shader_override: !p.shader_local.is_empty()
         })
     }
     let pid = if a.panes.is_empty() { 0 } else { a.panes[a.at].id }
@@ -612,41 +624,83 @@ priv fn App.ctl_send(mut a: App, req: CtlRequest) -> str needs { Host } {
     ctl_ok(a.panes[i].id, a.tab_of_pane(a.panes[i].id), "${out.len()}")
 }
 
-priv fn App.ctl_shader(mut a: App, value: str) -> str needs { Host, std.sys.Fs } {
-    if value == "toggle" {
-        a.toggle_shader()
-        let active = if a.gl_ready && a.r.look < a.r.looks.len() { a.r.looks[a.r.look].name.clone() } else { a.active_shader_name() }
-        return ctl_ok(a.panes[a.at].id, a.tab + 1, active)
+priv fn App.ctl_shader(mut a: App, req: CtlRequest) -> str needs { Host, std.sys.Fs } {
+    let scope: ShaderScope = if !req.scope.is_empty() {
+        let .Some(sc) = parse_shader_scope(req.scope) else { return ctl_err("Invalid shader scope `${req.scope}`. Use `pane`, `window`, or `all`") }
+        sc
+    } else if req.all {
+        ShaderScope.All
+    } else if req.pane > 0 {
+        ShaderScope.Pane
+    } else {
+        ShaderScope.Window
     }
+    let pane_idx: u64 = if scope == .Pane {
+        match a.resolve_pane(req.pane) { .Ok(i) => i, .Err(e) => return ctl_err(e) }
+    } else if !a.panes.is_empty() { a.at } else { 0 }
+    let pid = if pane_idx < a.panes.len() { a.panes[pane_idx].id } else { 0 }
+    let tid = if pid > 0 { a.tab_of_pane(pid) } else if !a.tabs.is_empty() { a.tab + 1 } else { 0 }
+    let value = req.value.clone()
+
+    if value == "toggle" {
+        match scope {
+            .Pane => {
+                a.toggle_pane_shader(pane_idx)
+                return ctl_ok(pid, tid, a.pane_shader_name(pane_idx))
+            }
+            .Window => {
+                a.toggle_shader()
+                let active = if a.gl_ready && a.r.look < a.r.looks.len() { a.r.looks[a.r.look].name.clone() } else { a.window_shader_name() }
+                return ctl_ok(pid, tid, active)
+            }
+            .All => {
+                if a.cfg.shader != "none" && !a.cfg.shader.is_empty() {
+                    a.shader_saved = a.cfg.shader.clone()
+                    let _ = a.apply_shader_scope(.All, "none", pane_idx)
+                    a.say("shader off (all windows)")
+                    return ctl_ok(pid, tid, "none")
+                }
+                if !a.shader_saved.is_empty() && a.shader_saved != "none" {
+                    let target = a.shader_saved.clone()
+                    if !a.apply_shader_scope(.All, target, pane_idx) { return ctl_err("The graphics driver rejected shader `$target`") }
+                    a.say("shader: $target (all windows)")
+                    return ctl_ok(pid, tid, target)
+                }
+                return ctl_err("No shader active to toggle")
+            }
+        }
+    }
+
+    if value == "reset" || value == "inherit" || value == "default" {
+        return match scope {
+            .Pane => ctl_ok(pid, tid, a.reset_pane_shader(pane_idx))
+            .Window => ctl_ok(pid, tid, a.reset_window_shader())
+            .All => {
+                let eff = a.reset_window_shader()
+                ctl_ok(pid, tid, eff)
+            }
+        }
+    }
+
     let name = value.clone()
     if name == "next" || name == "previous" {
-        let cur_idx = a.r.look
-        if !a.gl_ready {
-            let cur_name = a.active_shader_name()
-            for k in 0..a.r.looks.len() { if a.r.looks[k].name == cur_name { cur_idx = k } }
+        let cur_name = match scope {
+            .Pane => a.pane_shader_name(pane_idx)
+            .Window => if a.gl_ready && a.r.look < a.r.looks.len() { a.r.looks[a.r.look].name.clone() } else { a.window_shader_name() }
+            .All => a.cfg.shader.clone()
         }
+        let cur_idx = a.look_index(cur_name) ?? a.r.look
         let n = a.r.looks.len().to_i64()
         let by: i64 = if name == "next" { 1 } else { -1 }
         let next = ((cur_idx.to_i64() + by + n) % n).to_u64()
         name = a.r.looks[next].name.clone()
-    }
-    if name.contains("/") {
-        let path = expand(a.paths, name)
-        let .Some(code) = read_file(path) else { return ctl_err("There is no shader `$name`") }
-        let found = false
-        for i in 0..a.r.looks.len() {
-            if a.r.looks[i].name == name { a.r.looks[i] = file_look(path, code); a.r.looks[i].name = name.clone(); found = true }
-        }
-        if !found { let look = file_look(path, code); look.name = name.clone(); a.r.looks.push(move look) }
     } else {
-        let known = false
-        for look in a.r.looks { if look.name == name { known = true } }
-        if !known { return ctl_err("There is no shader `$name`") }
+        if a.ensure_shader_known(name) is .Err(e) { return ctl_err(e) }
     }
-    if name != "none" { a.shader_saved = name.clone() }
-    a.shader_local = name.clone()
-    if a.gl_ready && !a.use_shader(name) { return ctl_err("The graphics driver rejected shader `$name`") }
-    ctl_ok(a.panes[a.at].id, a.tab + 1, name)
+    if !a.apply_shader_scope(scope, name, pane_idx) {
+        return ctl_err("The graphics driver rejected shader `$name`")
+    }
+    ctl_ok(pid, tid, name)
 }
 
 priv fn App.ctl_background(mut a: App, value: str) -> str needs { Host, std.sys.Fs } {
@@ -821,13 +875,32 @@ pub fn ctl_command(args: [str], initial_socket: str) -> Result<str, str> needs {
         }
         if a == "-h" || a == "--help" { return .Ok(CTL_HELP.clone()) }
         if a == "--all" { req.all = true; continue }
+        if a == "--global" { req.all = true; req.scope = "all"; continue }
+        if a == "--window" || a == "--this" || a == "--local" { req.scope = "window"; continue }
+        if a == "--pane" {
+            if op == "shader" {
+                req.scope = "pane"
+                if j < sub.len() {
+                    let pid = std.num.parse_u64(sub[j]) ?? 0
+                    if pid > 0 { req.pane = pid; j += 1 }
+                }
+                continue
+            }
+            let (_, v) = parse_flag_val(a, sub, mut j)?
+            req.pane = std.num.parse_u64(v) ?? return .Err("`--pane=$v` must be a pane id")
+            continue
+        }
         if a == "--fill" { req.fill = true; continue }
         if a == "--enter" { req.enter = true; continue }
         if a == "--raw" { req.raw = true; continue }
         if a.starts_with("--") {
             let (k, v) = parse_flag_val(a, sub, mut j)?
             match k {
-                "pane" => { req.pane = std.num.parse_u64(v) ?? return .Err("`--pane=$v` must be a pane id") }
+                "pane" => {
+                    req.pane = std.num.parse_u64(v) ?? return .Err("`--pane=$v` must be a pane id")
+                    if op == "shader" && req.scope.is_empty() { req.scope = "pane" }
+                }
+                "scope" => { req.scope = v }
                 "tab" => { req.tab = std.num.parse_u64(v) ?? return .Err("`--tab=$v` must be a tab number") }
                 "lines" => { req.lines = std.num.parse_u64(v) ?? return .Err("`--lines=$v` must be a number") }
                 "direction" | "dir" => { req.direction = v }
@@ -871,6 +944,18 @@ pub fn ctl_command(args: [str], initial_socket: str) -> Result<str, str> needs {
         "layout" | "action" | "shader" | "background" | "opacity" => {
             if pos.is_empty() { return .Err("`kaiju ctl $op` needs a value") }
             req.value = pos[0].clone()
+            if op == "shader" {
+                if req.scope.is_empty() && req.all { req.scope = "all" }
+                if req.scope == "pane" && req.pane == 0 {
+                    let env_sock = std.sys.Env.var_non_empty("KAIJU_SOCKET") ?? ""
+                    if socket.is_empty() || (!env_sock.is_empty() && socket == env_sock) {
+                        if std.sys.Env.var_non_empty("KAIJU_PANE") is .Some(ep) {
+                            let pid = std.num.parse_u64(ep) ?? 0
+                            if pid > 0 { req.pane = pid }
+                        }
+                    }
+                }
+            }
         }
         "broadcast" => {
             if !pos.is_empty() { req.value = pos[0].clone() }
@@ -932,7 +1017,8 @@ priv fn format_human(op: str, resp: str) -> Result<str, str> {
             "new-tab" | "split" => .Ok("${c.u64_or("pane", 0)?}"),
             "status" => {
                 let s = std.json.decode<CtlStatus>(resp)?
-                .Ok("socket = ${s.socket}\nshader = ${s.shader}\nbackground = ${s.background}\nopacity = ${s.opacity}\nlayout = ${s.layout}\ntab = ${s.tab}/${s.tabs}\npane = ${s.pane} (${s.panes} total)\ntitle = ${s.title}")
+                let extra = if !s.pane_shader.is_empty() && s.pane_shader != s.shader { "\npane-shader = ${s.pane_shader}" } else { "" }
+                .Ok("socket = ${s.socket}\nshader = ${s.shader}$extra\nbackground = ${s.background}\nopacity = ${s.opacity}\nlayout = ${s.layout}\ntab = ${s.tab}/${s.tabs}\npane = ${s.pane} (${s.panes} total)\ntitle = ${s.title}")
             }
             "ls" => {
                 let data = std.json.decode<CtlLs>(resp)?
@@ -947,8 +1033,9 @@ priv fn format_human(op: str, resp: str) -> Result<str, str> {
                             if p.id != pid { continue }
                             let pm = if p.active { "*" } else { " " }
                             let fg = if p.foreground.is_empty() { "" } else { " [${p.foreground}]" }
+                            let sh = if p.shader_override { " {shader:${p.shader}}" } else { "" }
                             let st = if p.ended { " (ended:${p.status})" } else { "" }
-                            out.push("\n    $pm pane ${p.id}  ${p.cols}x${p.rows}  ${p.cwd}$fg$st")
+                            out.push("\n    $pm pane ${p.id}  ${p.cols}x${p.rows}  ${p.cwd}$fg$sh$st")
                         }
                     }
                 }
@@ -992,6 +1079,8 @@ test "ctl request json decodes partial payloads" {
     assert req.pane == 0 && !req.all
     let .Ok(simple) = decode_request("{\"op\":\"ls\"}") else { assert false; return }
     assert simple.op == "ls" && simple.cmd.is_empty()
+    let .Ok(sh) = decode_request("{\"op\":\"shader\",\"scope\":\"pane\",\"pane\":2,\"value\":\"matrix\"}") else { assert false; return }
+    assert sh.op == "shader" && sh.scope == "pane" && sh.pane == 2 && sh.value == "matrix"
     assert decode_request("{not json") is .Err(_)
 }
 

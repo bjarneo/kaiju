@@ -13,6 +13,18 @@ tar -xzf kaiju-*.tar.gz --strip-components=1 -C ~/.local
 ~/.local/bin/kaiju
 ```
 
+## Update
+
+Once installed, run:
+
+```sh
+kaiju update          # interactive updater with live download bar & SHA-256 check
+kaiju update --check  # check if a newer release is live
+kaiju update --yes    # install without prompting
+```
+
+When a newer version is live, open Kaiju windows also show a clickable `↑ vX.Y.Z` pill in the top-right (disable with `check-updates = false` in `~/.config/kaiju/config`).
+
 ## Build from source
 
 1. Install the packages. These names are for Arch.

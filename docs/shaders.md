@@ -6,12 +6,17 @@ A shader changes how the window looks. The text, the keys and the programs stay 
 
 ## Choose a shader
 
-Press `ctrl+shift+s` to open the menu. The window shows each shader while you move through the list.
+Press `ctrl+shift+s` to open the menu. The terminal shows each shader live while you move through the list.
+
+You can run shaders **per pane**, **per window**, or **for all windows**. In the menu, press `Tab` or `Left`/`Right` to toggle the target scope (`this pane` when split, `this window`, or `all windows`):
 
 | Key in the menu | Result |
 |---|---|
-| `Enter` | Set the shader for all windows |
-| `Shift+Enter` or `Alt+Enter` | Set the shader for this window only |
+| `Tab`, `Left` / `Right` | Toggle scope (`this pane` / `this window` / `all windows`) |
+| `Enter` | Set the shader for the active scope |
+| `Shift+Enter` | Set the shader for this window only |
+| `Alt+Enter` | Set the shader for this pane only |
+| `Ctrl+Enter` | Set the shader for all windows |
 | `Escape` | Go back to the shader from before |
 
 These keys work without the menu:
@@ -19,16 +24,23 @@ These keys work without the menu:
 | Key | Result |
 |---|---|
 | `ctrl+shift+x` | Turn the shader of this window off or on |
-| `ctrl+shift+period`, `ctrl+shift+comma` | Go to the next or the previous shader |
+| `ctrl+shift+alt+x` | Turn the shader of this pane off or on |
+| `ctrl+shift+period`, `ctrl+shift+comma` | Next or previous shader (active scope) |
+| `ctrl+shift+alt+period`, `ctrl+shift+alt+comma` | Next or previous shader for this pane only |
+
+You can set the default scope in `~/.config/kaiju/config` with `shader-scope = auto` (`pane` when split, `window` otherwise), `pane`, `window`, or `all`.
 
 You can also use the command line:
 
 ```sh
-kaiju shader matrix        # all windows
-kaiju shader next          # all windows
-kaiju ctl shader matrix    # this window only
-kaiju ctl shader toggle    # this window only
-kaiju --shader=matrix      # a new window
+kaiju shader matrix                # all windows
+kaiju shader --window matrix       # this window only
+kaiju shader --pane matrix         # this pane only (or --pane=ID)
+kaiju shader toggle                # toggle this window off or on
+kaiju shader --pane toggle         # toggle this pane off or on
+kaiju shader --pane reset          # inherit window shader again
+kaiju ctl shader --pane=2 amber    # target a specific pane via ctl
+kaiju --shader=matrix              # a new window
 ```
 
 ## The 19 shaders

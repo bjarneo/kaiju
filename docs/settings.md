@@ -116,7 +116,13 @@ The menu on `ctrl+shift+b` lists the pictures of the Omarchy theme and the pictu
 
 ## Shader
 
-`shader`, `shader-glow`, `shader-curve`, `shader-lines`, `shader-noise`, `animation` and `animation-fps` are in [Shaders](shaders.md).
+`shader`, `shader-scope`, `shader-glow`, `shader-curve`, `shader-lines`, `shader-noise`, `animation` and `animation-fps` are in [Shaders](shaders.md).
+
+## Updates
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `check-updates` | `true` | Check GitHub Releases in the background (cached 6h) and show an `↑ vX.Y.Z` pill when a new version is live |
 
 ## Cursor, mouse and scroll
 

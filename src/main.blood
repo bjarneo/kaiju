@@ -8,12 +8,13 @@ Usage:
   kaiju --server[=PATH|FD] [options]
   kaiju client [options] [-- program arguments...]
   kaiju ctl [--socket=PATH] [--json] <command> [options]
-  kaiju shader [list | next | previous | NAME | new NAME [--shadertoy]]
+  kaiju shader [--window|--pane[=ID]|--all] [list | toggle | next | previous | reset | NAME | new NAME [--shadertoy]]
   kaiju layout [list | next | previous | none | NAME | new NAME]
   kaiju plugin [list | enable NAME | disable NAME | new NAME | install SRC | remove NAME]
   kaiju background [list | next | none | omarchy | FILE]
   kaiju opacity NUMBER
   kaiju set KEY VALUE
+  kaiju update [--check | --yes | --force | --version=X.Y.Z]
 
 Options:
   -e PROGRAM ...                  Run a program instead of the shell
@@ -58,6 +59,8 @@ priv struct Line {
     log_level: i32 = 1
     log_color: i32 = 2
     no_syslog: bool = false
+    shader_scope: str = ""
+    shader_pane: u64 = 0
 }
 
 priv fn parse_log_level(v: str) -> Option<i32> {
@@ -135,6 +138,24 @@ priv fn read_line(args: [str]) -> Result<Line, str> {
         if !arg.starts_with("--") { line.words.push(arg); continue }
         if arg == "--log-colorize" { line.log_color = 1; continue }
         if arg == "--shadertoy" || arg == "--ghostty" { line.words.push("shadertoy"); continue }
+        if arg == "--window" || arg == "--this" || arg == "--local" { line.shader_scope = "window"; continue }
+        if arg == "--all" || arg == "--global" { line.shader_scope = "all"; continue }
+        if arg == "--pane" {
+            line.shader_scope = "pane"
+            if i < args.len() {
+                let pid = std.num.parse_u64(args[i]) ?? 0
+                if pid > 0 { line.shader_pane = pid; i += 1 }
+            }
+            continue
+        }
+        if arg.starts_with("--pane=") {
+            line.shader_scope = "pane"
+            let v = arg[7..].clone()
+            line.shader_pane = std.num.parse_u64(v) ?? return .Err("`--pane=$v` must be a pane id")
+            continue
+        }
+        if arg == "--scope" { line.shader_scope = need_val(arg, args, mut i)?; continue }
+        if arg.starts_with("--scope=") { line.shader_scope = arg[8..].clone(); continue }
         let at = arg.find("=") ?? arg.len()
         let key = arg[2..at].clone()
         let value = if at < arg.len() { arg[at + 1..].clone() } else if i < args.len() { i += 1; args[i - 1].clone() } else { return .Err("`$arg` needs a value") }
@@ -294,13 +315,13 @@ overflow = last
 "
 
 pub fn valid_custom_name(name: str) -> bool {
-    if name.is_empty() || name == "none" || name == "list" || name == "next" || name == "previous" || name == "new" { return false }
+    if name.is_empty() || name == "none" || name == "list" || name == "next" || name == "previous" || name == "new" || name == "toggle" || name == "reset" || name == "inherit" { return false }
     if name.contains("/") || name.contains("\\") || name.contains("..") { return false }
     true
 }
 
 /// Do a command such as `kaiju shader next` or `kaiju layout new dev`. Return a message, or `.None` when the words are not a command.
-priv fn command(line: Line) -> Option<Result<str, str>> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+priv fn command(line: Line) -> Option<Result<str, str>> needs { Sys, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     if line.words.is_empty() { return .None }
     let paths = Paths.new(line.start.config)
     let cfg = load_config(paths, line.start)
@@ -326,6 +347,33 @@ priv fn command(line: Line) -> Option<Result<str, str>> needs { std.sys.Fs, std.
         }
         return .Some(.Ok("Created $path\nRun `kaiju shader $name` or press ctrl+shift+s to use it.\n"))
     }
+    if verb == "shader" {
+        let scope_str = line.shader_scope.clone()
+        if !scope_str.is_empty() && parse_shader_scope(scope_str) is .None {
+            return .Some(.Err("Invalid shader scope `$scope_str`. Use `--pane`, `--window`, or `--all`"))
+        }
+        let is_local = scope_str == "window" || scope_str == "pane" || what == "toggle" || what == "reset" || what == "inherit"
+        if what != "list" && is_local {
+            let eff_scope = if scope_str.is_empty() { "window" } else { scope_str.clone() }
+            let ctl_args: Vec<str> = ["shader"]
+            if eff_scope == "pane" {
+                if line.shader_pane > 0 { ctl_args.push("--pane=${line.shader_pane}") } else { ctl_args.push("--pane") }
+            } else if eff_scope == "all" {
+                ctl_args.push("--all")
+            } else {
+                ctl_args.push("--window")
+            }
+            ctl_args.push(what.clone())
+            let res = ctl_command(ctl_args, line.start.socket)
+            return .Some(match res {
+                .Ok(val) => {
+                    let tag = if eff_scope == "pane" { if line.shader_pane > 0 { "pane ${line.shader_pane}" } else { "this pane" } } else if eff_scope == "all" { "all windows" } else { "this window" }
+                    .Ok("shader ($tag) = $val\n")
+                }
+                .Err(e) => .Err(e)
+            })
+        }
+    }
     if verb == "layout" && what == "new" {
         if line.words.len() < 3 { return .Some(.Err("Give a layout name, such as `kaiju layout new dev`")) }
         let name = line.words[2].clone()
@@ -350,6 +398,27 @@ priv fn command(line: Line) -> Option<Result<str, str>> needs { std.sys.Fs, std.
         "shader" => {
             key = "shader"
             now = cfg.shader.clone()
+            if line.shader_scope == "window" || line.shader_scope == "pane" {
+                let res = ctl_command(["--json", "status"], line.start.socket)
+                if res is .Ok(raw) {
+                    try {
+                        let c = std.json.Cursor.new(raw)
+                        if c.bool_or("ok", false)? {
+                            let s = if line.shader_scope == "pane" { c.str_or("pane_shader", "")? } else { c.str_or("shader", "")? }
+                            if !s.is_empty() { now = s }
+                        }
+                    } catch { std.json.Bad { .. } => {} }
+                }
+                if line.shader_scope == "pane" && line.shader_pane > 0 {
+                    let ls_res = ctl_command(["--json", "ls"], line.start.socket)
+                    if ls_res is .Ok(raw) {
+                        try {
+                            let data = std.json.decode<CtlLs>(raw)?
+                            for p in data.panes { if p.id == line.shader_pane && !p.shader.is_empty() { now = p.shader.clone() } }
+                        } catch { std.json.Bad { .. } => {} }
+                    }
+                }
+            }
             for look in load_looks(paths, cfg) { names.push(look.name.clone()); notes.push(look.note.clone()) }
         }
         "layout" => {
@@ -430,6 +499,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
     if args.len() > 0 && args[0] == "client" {
         return provide { Sys } { client_command(args[1..]) }
     }
+    if args.len() > 0 && args[0] == "update" {
+        return provide { Sys } { update_command(args[1..]) }
+    }
     if find_ctl(args) is .Some((sock, from)) {
         let answer = provide { Sys } { ctl_command(args[from..], sock) }
         return match answer {
@@ -447,7 +519,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
         for prob in cfg.problems { std.sys.Stdio.eprintln("kaiju: config error: $prob") }
         return 230
     }
-    if command(line) is .Some(answer) {
+    if provide { Sys } { command(line) } is .Some(answer) {
         return match answer { .Ok(text) => { say(text); 0 }, .Err(text) => { std.sys.Stdio.eprintln("kaiju: $text"); 2 } }
     }
     provide { Sys } { Sys.log_config(line.log_level, line.log_color, line.server_mode && !line.no_syslog) }
@@ -481,6 +553,22 @@ test "foot-compatible cli options" {
     assert l1.check_config && l1.start.config == "/tmp/k.conf" && l1.start.settings.len() == 4
     let .Ok(l2) = read_line(["--server=/tmp/k.sock", "-p", "/tmp/k.pid", "-S", "-d", "info"]) else { assert false; return }
     assert l2.server_mode && l2.server_sock == "/tmp/k.sock" && l2.print_pid == "/tmp/k.pid" && l2.no_syslog && l2.log_level == 0
+}
+
+test "shader cli scope flags and reserved names" {
+    let .Ok(l1) = read_line(["shader", "--window", "matrix"]) else { assert false; return }
+    assert l1.words.len() == 2 && l1.words[0] == "shader" && l1.words[1] == "matrix" && l1.shader_scope == "window"
+    let .Ok(l2) = read_line(["shader", "--pane", "amber"]) else { assert false; return }
+    assert l2.words.len() == 2 && l2.words[1] == "amber" && l2.shader_scope == "pane" && l2.shader_pane == 0
+    let .Ok(l3) = read_line(["shader", "--pane=3", "toggle"]) else { assert false; return }
+    assert l3.words.len() == 2 && l3.words[1] == "toggle" && l3.shader_scope == "pane" && l3.shader_pane == 3
+    let .Ok(l4) = read_line(["shader", "--pane", "2", "next"]) else { assert false; return }
+    assert l4.words.len() == 2 && l4.words[1] == "next" && l4.shader_scope == "pane" && l4.shader_pane == 2
+    let .Ok(l5) = read_line(["shader", "--all", "cyber"]) else { assert false; return }
+    assert l5.words.len() == 2 && l5.words[1] == "cyber" && l5.shader_scope == "all"
+    let .Ok(l6) = read_line(["shader", "--scope=pane", "reset"]) else { assert false; return }
+    assert l6.words.len() == 2 && l6.words[1] == "reset" && l6.shader_scope == "pane"
+    assert !valid_custom_name("toggle") && !valid_custom_name("reset") && !valid_custom_name("inherit") && valid_custom_name("wave")
 }
 
 priv fn say(text: str) needs { std.sys.Stdio } {

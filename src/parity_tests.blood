@@ -548,14 +548,81 @@ test "custom shaders: @kaiju metadata directives, preamble stripping, built-in o
     assert rain_checked
 }
 
-test "per-window shader toggle binding and action parsing" {
+test "per-window and per-pane shader bindings, scope config, and update action parsing" {
     assert parse_action("toggle-shader") is .Some(.ToggleShader)
+    assert parse_action("toggle-pane-shader") is .Some(.TogglePaneShader)
+    assert parse_action("toggle-shader-scope") is .Some(.ToggleShaderScope)
+    assert parse_action("next-pane-shader") is .Some(.NextPaneShader(1))
+    assert parse_action("previous-pane-shader") is .Some(.NextPaneShader(-1))
+    assert parse_action("next-window-shader") is .Some(.NextWindowShader(1))
+    assert parse_action("previous-window-shader") is .Some(.NextWindowShader(-1))
+    assert parse_action("next-global-shader") is .Some(.NextGlobalShader(1))
+    assert parse_action("previous-global-shader") is .Some(.NextGlobalShader(-1))
+    assert parse_action("update") is .Some(.Update)
+    assert parse_shader_scope("pane") is .Some(.Pane)
+    assert parse_shader_scope("window") is .Some(.Window)
+    assert parse_shader_scope("this") is .Some(.Window)
+    assert parse_shader_scope("local") is .Some(.Window)
+    assert parse_shader_scope("all") is .Some(.All)
+    assert parse_shader_scope("global") is .Some(.All)
+    assert parse_shader_scope("bogus") is .None
+    assert shader_scope_name(.Pane) == "pane" && shader_scope_label(.Pane) == "this pane"
+    assert shader_scope_name(.Window) == "window" && shader_scope_label(.Window) == "this window"
+    assert shader_scope_name(.All) == "all" && shader_scope_label(.All) == "all windows"
+
     let cfg = Config.new()
+    assert cfg.shader_scope == "auto" && cfg.check_updates
+    assert cfg.set("shader-scope", "pane") && cfg.shader_scope == "pane"
+    assert cfg.set("shader-scope", "window") && cfg.shader_scope == "window"
+    assert cfg.set("shader-scope", "all") && cfg.shader_scope == "all"
+    assert cfg.set("shader-scope", "auto") && cfg.shader_scope == "auto"
+    assert !cfg.set("shader-scope", "invalid")
+    assert cfg.set("check-updates", "false") && !cfg.check_updates
+    assert cfg.set("check-updates", "true") && cfg.check_updates
+
     let has_toggle = false
+    let has_pane_toggle = false
+    let has_pane_next = false
+    let has_pane_prev = false
+    let has_update = false
     for b in cfg.keys {
         if b.action is .ToggleShader && b.sym == 'x' && b.mods == (CTRL | SHIFT) { has_toggle = true }
+        if b.action is .TogglePaneShader && b.sym == 'x' && b.mods == (CTRL | ALT | SHIFT) { has_pane_toggle = true }
+        if b.action is .NextPaneShader(1) && b.sym == 46 && b.mods == (CTRL | ALT | SHIFT) { has_pane_next = true }
+        if b.action is .NextPaneShader(-1) && b.sym == 44 && b.mods == (CTRL | ALT | SHIFT) { has_pane_prev = true }
+        if b.action is .Update && b.sym == 'u' && b.mods == (CTRL | ALT | SHIFT) { has_update = true }
     }
-    assert has_toggle
+    assert has_toggle && has_pane_toggle && has_pane_next && has_pane_prev && has_update
+}
+
+test "update cache persistence and dismissal" {
+    provide { std.sys.MemFs } {
+        let dir = "/mem/cache/kaiju"
+        let empty = read_update_cache_at(dir)
+        assert empty.latest.is_empty() && empty.checked_at == 0
+        write_update_cache_at(dir, UpdateCache { checked_at: 12345, latest: "0.9.0", url: "https://example/v0.9.0", notes: "test", dismissed: "" })
+        let got = read_update_cache_at(dir)
+        assert got.checked_at == 12345 && got.latest == "0.9.0" && got.dismissed.is_empty()
+        dismiss_update_version_at(dir, "v0.9.0")
+        let after = read_update_cache_at(dir)
+        assert after.dismissed == "0.9.0" && after.latest == "0.9.0"
+    }
+}
+
+test "session snapshot preserves per-pane shaders" {
+    let snap = SessionSnap {
+        name: "multi", shader: "neon", saved_at: 555
+        tabs: [SessionTabSnap {
+            layout: "main", title: "work", active: true
+            panes: [
+                SessionPaneSnap { cwd: "/tmp", title: "a", fg: "zsh", shader: "matrix" }
+                SessionPaneSnap { cwd: "/tmp", title: "b", fg: "zsh", shader: "amber" }
+            ]
+        }]
+    }
+    let encoded = std.json.encode(snap)
+    let decoded = try { std.json.decode<SessionSnap>(encoded)? } catch { std.json.Bad { .. } => { assert false; return } }
+    assert decoded.shader == "neon" && decoded.tabs[0].panes[0].shader == "matrix" && decoded.tabs[0].panes[1].shader == "amber"
 }
 
 test "built-in shaders include all 19 effects plus none last" {

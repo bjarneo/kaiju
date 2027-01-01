@@ -338,6 +338,7 @@ pub struct SessionPaneSnap {
     pub cwd: str = ""
     pub title: str = ""
     pub fg: str = ""
+    pub shader: str = ""
 }
 
 @derive(std.Json)
@@ -746,6 +747,7 @@ pub fn App.session_save(mut a: App, raw_name: str) -> Result<str, str> needs { H
                     cwd: a.pane_cwd(pi)
                     title: a.panes[pi].term.title.clone()
                     fg: a.pane_fg(pi)
+                    shader: a.panes[pi].shader_local.clone()
                 })
             }
         }
@@ -793,6 +795,18 @@ pub fn App.session_restore(mut a: App, raw_name: str) -> Result<str, str> needs 
                 let pcwd = if !st.panes[pi].cwd.is_empty() { st.panes[pi].cwd.clone() } else { a.folder() }
                 let ecmd: Vec<str> = []
                 let _ = a.split_custom("auto", pcwd, ecmd)
+            }
+            // Restore per-pane shaders for panes in this tab.
+            let ord = a.tabs[a.tab].order.clone()
+            for pi in 0..std.num.min(ord.len(), st.panes.len()) {
+                if !st.panes[pi].shader.is_empty() {
+                    if a.index(ord[pi]) is .Some(idx) {
+                        let sh = st.panes[pi].shader.clone()
+                        if sh != "none" { a.panes[idx].shader_saved = sh.clone() }
+                        a.panes[idx].shader_local = sh.clone()
+                        let _ = a.use_pane_shader(idx, sh)
+                    }
+                }
             }
         }
     }
@@ -1014,8 +1028,10 @@ pub fn App.palette_items(mut a: App) -> Vec<Item> {
         push_pal(mut out, mut a.plugins.palette_kinds, "AI Agents: Jump to next waiting agent", "Focus waiting AI pane", "action", "agent-jump")
     }
     // Core terminal actions
-    push_pal(mut out, mut a.plugins.palette_kinds, "Shader: Pick shader...", "ctrl+shift+s (Shift+Enter: this window)", "action", "shaders")
+    push_pal(mut out, mut a.plugins.palette_kinds, "Shader: Pick shader...", "ctrl+shift+s (Tab/←→: pane / window / all)", "action", "shaders")
     push_pal(mut out, mut a.plugins.palette_kinds, "Shader: Toggle off/on (this window)", "ctrl+shift+x", "action", "toggle-shader")
+    push_pal(mut out, mut a.plugins.palette_kinds, "Shader: Toggle off/on (this pane)", "ctrl+shift+alt+x", "action", "toggle-pane-shader")
+    push_pal(mut out, mut a.plugins.palette_kinds, "Shader: Cycle scope (pane / window / all)", "current: ${shader_scope_label(a.effective_shader_scope())}", "action", "toggle-shader-scope")
     push_pal(mut out, mut a.plugins.palette_kinds, "Layout: Pick pane layout...", "ctrl+shift+l", "action", "layouts")
     push_pal(mut out, mut a.plugins.palette_kinds, "Background: Pick image...", "ctrl+shift+b", "action", "backgrounds")
     push_pal(mut out, mut a.plugins.palette_kinds, "Window: Toggle transparency", "ctrl+shift+o", "action", "transparent")
@@ -1029,6 +1045,11 @@ pub fn App.palette_items(mut a: App) -> Vec<Item> {
     push_pal(mut out, mut a.plugins.palette_kinds, "Search: Scrollback search", "ctrl+shift+f", "action", "search")
     push_pal(mut out, mut a.plugins.palette_kinds, "URLs: Open keyboard URL hints", "ctrl+shift+y", "action", "show-urls-launch")
     push_pal(mut out, mut a.plugins.palette_kinds, "Config: Reload settings & plugins", "Hot reload", "reload", "")
+    if !a.update_available.is_empty() {
+        push_pal(mut out, mut a.plugins.palette_kinds, "Update: Install Kaiju v${a.update_available}...", "New release live (v$VERSION → v${a.update_available})", "action", "update")
+    } else {
+        push_pal(mut out, mut a.plugins.palette_kinds, "Update: Check for Kaiju updates...", "ctrl+shift+alt+u (current: v$VERSION)", "action", "update")
+    }
     // Open tabs
     for t in 0..a.tabs.len() {
         push_pal(mut out, mut a.plugins.palette_kinds, "Tab ${t + 1}: ${a.title_of(t)}", "${a.tabs[t].order.len()} pane(s)", "tab", "$t")
@@ -1040,9 +1061,11 @@ pub fn App.palette_items(mut a: App) -> Vec<Item> {
             push_pal(mut out, mut a.plugins.palette_kinds, "Plugin ${p.name}: $cname", p.description.clone(), "plugin_cmd", "${p.name}:$cname")
         }
     }
-    // Shaders (apply locally to this window)
+    // Shaders (apply to current terminal scope: this pane when split, or this window)
+    let pal_scope = a.effective_shader_scope()
+    let pal_tag = shader_scope_label(pal_scope)
     for look in a.r.looks {
-        push_pal(mut out, mut a.plugins.palette_kinds, "shader: ${look.name}", "${look.note} (this window)", "shader", look.name.clone())
+        push_pal(mut out, mut a.plugins.palette_kinds, "shader: ${look.name}", "${look.note} ($pal_tag)", "shader", look.name.clone())
     }
     // Layouts
     for preset in a.cfg.all_presets() {
@@ -1060,9 +1083,15 @@ pub fn App.exec_palette(mut a: App, idx: u64) needs { Host, std.sys.Fs } {
         "reload" => { if a.gl_ready { a.reload(); a.say("reloaded") } }
         "tab" => { let t = std.num.parse_u64(val) ?? return; a.go_tab(t) }
         "shader" => {
-            if val != "none" { a.shader_saved = val.clone() }
-            a.shader_local = val.clone()
-            if a.gl_ready && a.use_shader(val) { a.say("$val (this window)") }
+            let scope = a.effective_shader_scope()
+            if a.apply_shader_scope(scope, val, a.at) {
+                let tag = match scope {
+                    .Pane => if !a.panes.is_empty() { "pane ${a.panes[a.at].id}" } else { "this pane" }
+                    .Window => "this window"
+                    .All => "all windows"
+                }
+                a.say("$val ($tag)")
+            }
         }
         "layout" => {
             if a.cfg.preset(val) is .Some(p) { a.use_plan(p, false); a.say(val) }

@@ -16,8 +16,11 @@
 #include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
 
 // ---- Dedicated PTY reader thread + 4 MiB SPSC ring buffer ----
@@ -823,4 +826,157 @@ void kj_watch(const uint8_t *path, size_t len) {
     int wd = inotify_add_watch(notify, p, IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_ONLYDIR);
     if (wd >= 0 && strstr(p, "fontconfig")) fontconfig_wd = wd;
     free(p);
+}
+
+// ---- Updater & terminal CLI helpers ----
+
+bool kj_is_tty(void) { return isatty(STDOUT_FILENO) && isatty(STDIN_FILENO); }
+
+uint32_t kj_term_cols(void) {
+    struct winsize ws = {0};
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0) return ws.ws_col;
+    return 80;
+}
+
+void kj_sleep_ms(uint32_t ms) {
+    struct timespec ts = { .tv_sec = (time_t)(ms / 1000u), .tv_nsec = (long)((ms % 1000u) * 1000000u) };
+    while (nanosleep(&ts, &ts) < 0 && errno == EINTR) {}
+}
+
+size_t kj_self_exe(uint8_t *to, size_t room) {
+    if (!room) return 0;
+    ssize_t n = readlink("/proc/self/exe", (char *)to, room);
+    return n > 0 ? (size_t)n : 0;
+}
+
+size_t kj_arch(uint8_t *to, size_t room) {
+    struct utsname u;
+    if (uname(&u) != 0) return 0;
+    size_t n = strlen(u.machine);
+    if (n > room) n = room;
+    memcpy(to, u.machine, n);
+    return n;
+}
+
+int64_t kj_file_size(const uint8_t *path, size_t len) {
+    char *p = strndup((const char *)path, len);
+    if (!p) return -1;
+    struct stat st;
+    int rc = stat(p, &st);
+    free(p);
+    return rc == 0 ? (int64_t)st.st_size : -1;
+}
+
+uint64_t kj_wall_time(void) { return (uint64_t)time(NULL); }
+
+bool kj_can_write_dir(const uint8_t *path, size_t len) {
+    char *p = strndup((const char *)path, len);
+    if (!p) return false;
+    bool ok = false;
+    for (;;) {
+        struct stat st;
+        if (stat(p, &st) == 0) {
+            ok = S_ISDIR(st.st_mode) && access(p, W_OK | X_OK) == 0;
+            break;
+        }
+        char *slash = strrchr(p, '/');
+        if (!slash) break;
+        if (slash == p) {
+            ok = access("/", W_OK | X_OK) == 0;
+            break;
+        }
+        *slash = 0;
+    }
+    free(p);
+    return ok;
+}
+
+int32_t kj_spawn_bg(const uint8_t *args, size_t len) {
+    char *copy = malloc(len + 1);
+    if (!copy) return -1;
+    memcpy(copy, args, len);
+    copy[len] = 0;
+    char *argv[64] = {0};
+    size_t n = 0;
+    for (char *at = copy; at < copy + len && n < 63; at += strlen(at) + 1) argv[n++] = at;
+    if (!n) { free(copy); return -1; }
+    pid_t pid = fork();
+    if (pid < 0) { free(copy); return -1; }
+    if (pid == 0) {
+        sigset_t none; sigemptyset(&none); sigprocmask(SIG_SETMASK, &none, NULL);
+        signal(SIGPIPE, SIG_DFL);
+        int null = open("/dev/null", O_RDWR);
+        if (null >= 0) { dup2(null, 0); dup2(null, 1); dup2(null, 2); if (null > 2) close(null); }
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    free(copy);
+    return (int32_t)pid;
+}
+
+bool kj_atomic_install(const uint8_t *src, size_t sn, const uint8_t *dst, size_t dn, uint32_t mode) {
+    char *sp = strndup((const char *)src, sn);
+    char *dp = strndup((const char *)dst, dn);
+    if (!sp || !dp) { free(sp); free(dp); return false; }
+    size_t tcap = dn + 48;
+    char *tp = malloc(tcap);
+    if (!tp) { free(sp); free(dp); return false; }
+    snprintf(tp, tcap, "%s.kaiju-new.%ld", dp, (long)getpid());
+    int in_fd = open(sp, O_RDONLY | O_CLOEXEC);
+    if (in_fd < 0) { free(sp); free(dp); free(tp); return false; }
+    int out_fd = open(tp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, (mode_t)mode);
+    if (out_fd < 0) { close(in_fd); free(sp); free(dp); free(tp); return false; }
+    uint8_t buf[65536];
+    bool ok = true;
+    for (;;) {
+        ssize_t r = read(in_fd, buf, sizeof buf);
+        if (r == 0) break;
+        if (r < 0) { if (errno == EINTR) continue; ok = false; break; }
+        size_t off = 0;
+        while (off < (size_t)r) {
+            ssize_t w = write(out_fd, buf + off, (size_t)r - off);
+            if (w > 0) { off += (size_t)w; continue; }
+            if (w < 0 && errno == EINTR) continue;
+            ok = false;
+            break;
+        }
+        if (!ok) break;
+    }
+    if (ok && fchmod(out_fd, (mode_t)mode) != 0) ok = false;
+    close(in_fd);
+    if (close(out_fd) != 0) ok = false;
+    if (ok && rename(tp, dp) != 0) ok = false;
+    if (!ok) unlink(tp);
+    free(sp); free(dp); free(tp);
+    return ok;
+}
+
+bool kj_symlink_atomic(const uint8_t *target, size_t tn, const uint8_t *linkpath, size_t ln) {
+    char *tg = strndup((const char *)target, tn);
+    char *lp = strndup((const char *)linkpath, ln);
+    if (!tg || !lp) { free(tg); free(lp); return false; }
+    size_t tcap = ln + 48;
+    char *tp = malloc(tcap);
+    if (!tp) { free(tg); free(lp); return false; }
+    snprintf(tp, tcap, "%s.kaiju-sym.%ld", lp, (long)getpid());
+    unlink(tp);
+    bool ok = symlink(tg, tp) == 0 && rename(tp, lp) == 0;
+    if (!ok) unlink(tp);
+    free(tg); free(lp); free(tp);
+    return ok;
+}
+
+bool kj_read_line_stdin(uint8_t *to, size_t room, size_t *out_len) {
+    *out_len = 0;
+    size_t n = 0;
+    while (n < room) {
+        uint8_t ch = 0;
+        ssize_t r = read(STDIN_FILENO, &ch, 1);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return n > 0;
+        if (ch == '\n') break;
+        if (ch != '\r') to[n++] = ch;
+    }
+    *out_len = n;
+    return true;
 }

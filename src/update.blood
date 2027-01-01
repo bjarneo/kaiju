@@ -1,0 +1,1013 @@
+/// Self-updater and live release checker for Kaiju (`kaiju update`).
+///
+/// Checks GitHub Releases (`bjarneo/kaiju`), verifies SHA-256 checksums, renders a
+/// TTY-aware nerdy progress bar with live throughput/ETA/offset telemetry, and performs
+/// an atomic binary replacement safe to run while Kaiju itself is open.
+namespace kaiju
+
+priv const UPDATE_REPO: str = "bjarneo/kaiju"
+pub const UPDATE_CHECK_INTERVAL_SECS: u64 = 21600
+
+priv const UPDATE_HELP: str = "kaiju update: check for and install Kaiju releases
+
+Usage:
+  kaiju update [options]
+
+Options:
+  --check              Check whether a newer release is live without installing
+  --json               Print machine-readable JSON (with --check)
+  -y, --yes            Install without asking for confirmation
+  --force              Reinstall even if already on the latest version
+  --version=X.Y.Z      Install a specific release version
+  --prefix=DIR         Install prefix (default: detected from running binary or ~/.local)
+  --wait               Wait for Enter before exiting (used by in-window updater tab)
+  -h, --help           Show this text
+"
+
+@derive(std.Json)
+pub struct UpdateCache {
+    pub checked_at: u64 = 0
+    pub latest: str = ""
+    pub url: str = ""
+    pub notes: str = ""
+    pub dismissed: str = ""
+}
+
+@derive(std.Json)
+pub struct UpdateCheckJson {
+    pub current: str = ""
+    pub latest: str = ""
+    pub update_available: bool = false
+    pub url: str = ""
+    pub archive_url: str = ""
+    pub archive_size: u64 = 0
+    pub prefix: str = ""
+    pub arch: str = ""
+}
+
+pub struct ReleaseInfo {
+    pub version: str = ""
+    pub tag: str = ""
+    pub url: str = ""
+    pub notes: str = ""
+    pub archive_name: str = ""
+    pub archive_url: str = ""
+    pub archive_size: u64 = 0
+    pub sums_url: str = ""
+}
+
+// ---- Semver & Cache Helpers ----
+
+pub fn clean_version_tag(raw: str) -> str {
+    let s = raw.trim()
+    if s.starts_with("v") || s.starts_with("V") { s[1..].trim() } else { s }
+}
+
+pub fn parse_semver(raw: str) -> Option<(u64, u64, u64)> {
+    let s = clean_version_tag(raw)
+    let end = s.find("-") ?? s.find("+") ?? s.len()
+    let core = s[..end].clone()
+    let parts: Vec<str> = []
+    for p in core.split(".") { parts.push(p.clone()) }
+    if parts.len() < 2 || parts.len() > 3 { return .None }
+    let maj = try { std.num.parse_u64(parts[0])? } catch { std.Overflow { .. } | std.Malformed { .. } => return .None }
+    let min = try { std.num.parse_u64(parts[1])? } catch { std.Overflow { .. } | std.Malformed { .. } => return .None }
+    let pat: u64 = if parts.len() == 3 {
+        try { std.num.parse_u64(parts[2])? } catch { std.Overflow { .. } | std.Malformed { .. } => return .None }
+    } else { 0 }
+    .Some((maj, min, pat))
+}
+
+/// Compare two semver strings: returns -1 if `a < b`, 0 if equal, 1 if `a > b`.
+pub fn semver_cmp(a: str, b: str) -> i32 {
+    let .Some((a0, a1, a2)) = parse_semver(a) else { return 0 }
+    let .Some((b0, b1, b2)) = parse_semver(b) else { return 0 }
+    if a0 != b0 { return if a0 > b0 { 1 } else { -1 } }
+    if a1 != b1 { return if a1 > b1 { 1 } else { -1 } }
+    if a2 != b2 { return if a2 > b2 { 1 } else { -1 } }
+    0
+}
+
+pub fn is_newer_version(candidate: str, current: str) -> bool {
+    semver_cmp(candidate, current) > 0
+}
+
+pub fn update_cache_dir_env(home: str) -> str needs { std.sys.Env } {
+    let cache = std.sys.Env.var_non_empty("XDG_CACHE_HOME") ?? "$home/.cache"
+    "$cache/kaiju"
+}
+
+pub fn read_update_cache_at(cache_dir: str) -> UpdateCache needs { std.sys.Fs } {
+    let .Some(raw) = read_file("$cache_dir/update-check.json") else { return UpdateCache {} }
+    try { std.json.decode<UpdateCache>(raw)? } catch { std.json.Bad { .. } => UpdateCache {} }
+}
+
+pub fn write_update_cache_at(cache_dir: str, cache: UpdateCache) needs { std.sys.Fs } {
+    let path = "$cache_dir/update-check.json"
+    let json = std.json.encode(cache)
+    let bytes: [u8] = json
+    try {
+        std.sys.Fs.make_dir_all(cache_dir)?
+        std.sys.Fs.write(path, bytes.to_vec())?
+    } catch { std.sys.IoError { .. } => {} }
+}
+
+pub fn dismiss_update_version_at(cache_dir: str, version: str) needs { std.sys.Fs } {
+    let c = read_update_cache_at(cache_dir)
+    c.dismissed = clean_version_tag(version)
+    write_update_cache_at(cache_dir, c)
+}
+
+/// Infer install prefix from `/proc/self/exe` (e.g. `~/.local/bin/kaiju` -> `~/.local`), defaulting to `$home/.local`.
+pub fn infer_install_prefix(exe_path: str, home: str) -> str {
+    let clean = exe_path.trim()
+    if clean.ends_with("/bin/kaiju") && clean.len() > 10 {
+        return clean[..clean.len() - 10].clone()
+    }
+    "$home/.local"
+}
+
+pub fn self_exe_path() -> str needs { Sys } {
+    let buf: Vec<u8> = Vec.filled(4096, 0u8)
+    let n = Sys.self_exe(mut buf)
+    if n > 0 { std.text.from_utf8_lossy(buf[..n]) } else { "" }
+}
+
+pub fn host_arch() -> str needs { Sys } {
+    let buf: Vec<u8> = Vec.filled(128, 0u8)
+    let n = Sys.arch(mut buf)
+    if n > 0 { std.text.from_utf8_lossy(buf[..n]).trim() } else { "x86_64" }
+}
+
+// ---- Formatting & Nerdy Progress Bar ----
+
+priv fn push_u64_dec(n: u64, decimals: u64, mut out: str) {
+    let scale: u64 = 1
+    for _ in 0..decimals { scale *= 10 }
+    let whole = n / scale
+    let frac = n % scale
+    out.push("$whole")
+    if decimals > 0 {
+        out.push(".")
+        let f = "$frac"
+        while f.len() < decimals { f = "0$f" }
+        out.push(f)
+    }
+}
+
+pub fn format_bytes(bytes: u64) -> str {
+    let out = ""
+    if bytes >= 1024 * 1024 * 1024 {
+        let d: u64 = 1024 * 1024 * 1024
+        push_u64_dec((bytes * 100 + d / 2) / d, 2, mut out)
+        out.push(" GiB")
+    } else if bytes >= 1024 * 1024 {
+        let d: u64 = 1024 * 1024
+        push_u64_dec((bytes * 100 + d / 2) / d, 2, mut out)
+        out.push(" MiB")
+    } else if bytes >= 1024 {
+        let d: u64 = 1024
+        push_u64_dec((bytes * 10 + d / 2) / d, 1, mut out)
+        out.push(" KiB")
+    } else {
+        out.push("$bytes B")
+    }
+    out
+}
+
+pub fn format_speed(bps: f64) -> str {
+    if bps <= 1.0 { return "-- KiB/s" }
+    let out = ""
+    if bps >= 1024.0 * 1024.0 {
+        let tenths = std.f64.round(bps * 10.0 / (1024.0 * 1024.0)).to_u64()
+        push_u64_dec(tenths, 1, mut out)
+        out.push(" MiB/s")
+    } else if bps >= 1024.0 {
+        let k = std.f64.round(bps / 1024.0).to_u64()
+        out.push("$k KiB/s")
+    } else {
+        let b = std.f64.round(bps).to_u64()
+        out.push("$b B/s")
+    }
+    out
+}
+
+pub fn format_commas(n: u64) -> str {
+    let s = "$n"
+    if s.len() <= 3 { return s }
+    let out = ""
+    let len = s.len()
+    for i in 0..len {
+        if i > 0 && (len - i) % 3 == 0 { out.push(",") }
+        out.push_byte(s.byte(i))
+    }
+    out
+}
+
+pub fn format_hex8(n: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = "0x"
+    let shift: u64 = 28
+    for _ in 0..8u64 {
+        let nib = (n >> shift) & 15
+        out.push_byte(digits.byte(nib))
+        if shift >= 4 { shift -= 4 }
+    }
+    out
+}
+
+pub fn format_eta(rem_bytes: u64, bps: f64) -> str {
+    if bps < 64.0 { return "--" }
+    let secs = rem_bytes.to_f64() / bps
+    if secs < 0.05 { return "0.0s" }
+    if secs < 10.0 {
+        let out = ""
+        push_u64_dec(std.f64.round(secs * 10.0).to_u64(), 1, mut out)
+        out.push("s")
+        return out
+    }
+    let s = std.f64.round(secs).to_u64()
+    if s < 60 { return "${s}s" }
+    let m = s / 60
+    let rem = s % 60
+    let rs = if rem < 10 { "0$rem" } else { "$rem" }
+    "${m}m${rs}s"
+}
+
+priv fn format_elapsed(secs: f64) -> str {
+    let out = ""
+    push_u64_dec(std.f64.round(std.f64.max(secs, 0.0) * 10.0).to_u64(), 1, mut out)
+    out.push("s")
+    out
+}
+
+priv fn format_pct(done: u64, total: u64) -> str {
+    if total == 0 { return "  --.-%" }
+    let clamped = std.num.min(done, total)
+    let tenths = (clamped * 1000) / total
+    let out = ""
+    push_u64_dec(tenths, 1, mut out)
+    out.push("%")
+    while out.len() < 6 { out = " $out" }
+    out
+}
+
+priv fn bar_gradient_color(pos: u64, width: u64) -> str {
+    let w = std.num.max(width, 1).to_f64()
+    let t = std.f64.clamp(pos.to_f64() / w, 0.0, 1.0)
+    // Cyber cyan (56, 215, 255) -> Electric mint -> Matrix emerald (80, 250, 130)
+    let r = std.f64.round(56.0 + 24.0 * t).to_u64()
+    let g = std.f64.round(215.0 + 35.0 * t).to_u64()
+    let b = std.f64.round(255.0 - 125.0 * t).to_u64()
+    "\x1b[38;2;$r;$g;${b}m"
+}
+
+/// Render the two-line nerdy download bar (line 1: progress bar + pct + size + speed + ETA; line 2: rx/offset telemetry).
+pub fn render_download_bar(done: u64, total: u64, bps: f64, elapsed: f64, frame: u64, cols: u64, color: bool, finished: bool) -> (str, str) {
+    let spinners = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+    let blocks = [" ", "▏", "▎", "▍", "▌", "▋", "▊", "▉", "█"]
+    let spin = if finished { "✓" } else { spinners[frame % spinners.len()] }
+    let bar_w: u64 = if cols > 74 { std.num.min(cols - 52, 40) } else if cols > 50 { cols - 34 } else { 14 }
+    let c_rst = if color { "\x1b[0m" } else { "" }
+    let c_dim = if color { "\x1b[38;2;115;125;140m" } else { "" }
+    let c_cyan = if color { "\x1b[38;2;90;230;255m" } else { "" }
+    let c_green = if color { "\x1b[38;2;80;250;130m" } else { "" }
+    let c_bold = if color { "\x1b[1;97m" } else { "" }
+    let c_amber = if color { "\x1b[38;2;255;205;90m" } else { "" }
+
+    let bar = ""
+    if total > 0 {
+        let clamped = if finished { total } else { std.num.min(done, total) }
+        let eighths = (clamped * bar_w * 8) / total
+        let full = eighths / 8
+        let frac = eighths % 8
+        for i in 0..bar_w {
+            if i < full {
+                if color { bar.push(bar_gradient_color(i, bar_w)) }
+                bar.push("█")
+            } else if i == full && frac > 0 && !finished {
+                if color { bar.push(c_amber) }
+                bar.push(blocks[frac])
+            } else {
+                if color { bar.push(c_dim) }
+                bar.push("░")
+            }
+        }
+    } else {
+        // Indeterminate cyber scanner wave
+        let span = std.num.max(bar_w.saturating_sub(1), 1)
+        let cycle = span * 2
+        let pos_raw = frame % cycle
+        let head = if pos_raw < span { pos_raw } else { cycle - pos_raw }
+        for i in 0..bar_w {
+            let dist = if i > head { i - head } else { head - i }
+            if dist == 0 {
+                if color { bar.push(c_amber) }
+                bar.push("◈")
+            } else if dist <= 2 {
+                if color { bar.push(c_cyan) }
+                bar.push("━")
+            } else {
+                if color { bar.push(c_dim) }
+                bar.push("░")
+            }
+        }
+    }
+
+    let spin_col = if finished { c_green } else { c_cyan }
+    let pct = if finished { "100.0%" } else { format_pct(done, total) }
+    let size_part = if total > 0 { "${format_bytes(if finished { total } else { done })}/${format_bytes(total)}" } else { format_bytes(done) }
+    let speed_part = format_speed(bps)
+    let tail = if finished {
+        "done in ${format_elapsed(elapsed)}"
+    } else if total > 0 {
+        let rem = total.saturating_sub(done)
+        "ETA ${format_eta(rem, bps)}"
+    } else {
+        format_elapsed(elapsed)
+    }
+
+    let l1 = "  $spin_col$spin$c_rst $c_dim[$c_rst$bar$c_dim]$c_rst $c_bold$pct$c_rst  $size_part  $c_cyan$speed_part$c_rst  $c_dim$tail$c_rst"
+    let l2 = if finished {
+        "    $c_dim└─ rx ${format_commas(done)} B │ offset ${format_hex8(done)} │ payload buffered$c_rst"
+    } else {
+        "    $c_dim└─ rx ${format_commas(done)} B │ offset ${format_hex8(done)} │ ${format_elapsed(elapsed)} │ tls · github.com$c_rst"
+    }
+    (l1, l2)
+}
+
+// ---- GitHub Release & Checksum Parsers ----
+
+pub fn parse_release_json(raw: str, arch: str) -> Result<ReleaseInfo, str> {
+    try {
+        let cur = std.json.Cursor.new(raw)
+        let tag = cur.str_or("tag_name", "")?
+        if tag.is_empty() {
+            let msg = cur.str_or("message", "")?
+            if !msg.is_empty() { return .Err("GitHub API: $msg") }
+            return .Err("Release JSON has no tag_name")
+        }
+        let version = clean_version_tag(tag)
+        let url = cur.str_or("html_url", "https://github.com/$UPDATE_REPO/releases/tag/$tag")?
+        let notes = cur.str_or("body", "")?
+        let want_archive = "kaiju-$version-linux-$arch.tar.gz"
+        let archive_url = ""
+        let archive_size: u64 = 0
+        let sums_url = ""
+        if cur.opt_field("assets")? is .Some(fa) {
+            let m = fa
+            while m.next_elem()? is .Some(el) {
+                let name = el.str_or("name", "")?
+                if name == want_archive {
+                    archive_url = el.str_or("browser_download_url", "")?
+                    archive_size = el.u64_or("size", 0)?
+                } else if name == "SHA256SUMS" {
+                    sums_url = el.str_or("browser_download_url", "")?
+                }
+            }
+        }
+        if archive_url.is_empty() {
+            archive_url = "https://github.com/$UPDATE_REPO/releases/download/$tag/$want_archive"
+        }
+        if sums_url.is_empty() {
+            sums_url = "https://github.com/$UPDATE_REPO/releases/download/$tag/SHA256SUMS"
+        }
+        .Ok(ReleaseInfo {
+            version, tag, url, notes
+            archive_name: want_archive
+            archive_url, archive_size, sums_url
+        })
+    } catch {
+        std.json.Bad { .. } => .Err("Could not parse GitHub release metadata")
+    }
+}
+
+pub fn parse_sha256_for_file(sums: str, filename: str) -> Option<str> {
+    for raw_line in sums.split("\n") {
+        let line = raw_line.trim()
+        if line.is_empty() { continue }
+        let sp = line.find(" ") ?? continue
+        let hash = line[..sp].trim().lower()
+        let rest = line[sp..].trim()
+        if rest.starts_with("*") { rest = rest[1..].clone() }
+        let sl = rest.rfind("/") ?? rest.len()
+        let base = if sl < rest.len() { rest[sl + 1..].clone() } else { rest }
+        if base == filename && hash.len() == 64 { return .Some(hash) }
+    }
+    .None
+}
+
+pub fn extract_release_highlights(body: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let in_code = false
+    for raw_line in body.split("\n") {
+        let line = raw_line.trim()
+        if line.starts_with("```") { in_code = !in_code; continue }
+        if in_code || line.is_empty() { continue }
+        if line.starts_with("To install Kaiju") || line.starts_with("Kaiju uses these packages") || line.starts_with("**Linux only.") || line.starts_with("**Full Changelog**") { continue }
+        if line.starts_with("#") { continue }
+        if line.starts_with("* ") || line.starts_with("- ") {
+            let clean = line[2..].trim()
+            if !clean.is_empty() {
+                // Trim PR/author trailing URL noise if super long
+                let cut = if clean.len() > 74 { "${clean[..71]}..." } else { clean }
+                out.push(cut)
+                if out.len() >= 5 { break }
+            }
+        }
+    }
+    out
+}
+
+// ---- Terminal Output & Process Runners ----
+
+priv fn write_stdout(s: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => {} }
+}
+
+priv fn run_with_spinner(label: str, argv: Vec<str>, tty: bool, color: bool) -> i32 needs { Sys, std.sys.Stdio } {
+    let packed = pack_argv(argv)
+    let pid = Sys.spawn_bg(packed.view_of())
+    if pid < 0 { return 127 }
+    let spinners = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+    let c_cyan = if color { "\x1b[38;2;90;230;255m" } else { "" }
+    let c_dim = if color { "\x1b[38;2;125;135;150m" } else { "" }
+    let c_rst = if color { "\x1b[0m" } else { "" }
+    let frame: u64 = 0
+    if !tty { write_stdout("  ... $label\n") }
+    while true {
+        let st = Sys.child_status(pid)
+        if st >= 0 {
+            if tty { write_stdout("\r\x1b[2K") }
+            return st
+        }
+        if tty {
+            let sp = spinners[frame % spinners.len()]
+            write_stdout("\r\x1b[2K  $c_cyan$sp$c_rst $c_dim$label$c_rst")
+            frame += 1
+        }
+        Sys.sleep_ms(60)
+    }
+    1
+}
+
+/// Fetch release metadata from GitHub API (with `/releases/latest` redirect fallback if API is rate-limited).
+priv fn fetch_release_info(want_version: str, arch: str, tmp_dir: str, tty: bool, color: bool, quiet: bool) -> Result<ReleaseInfo, str> needs { Sys, std.sys.Fs, std.sys.Stdio } {
+    let json_path = "$tmp_dir/release.json"
+    let api_url = if want_version.is_empty() {
+        "https://api.github.com/repos/$UPDATE_REPO/releases/latest"
+    } else {
+        let clean = clean_version_tag(want_version)
+        "https://api.github.com/repos/$UPDATE_REPO/releases/tags/v$clean"
+    }
+    let curl_args: Vec<str> = [
+        "curl", "-fsSL", "--max-time", "12", "--retry", "1"
+        "-H", "Accept: application/vnd.github+json"
+        "-H", "User-Agent: kaiju/$VERSION"
+        "-o", json_path.clone()
+        api_url
+    ]
+    let rc = if quiet {
+        let pid = Sys.spawn_bg(pack_argv(curl_args).view_of())
+        if pid < 0 { 127 } else {
+            let st: i32 = -1
+            while st < 0 { st = Sys.child_status(pid); if st < 0 { Sys.sleep_ms(40) } }
+            st
+        }
+    } else {
+        run_with_spinner("Querying GitHub releases ($UPDATE_REPO)...", curl_args, tty, color)
+    }
+    if rc == 0 {
+        if read_file(json_path) is .Some(raw) {
+            if parse_release_json(raw, arch) is .Ok(info) { return .Ok(move info) }
+        }
+    }
+    // Fallback when API is rate-limited: resolve redirect URL on github.com/releases/latest (or construct tag directly).
+    let tag = ""
+    if !want_version.is_empty() {
+        tag = "v${clean_version_tag(want_version)}"
+    } else {
+        let redir_path = "$tmp_dir/redir.txt"
+        let redir_args: Vec<str> = [
+            "curl", "-fsSI", "--max-time", "10", "-L"
+            "-o", "/dev/null", "-w", "%{url_effective}"
+            "-D", redir_path.clone()
+            "https://github.com/$UPDATE_REPO/releases/latest"
+        ]
+        // Use sh to capture url_effective cleanly into redir_path
+        let sh_args: Vec<str> = [
+            "sh", "-c"
+            "curl -fsSI --max-time 10 -L -o /dev/null -w '%{url_effective}' \"https://github.com/$UPDATE_REPO/releases/latest\" > \"$1\""
+            "_", redir_path.clone()
+        ]
+        let _ = redir_args
+        let pid = Sys.spawn_bg(pack_argv(sh_args).view_of())
+        if pid >= 0 {
+            let st: i32 = -1
+            while st < 0 { st = Sys.child_status(pid); if st < 0 { Sys.sleep_ms(40) } }
+            if st == 0 {
+                if read_file(redir_path) is .Some(eff) {
+                    let at = eff.rfind("/tag/") ?? eff.len()
+                    if at < eff.len() { tag = eff[at + 5..].trim() }
+                }
+            }
+        }
+    }
+    if tag.is_empty() { return .Err("Could not reach GitHub releases (check your network or curl installation)") }
+    let version = clean_version_tag(tag)
+    let archive_name = "kaiju-$version-linux-$arch.tar.gz"
+    let archive_url = "https://github.com/$UPDATE_REPO/releases/download/$tag/$archive_name"
+    let sums_url = "https://github.com/$UPDATE_REPO/releases/download/$tag/SHA256SUMS"
+    let url = "https://github.com/$UPDATE_REPO/releases/tag/$tag"
+    .Ok(ReleaseInfo { version, tag, url, notes: "", archive_name, archive_url, archive_size: 0, sums_url })
+}
+
+priv fn probe_content_length(url: str, tmp_dir: str) -> u64 needs { Sys, std.sys.Fs } {
+    let hdr = "$tmp_dir/headers.txt"
+    let args: Vec<str> = ["curl", "-fsSI", "--max-time", "8", "-L", "-D", hdr.clone(), "-o", "/dev/null", url.clone()]
+    let pid = Sys.spawn_bg(pack_argv(args).view_of())
+    if pid < 0 { return 0 }
+    let st: i32 = -1
+    while st < 0 { st = Sys.child_status(pid); if st < 0 { Sys.sleep_ms(30) } }
+    if st != 0 { return 0 }
+    let .Some(txt) = read_file(hdr) else { return 0 }
+    let size: u64 = 0
+    for line in txt.split("\n") {
+        let lo = line.lower()
+        if lo.starts_with("content-length:") {
+            let v = std.num.parse_u64(line[15..].trim()) ?? 0
+            if v > 0 { size = v }
+        }
+    }
+    size
+}
+
+priv fn download_with_nerdy_bar(url: str, dst: str, total_hint: u64, tmp_dir: str, tty: bool, color: bool) -> Result<u64, str> needs { Sys, std.sys.Fs, std.sys.Stdio } {
+    let total = if total_hint > 0 { total_hint } else { probe_content_length(url, tmp_dir) }
+    let cols = Sys.term_cols().to_u64()
+    let args: Vec<str> = [
+        "curl", "-fsSL", "--retry", "3", "--connect-timeout", "10"
+        "-H", "User-Agent: kaiju/$VERSION"
+        "-o", dst.clone(), url.clone()
+    ]
+    let pid = Sys.spawn_bg(pack_argv(args).view_of())
+    if pid < 0 { return .Err("Cannot start `curl` to download release") }
+    let t0 = Sys.now()
+    let prev_t = t0
+    let prev_bytes: u64 = 0
+    let ema_bps: f64 = 0.0
+    let frame: u64 = 0
+    let drew_lines = false
+    if tty { write_stdout("\x1b[?25l") }
+    else { write_stdout("  Downloading ${if total > 0 { format_bytes(total) } else { "archive" }}...\n") }
+
+    let exit_code: i32 = -1
+    while exit_code < 0 {
+        exit_code = Sys.child_status(pid)
+        let now = Sys.now()
+        let raw_sz = Sys.file_size(dst)
+        let done: u64 = if raw_sz > 0 { raw_sz.to_u64() } else { 0 }
+        let dt = now - prev_t
+        if dt >= 0.12 {
+            let inst = done.saturating_sub(prev_bytes).to_f64() / dt
+            ema_bps = if ema_bps <= 1.0 { inst } else { ema_bps * 0.72 + inst * 0.28 }
+            prev_bytes = done
+            prev_t = now
+        }
+        let elapsed = std.f64.max(now - t0, 0.001)
+        let show_bps = if ema_bps > 1.0 { ema_bps } else { done.to_f64() / elapsed }
+        if tty {
+            let cur_cols = Sys.term_cols().to_u64()
+            let (l1, l2) = render_download_bar(done, total, show_bps, elapsed, frame, cur_cols, color, false)
+            if drew_lines { write_stdout("\x1b[1A\r\x1b[2K$l1\n\r\x1b[2K$l2") }
+            else { write_stdout("$l1\n$l2"); drew_lines = true }
+            frame += 1
+        }
+        if exit_code < 0 { Sys.sleep_ms(40) }
+    }
+
+    let end_sz = Sys.file_size(dst)
+    let final_bytes: u64 = if end_sz > 0 { end_sz.to_u64() } else { 0 }
+    let total_elapsed = std.f64.max(Sys.now() - t0, 0.001)
+    let avg_bps = final_bytes.to_f64() / total_elapsed
+
+    if exit_code != 0 || final_bytes == 0 {
+        if tty { write_stdout("\n\x1b[?25h") }
+        return .Err("Download failed (curl exit $exit_code)")
+    }
+    if tty {
+        let cur_cols = Sys.term_cols().to_u64()
+        let (l1, l2) = render_download_bar(final_bytes, if total > 0 { total } else { final_bytes }, avg_bps, total_elapsed, frame, cur_cols, color, true)
+        if drew_lines { write_stdout("\x1b[1A\r\x1b[2K$l1\n\r\x1b[2K$l2\n\x1b[?25h") }
+        else { write_stdout("$l1\n$l2\n\x1b[?25h") }
+    } else {
+        let (l1, _) = render_download_bar(final_bytes, if total > 0 { total } else { final_bytes }, avg_bps, total_elapsed, 0, cols, false, true)
+        write_stdout("$l1\n")
+    }
+    .Ok(final_bytes)
+}
+
+priv fn compute_sha256(file_path: str, tmp_dir: str) -> Result<str, str> needs { Sys, std.sys.Fs } {
+    let out_path = "$tmp_dir/got.sha256"
+    let args: Vec<str> = ["sh", "-c", "sha256sum \"$1\" > \"$2\"", "_", file_path.clone(), out_path.clone()]
+    let pid = Sys.spawn_bg(pack_argv(args).view_of())
+    if pid < 0 { return .Err("Cannot run `sha256sum`") }
+    let st: i32 = -1
+    while st < 0 { st = Sys.child_status(pid); if st < 0 { Sys.sleep_ms(20) } }
+    if st != 0 { return .Err("`sha256sum` failed (exit $st)") }
+    let .Some(txt) = read_file(out_path) else { return .Err("Could not read sha256sum output") }
+    let line = txt.trim()
+    let sp = line.find(" ") ?? line.len()
+    let hash = line[..sp].trim().lower()
+    if hash.len() != 64 { return .Err("Unexpected sha256sum output") }
+    .Ok(hash)
+}
+
+priv fn install_staged_files(stage_dir: str, prefix: str) -> Result<u64, str> needs { Sys, std.sys.Fs } {
+    let installed: u64 = 0
+    let src_bin = "$stage_dir/bin/kaiju"
+    if Sys.file_size(src_bin) <= 0 { return .Err("Release archive is missing `bin/kaiju`") }
+    try { std.sys.Fs.make_dir_all("$prefix/bin")? } catch { std.sys.IoError { .. } => return .Err("Cannot create `$prefix/bin`") }
+    if !Sys.atomic_install(src_bin, "$prefix/bin/kaiju", 493) {
+        return .Err("Cannot install `$prefix/bin/kaiju` (check write permissions)")
+    }
+    installed += 1
+    if Sys.symlink_atomic("kaiju", "$prefix/bin/kaijuclient") { installed += 1 }
+
+    // Install desktop entry, icon, terminfo, and docs when present in archive.
+    let assets: Vec<(str, str)> = [
+        ("share/applications/org.omarchy.kaiju.desktop", "share/applications")
+        ("share/icons/hicolor/scalable/apps/org.omarchy.kaiju.svg", "share/icons/hicolor/scalable/apps")
+        ("share/terminfo/k/kaiju", "share/terminfo/k")
+        ("share/terminfo/k/kaiju-direct", "share/terminfo/k")
+    ]
+    for (rel, dir_rel) in assets {
+        let sp = "$stage_dir/$rel"
+        if Sys.file_size(sp) > 0 {
+            try { std.sys.Fs.make_dir_all("$prefix/$dir_rel")? } catch { std.sys.IoError { .. } => continue }
+            if Sys.atomic_install(sp, "$prefix/$rel", 420) { installed += 1 }
+        }
+    }
+    let docs_src = "$stage_dir/share/doc/kaiju"
+    if copy_dir_recursive_pub(docs_src, "$prefix/share/doc/kaiju") { installed += 1 }
+    .Ok(installed)
+}
+
+priv fn copy_dir_recursive_pub(src: str, dst: str) -> bool needs { std.sys.Fs } {
+    try {
+        let entries = std.sys.Fs.list(src)?
+        std.sys.Fs.make_dir_all(dst)?
+        for e in entries {
+            let sp = "$src/${e.name}"
+            let dp = "$dst/${e.name}"
+            let is_dir = try { let _ = std.sys.Fs.list(sp)?; true } catch { std.sys.IoError { .. } => false }
+            if is_dir {
+                let _ = copy_dir_recursive_pub(sp, dp)
+            } else {
+                let data = std.sys.Fs.read(sp)?
+                std.sys.Fs.write(dp, data)?
+            }
+        }
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn cleanup_dir(dir: str) needs { std.sys.Fs } {
+    try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => {} }
+}
+
+priv fn read_prompt_line() -> str needs { Sys } {
+    let buf: Vec<u8> = Vec.filled(256, 0u8)
+    let n: u64 = 0
+    if Sys.read_line_stdin(mut buf, mut n) { std.text.from_utf8_lossy(buf[..n]).trim() } else { "" }
+}
+
+priv fn print_header(cur: str, latest: str, color: bool) needs { std.sys.Stdio } {
+    let c_red = if color { "\x1b[38;2;255;92;87m" } else { "" }
+    let c_dim = if color { "\x1b[38;2;115;125;140m" } else { "" }
+    let c_bold = if color { "\x1b[1;97m" } else { "" }
+    let c_green = if color { "\x1b[38;2;80;250;130m" } else { "" }
+    let c_rst = if color { "\x1b[0m" } else { "" }
+    let ver_str = if latest.is_empty() || latest == cur { "v$cur" } else { "v$cur → v$latest" }
+    let left_len: u64 = 21 // "  怪獣  KAIJU UPDATER" (2 + 4 CJK + 2 + 13)
+    let inner: u64 = 58
+    let pad = inner.saturating_sub(left_len + ver_str.char_count() + 2)
+    let gap = " ".repeat(std.num.max(pad, 2))
+    let ver_col = if !latest.is_empty() && is_newer_version(latest, cur) { c_green } else { c_dim }
+    write_stdout("\n")
+    write_stdout("  ${c_dim}╭──────────────────────────────────────────────────────────╮${c_rst}\n")
+    write_stdout("  ${c_dim}│${c_rst}  ${c_red}怪獣${c_rst}  ${c_bold}KAIJU UPDATER${c_rst}${gap}${ver_col}${ver_str}${c_rst}  ${c_dim}│${c_rst}\n")
+    write_stdout("  ${c_dim}╰──────────────────────────────────────────────────────────╯${c_rst}\n\n")
+}
+
+/// Entry point for `kaiju update ...`.
+pub fn update_command(args: [str]) -> u8 needs { Sys, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let check_only = false
+    let bg_check = false
+    let as_json = false
+    let assume_yes = false
+    let force = false
+    let wait_end = false
+    let want_version = ""
+    let custom_prefix = ""
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "-h" || a == "--help" { write_stdout(UPDATE_HELP); return 0 }
+        if a == "--check" { check_only = true; continue }
+        if a == "--bg-check" { bg_check = true; check_only = true; continue }
+        if a == "--json" { as_json = true; continue }
+        if a == "-y" || a == "--yes" { assume_yes = true; continue }
+        if a == "--force" { force = true; continue }
+        if a == "--wait" { wait_end = true; continue }
+        if a.starts_with("--version=") { want_version = a[10..].clone(); continue }
+        if a == "--version" && i < args.len() { want_version = args[i].clone(); i += 1; continue }
+        if a.starts_with("--prefix=") { custom_prefix = a[9..].clone(); continue }
+        if a == "--prefix" && i < args.len() { custom_prefix = args[i].clone(); i += 1; continue }
+        std.sys.Stdio.eprintln("kaiju update: unknown option `$a`. Run `kaiju update --help`")
+        return 2
+    }
+
+    let home = std.sys.Env.var_non_empty("HOME") ?? "/"
+    let cache_dir = update_cache_dir_env(home)
+    let arch = host_arch()
+    let exe = self_exe_path()
+    let prefix = if !custom_prefix.is_empty() { custom_prefix.clone() } else { infer_install_prefix(exe, home) }
+    let tty = Sys.is_tty() && !as_json && !bg_check
+    let color = tty && std.sys.Env.var_non_empty("NO_COLOR") is .None
+    let c_rst = if color { "\x1b[0m" } else { "" }
+    let c_dim = if color { "\x1b[38;2;120;130;145m" } else { "" }
+    let c_bold = if color { "\x1b[1;97m" } else { "" }
+    let c_cyan = if color { "\x1b[38;2;90;230;255m" } else { "" }
+    let c_green = if color { "\x1b[38;2;80;250;130m" } else { "" }
+    let c_amber = if color { "\x1b[38;2;255;205;90m" } else { "" }
+    let c_red = if color { "\x1b[38;2;255;92;87m" } else { "" }
+
+    let tmp_dir = "/tmp/kaiju-update-${Sys.wall_time()}-${(Sys.now() * 1000.0).to_u64() % 100000}"
+    try { std.sys.Fs.make_dir_all(tmp_dir)? } catch {
+        std.sys.IoError { .. } => {
+            if !bg_check { std.sys.Stdio.eprintln("kaiju update: cannot create temp dir `$tmp_dir`") }
+            return 1
+        }
+    }
+
+    if !bg_check && !as_json && !check_only {
+        print_header(VERSION, "", color)
+    }
+
+    let rel = match fetch_release_info(want_version, arch, tmp_dir, tty && !as_json && !bg_check, color, bg_check || as_json) {
+        .Ok(r) => r
+        .Err(e) => {
+            cleanup_dir(tmp_dir)
+            if bg_check { return 0 }
+            if as_json {
+                write_stdout("{\"ok\":false,\"error\":\"$e\"}\n")
+            } else {
+                write_stdout("  $c_red✗$c_rst $e\n")
+                if wait_end && tty { write_stdout("\n  Press Enter to close..."); let _ = read_prompt_line() }
+            }
+            return 1
+        }
+    }
+
+    // Persist check result into cache (preserving dismissed tag).
+    if want_version.is_empty() {
+        let prev = read_update_cache_at(cache_dir)
+        let next_cache = UpdateCache {
+            checked_at: Sys.wall_time()
+            latest: rel.version.clone()
+            url: rel.url.clone()
+            notes: std.text.join(extract_release_highlights(rel.notes), "\n")
+            dismissed: prev.dismissed.clone()
+        }
+        write_update_cache_at(cache_dir, next_cache)
+    }
+
+    if bg_check {
+        cleanup_dir(tmp_dir)
+        return 0
+    }
+
+    let newer = is_newer_version(rel.version, VERSION)
+
+    if check_only {
+        cleanup_dir(tmp_dir)
+        if as_json {
+            let payload = std.json.encode(UpdateCheckJson {
+                current: VERSION.clone()
+                latest: rel.version.clone()
+                update_available: newer
+                url: rel.url.clone()
+                archive_url: rel.archive_url.clone()
+                archive_size: rel.archive_size
+                prefix: prefix.clone()
+                arch: arch.clone()
+            })
+            write_stdout("$payload\n")
+            return 0
+        }
+        if newer {
+            write_stdout("  ${c_amber}↑${c_rst} New Kaiju release live: ${c_dim}v$VERSION${c_rst} → ${c_green}${c_bold}v${rel.version}${c_rst}\n")
+            write_stdout("  ${c_dim}  release  ${rel.url}${c_rst}\n")
+            write_stdout("  ${c_dim}  run      kaiju update${c_rst}\n")
+        } else {
+            write_stdout("  ${c_green}✓${c_rst} Kaiju ${c_bold}v$VERSION${c_rst} is up to date (latest: v${rel.version}).\n")
+        }
+        return 0
+    }
+
+    // Display telemetry summary card
+    let short_pref = if home.len() > 1 && prefix.starts_with(home) { "~${prefix[home.len()..]}" } else { prefix.clone() }
+    let sz_label = if rel.archive_size > 0 { " (${format_bytes(rel.archive_size)})" } else { "" }
+    write_stdout("  ${c_dim}target${c_rst}   linux-$arch · glibc · ${c_cyan}$short_pref${c_rst}\n")
+    write_stdout("  ${c_dim}current${c_rst}  v$VERSION\n")
+    if newer {
+        write_stdout("  ${c_dim}latest${c_rst}   ${c_green}${c_bold}v${rel.version}${c_rst}  ${c_amber}★ NEW RELEASE LIVE${c_rst}\n")
+    } else if !want_version.is_empty() {
+        write_stdout("  ${c_dim}target${c_rst}   ${c_cyan}${c_bold}v${rel.version}${c_rst}\n")
+    } else {
+        write_stdout("  ${c_dim}latest${c_rst}   ${c_green}v${rel.version}${c_rst}  ${c_dim}(up to date)${c_rst}\n")
+    }
+    write_stdout("  ${c_dim}archive${c_rst}  ${rel.archive_name}${c_dim}$sz_label${c_rst}\n")
+
+    if !newer && !force && want_version.is_empty() {
+        cleanup_dir(tmp_dir)
+        write_stdout("\n  ${c_green}✓${c_rst} Kaiju ${c_bold}v$VERSION${c_rst} is already the latest release.\n")
+        write_stdout("  ${c_dim}  Run `kaiju update --force` to reinstall.${c_rst}\n\n")
+        if wait_end && tty { write_stdout("  Press Enter to close..."); let _ = read_prompt_line() }
+        return 0
+    }
+
+    if arch != "x86_64" && arch != "aarch64" {
+        cleanup_dir(tmp_dir)
+        write_stdout("\n  ${c_red}✗${c_rst} Prebuilt releases are published for x86_64 and aarch64 (this host is `$arch`). Build from source with `make install`.\n")
+        if wait_end && tty { write_stdout("\n  Press Enter to close..."); let _ = read_prompt_line() }
+        return 1
+    }
+
+    let highlights = extract_release_highlights(rel.notes)
+    if !highlights.is_empty() {
+        write_stdout("\n  ${c_dim}highlights${c_rst}\n")
+        for h in highlights {
+            write_stdout("    ${c_cyan}•${c_rst} $h\n")
+        }
+    }
+
+    if !Sys.can_write_dir("$prefix/bin") {
+        cleanup_dir(tmp_dir)
+        write_stdout("\n  ${c_red}✗${c_rst} Cannot write to `$prefix/bin`.\n")
+        write_stdout("  ${c_dim}  Run: sudo kaiju update --prefix=$prefix${c_rst}\n\n")
+        if wait_end && tty { write_stdout("  Press Enter to close..."); let _ = read_prompt_line() }
+        return 1
+    }
+
+    if !assume_yes && tty {
+        write_stdout("\n  Install ${c_green}${c_bold}v${rel.version}${c_rst} into ${c_cyan}$short_pref${c_rst}? ${c_dim}[Y/n]${c_rst} ")
+        let ans = read_prompt_line().lower()
+        if !ans.is_empty() && ans != "y" && ans != "yes" {
+            cleanup_dir(tmp_dir)
+            write_stdout("  ${c_dim}Cancelled.${c_rst}\n\n")
+            return 0
+        }
+    }
+
+    write_stdout("\n")
+    let part_path = "$tmp_dir/${rel.archive_name}.part"
+    if download_with_nerdy_bar(rel.archive_url, part_path, rel.archive_size, tmp_dir, tty, color) is .Err(e) {
+        cleanup_dir(tmp_dir)
+        write_stdout("\n  $c_red✗$c_rst $e\n\n")
+        if wait_end && tty { write_stdout("  Press Enter to close..."); let _ = read_prompt_line() }
+        return 1
+    }
+
+    // Download & verify SHA256SUMS
+    let sums_path = "$tmp_dir/SHA256SUMS"
+    let sums_rc = run_with_spinner("Fetching SHA256SUMS...", ["curl", "-fsSL", "--max-time", "10", "-o", sums_path.clone(), rel.sums_url.clone()], tty, color)
+    if sums_rc != 0 {
+        cleanup_dir(tmp_dir)
+        write_stdout("  $c_red✗$c_rst Could not download SHA256SUMS (curl exit $sums_rc); aborting for safety.\n\n")
+        if wait_end && tty { write_stdout("  Press Enter to close..."); let _ = read_prompt_line() }
+        return 1
+    }
+    let .Some(sums_raw) = read_file(sums_path) else {
+        cleanup_dir(tmp_dir)
+        write_stdout("  $c_red✗$c_rst Could not read SHA256SUMS.\n\n")
+        return 1
+    }
+    let .Some(want_hash) = parse_sha256_for_file(sums_raw, rel.archive_name) else {
+        cleanup_dir(tmp_dir)
+        write_stdout("  $c_red✗$c_rst No SHA-256 entry for `${rel.archive_name}` in SHA256SUMS.\n\n")
+        return 1
+    }
+    let got_hash = match compute_sha256(part_path, tmp_dir) {
+        .Ok(h) => h
+        .Err(e) => {
+            cleanup_dir(tmp_dir)
+            write_stdout("  $c_red✗$c_rst $e\n\n")
+            return 1
+        }
+    }
+    if got_hash != want_hash {
+        cleanup_dir(tmp_dir)
+        write_stdout("  $c_red✗$c_rst SHA-256 mismatch!\n")
+        write_stdout("    expected: $want_hash\n")
+        write_stdout("    got:      $got_hash\n\n")
+        if wait_end && tty { write_stdout("  Press Enter to close..."); let _ = read_prompt_line() }
+        return 1
+    }
+    let short_hash = "${got_hash[..8]}…${got_hash[56..]}"
+    write_stdout("  $c_green✓$c_rst sha256 verified  $c_cyan$short_hash$c_rst  $c_dim(matches SHA256SUMS)$c_rst\n")
+
+    // Extract into staging directory
+    let stage_dir = "$tmp_dir/stage"
+    try { std.sys.Fs.make_dir_all(stage_dir)? } catch {
+        std.sys.IoError { .. } => { cleanup_dir(tmp_dir); write_stdout("  $c_red✗$c_rst Cannot create staging directory.\n"); return 1 }
+    }
+    let tar_rc = run_with_spinner("Extracting archive...", ["tar", "-xzf", part_path.clone(), "-C", stage_dir.clone(), "--strip-components=1"], tty, color)
+    if tar_rc != 0 {
+        cleanup_dir(tmp_dir)
+        write_stdout("  $c_red✗$c_rst Archive extraction failed (tar exit $tar_rc).\n\n")
+        if wait_end && tty { write_stdout("  Press Enter to close..."); let _ = read_prompt_line() }
+        return 1
+    }
+
+    // Atomic install into prefix
+    let count = match install_staged_files(stage_dir, prefix) {
+        .Ok(n) => n
+        .Err(e) => {
+            cleanup_dir(tmp_dir)
+            write_stdout("  $c_red✗$c_rst $e\n\n")
+            if wait_end && tty { write_stdout("  Press Enter to close..."); let _ = read_prompt_line() }
+            return 1
+        }
+    }
+    cleanup_dir(tmp_dir)
+    write_stdout("  $c_green✓$c_rst installed        $c_cyan$short_pref/bin/kaiju$c_rst  $c_dim($count components, atomic swap)$c_rst\n\n")
+
+    // Update cache so open windows don't keep nagging for the version we just installed.
+    let c = read_update_cache_at(cache_dir)
+    c.checked_at = Sys.wall_time()
+    c.latest = rel.version.clone()
+    c.dismissed = rel.version.clone()
+    write_update_cache_at(cache_dir, c)
+
+    let done_line1 = "Kaiju updated: v$VERSION → v${rel.version}"
+    let done_line2 = "Open a new window to run v${rel.version}."
+    let pad1 = " ".repeat((58u64).saturating_sub(5 + done_line1.char_count()))
+    let pad2 = " ".repeat((58u64).saturating_sub(5 + done_line2.char_count()))
+    write_stdout("  ${c_dim}╭──────────────────────────────────────────────────────────╮${c_rst}\n")
+    write_stdout("  ${c_dim}│${c_rst}  ${c_green}✓${c_rst}  ${c_bold}$done_line1${c_rst}$pad1${c_dim}│${c_rst}\n")
+    write_stdout("  ${c_dim}│${c_rst}     ${c_dim}$done_line2${c_rst}$pad2${c_dim}│${c_rst}\n")
+    write_stdout("  ${c_dim}╰──────────────────────────────────────────────────────────╯${c_rst}\n\n")
+
+    if wait_end && tty {
+        write_stdout("  ${c_dim}Press Enter to close...${c_rst}")
+        let _ = read_prompt_line()
+    }
+    0
+}
+
+// ---- Unit Tests ----
+
+test "semver parsing and comparison" {
+    assert parse_semver("v0.8.0") is .Some((0, 8, 0))
+    assert parse_semver("0.7.6") is .Some((0, 7, 6))
+    assert parse_semver("1.2.3-rc1") is .Some((1, 2, 3))
+    assert is_newer_version("0.8.0", "0.7.6")
+    assert is_newer_version("v0.10.0", "0.9.9")
+    assert is_newer_version("1.0.0", "0.99.99")
+    assert !is_newer_version("0.7.6", "0.7.6")
+    assert !is_newer_version("0.7.5", "0.7.6")
+}
+
+test "release json, sha256sums, and prefix inference" {
+    let raw = "{\"tag_name\":\"v0.8.0\",\"html_url\":\"https://github.com/bjarneo/kaiju/releases/tag/v0.8.0\",\"body\":\"## What's Changed\\n* Per-pane shaders\\n* Nerdy updater\\n\",\"assets\":[{\"name\":\"kaiju-0.8.0-linux-x86_64.tar.gz\",\"size\":3586048,\"browser_download_url\":\"https://example/kaiju.tar.gz\"},{\"name\":\"SHA256SUMS\",\"size\":120,\"browser_download_url\":\"https://example/SHA256SUMS\"}]}"
+    let .Ok(rel) = parse_release_json(raw, "x86_64") else { assert false; return }
+    assert rel.version == "0.8.0" && rel.archive_size == 3586048 && rel.archive_url == "https://example/kaiju.tar.gz"
+    assert rel.sums_url == "https://example/SHA256SUMS"
+    let hl = extract_release_highlights(rel.notes)
+    assert hl.len() == 2 && hl[0] == "Per-pane shaders"
+
+    let sums = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  kaiju-0.8.0-linux-aarch64.tar.gz\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  kaiju-0.8.0-linux-x86_64.tar.gz\n"
+    assert parse_sha256_for_file(sums, "kaiju-0.8.0-linux-x86_64.tar.gz") is .Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    assert parse_sha256_for_file(sums, "missing.tar.gz") is .None
+
+    assert infer_install_prefix("/home/user/.local/bin/kaiju", "/home/user") == "/home/user/.local"
+    assert infer_install_prefix("/usr/local/bin/kaiju", "/home/user") == "/usr/local"
+    assert infer_install_prefix("/home/user/Code/terminal/build/kaiju", "/home/user") == "/home/user/.local"
+}
+
+test "nerdy download bar and formatters" {
+    assert format_bytes(512) == "512 B"
+    assert format_bytes(2048) == "2.0 KiB"
+    assert format_bytes(3586048) == "3.42 MiB"
+    assert format_commas(2453504) == "2,453,504"
+    assert format_hex8(2453504) == "0x00257000"
+    let (l1, l2) = render_download_bar(2453504, 3586048, 15000000.0, 0.2, 3, 90, false, false)
+    assert l1.contains("68.4%") && l1.contains("MiB/s") && l1.contains("ETA")
+    assert l2.contains("2,453,504 B") && l2.contains("0x00257000")
+    let (d1, _) = render_download_bar(3586048, 3586048, 16000000.0, 0.22, 4, 90, false, true)
+    assert d1.contains("✓") && d1.contains("100.0%")
+}

@@ -7,7 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define PROG_CACHE_MAX 64
+#define PROG_CACHE_MAX 128
 
 typedef struct {
     uint64_t vh, ph;
@@ -87,3 +87,4 @@ int32_t kj_gl_version(void) {
 }
 
 void kj_delete_textures(int32_t n, uint32_t t) { glDeleteTextures(1, &t); }
+void kj_delete_frames(int32_t n, uint32_t f) { glDeleteFramebuffers(1, &f); }

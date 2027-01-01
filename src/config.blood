@@ -60,7 +60,13 @@ pub enum Action {
     Search
     Shaders
     NextShader(i64)
+    NextWindowShader(i64)
+    NextPaneShader(i64)
+    NextGlobalShader(i64)
     ToggleShader
+    TogglePaneShader
+    ToggleShaderScope
+    Update
     Palette
     ToggleBroadcast
     SessionSave
@@ -221,6 +227,10 @@ pub struct Config {
     pub dim_amount: f32 = 0.0
     pub window_blur: bool = false
     pub shader: str = "none"
+    /// Default shader scope for the picker and next/previous shader keys: `auto` (`pane` when split, `window` otherwise), `pane`, `window`, or `all`.
+    pub shader_scope: str = "auto"
+    /// Check GitHub Releases in the background (cached 6h) and show an update badge when a newer version is live.
+    pub check_updates: bool = true
     pub glow: f32 = 1.0
     pub curve: f32 = 1.0
     pub lines: f32 = 1.0
@@ -397,8 +407,12 @@ ctrl+shift+y=show-urls-launch
 ctrl+shift+u=unicode-input
 ctrl+shift+s=shaders
 ctrl+shift+x=toggle-shader
+ctrl+shift+alt+x=toggle-pane-shader
 ctrl+shift+period=next-shader
 ctrl+shift+comma=previous-shader
+ctrl+shift+alt+period=next-pane-shader
+ctrl+shift+alt+comma=previous-pane-shader
+ctrl+shift+alt+u=update
 ctrl+shift+b=backgrounds
 ctrl+shift+g=next-background
 ctrl+shift+o=transparent
@@ -508,6 +522,10 @@ pub const EXAMPLE: str = "# Settings of Kaiju. Remove the # in front of a line t
 # ember, snow, starfield, water, amber, gameboy, blueprint or cyber.
 # A file from ~/.config/kaiju/shaders also works. Use its name without the extension.
 # shader = none
+# Default scope for ctrl+shift+s and next/previous shader keys: auto, pane, window or all.
+# shader-scope = auto
+# Check GitHub Releases in the background and show a badge when a newer version is live.
+# check-updates = true
 # shader-glow = 1
 # shader-curve = 1
 # shader-lines = 1
@@ -606,8 +624,12 @@ priv fn default_keys() -> Vec<Binding> {
         Binding { mods: cs, sym: 'u', action: .UnicodeInput, name: "unicode-input" }
         Binding { mods: cs, sym: 's', action: .Shaders, name: "shaders" }
         Binding { mods: cs, sym: 'x', action: .ToggleShader, name: "toggle-shader" }
+        Binding { mods: cas, sym: 'x', action: .TogglePaneShader, name: "toggle-pane-shader" }
         Binding { mods: cs, sym: 46, action: .NextShader(1), name: "next-shader" }
         Binding { mods: cs, sym: 44, action: .NextShader(-1), name: "previous-shader" }
+        Binding { mods: cas, sym: 46, action: .NextPaneShader(1), name: "next-pane-shader" }
+        Binding { mods: cas, sym: 44, action: .NextPaneShader(-1), name: "previous-pane-shader" }
+        Binding { mods: cas, sym: 'u', action: .Update, name: "update" }
         Binding { mods: cs, sym: 'b', action: .Backgrounds, name: "backgrounds" }
         Binding { mods: cs, sym: 'g', action: .NextBackground(1), name: "next-background" }
         Binding { mods: cs, sym: 'o', action: .Transparent, name: "transparent" }
@@ -758,7 +780,13 @@ pub fn parse_action(name: str) -> Option<Action> {
         "swap-left" => .SwapPane(.Left), "swap-right" => .SwapPane(.Right), "swap-up" => .SwapPane(.Up), "swap-down" => .SwapPane(.Down)
         "zoom-pane" => .ZoomPane, "even-panes" => .EvenPanes
         "layouts" => .Layouts, "next-layout" => .NextLayout(1), "previous-layout" => .NextLayout(-1)
-        "search" | "search-start" => .Search, "shaders" => .Shaders, "next-shader" => .NextShader(1), "previous-shader" => .NextShader(-1), "toggle-shader" => .ToggleShader
+        "search" | "search-start" => .Search, "shaders" => .Shaders
+        "next-shader" => .NextShader(1), "previous-shader" => .NextShader(-1)
+        "next-window-shader" => .NextWindowShader(1), "previous-window-shader" => .NextWindowShader(-1)
+        "next-pane-shader" => .NextPaneShader(1), "previous-pane-shader" => .NextPaneShader(-1)
+        "next-global-shader" => .NextGlobalShader(1), "previous-global-shader" => .NextGlobalShader(-1)
+        "toggle-shader" => .ToggleShader, "toggle-pane-shader" => .TogglePaneShader, "toggle-shader-scope" => .ToggleShaderScope
+        "update" | "check-updates" => .Update
         "palette" | "command-palette" => .Palette
         "toggle-broadcast" | "broadcast" => .ToggleBroadcast
         "session-save" => .SessionSave, "sessions" | "session-restore" | "workspace" => .SessionMenu
@@ -1604,6 +1632,11 @@ priv fn Config.set_main(mut c: Config, key: view str, v: view str) -> bool {
         "dim-amount" => if between(v, 0.0, 10.0) is .Some(n) { c.dim_amount = n; true } else { false }
         "blur" | "window-blur" => if yes_no(v) is .Some(b) { c.window_blur = b; true } else { false }
         "shader" => { c.shader = v.to_owned(); true }
+        "shader-scope" => {
+            let lo = v.lower()
+            if lo == "auto" || lo == "pane" || lo == "window" || lo == "all" { c.shader_scope = lo; true } else { false }
+        }
+        "check-updates" => if yes_no(v) is .Some(b) { c.check_updates = b; true } else { false }
         "shader-glow" => if between(v, 0.0, 3.0) is .Some(n) { c.glow = n; true } else { false }
         "shader-curve" => if between(v, 0.0, 3.0) is .Some(n) { c.curve = n; true } else { false }
         "shader-lines" => if between(v, 0.0, 3.0) is .Some(n) { c.lines = n; true } else { false }

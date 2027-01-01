@@ -12,7 +12,7 @@ kaiju ctl get-text --pane=$pane --lines=5
 ```
 
 - `kaiju shader matrix` changes the settings file, so all windows follow.
-- `kaiju ctl shader matrix` changes one window, and the settings file stays the same.
+- `kaiju shader --window matrix` (or `kaiju ctl shader matrix`) changes one window, and `--pane` (or `--pane=ID`) changes one split pane.
 - `--json` gives the answer as JSON.
 - The exit code is 0, or 2 with a message when the command fails.
 
@@ -74,7 +74,7 @@ kaiju ctl send --pane=2 '\x03'
 
 | Command | Effect |
 |---|---|
-| `kaiju ctl shader NAME` | Set the shader. Also `next`, `previous`, `none` and `toggle` |
+| `kaiju ctl shader [--window\|--pane[=ID]\|--all] NAME` | Set the shader for this window, one pane, or all windows. Also `next`, `previous`, `none`, `toggle` and `reset` |
 | `kaiju ctl background NAME` | Set the background: `none`, `omarchy`, a file, `next` or `previous` |
 | `kaiju ctl opacity NUMBER` | Set the opacity, or use `toggle` |
 | `kaiju ctl title [--pane=ID] TEXT` | Set the title |
