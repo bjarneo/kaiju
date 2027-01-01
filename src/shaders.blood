@@ -94,6 +94,11 @@ float noise(vec2 p) {
 
 float light(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
 
+float sq(float x) { return x * x; }
+vec3 sq3(vec3 x) { return x * x; }
+float rstep(float hi, float lo, float x) { return 1.0 - smoothstep(lo, hi, x); }
+vec2 rstep2(vec2 hi, vec2 lo, vec2 x) { return vec2(1.0) - smoothstep(lo, hi, x); }
+
 // A monitor with one color is always dark. This turns the text of a light theme into light. `f` is text with alpha.
 vec4 as_light(vec4 f) { return light(iBackgroundColor) > 0.5 ? vec4(f.a - f.rgb * 0.8, f.a) : f; }
 
@@ -101,13 +106,14 @@ float grain(vec2 at) { return (random(at + fract(iTime) * 61.0) - 0.5) * iPower.
 
 vec4 trail(vec2 at, vec4 f) {
 #ifdef TRAIL
-    float left = 1.0 - iCursorAge / 0.22;
+    if (iCursorAge < 0.0) return f;
+    float left = clamp(1.0 - iCursorAge / 0.22, 0.0, 1.0);
     vec2 a = iCursorBefore.xy + iCursorBefore.zw * 0.5, b = iCursor.xy + iCursor.zw * 0.5;
     if (left > 0.0 && dot(b - a, b - a) > iCursor.z * iCursor.z * 1.5) {
         float k = clamp(dot(at - a, b - a) / dot(b - a, b - a), 0.0, 1.0);
         float far = length(at - mix(a, b, k)) - iCursor.w * 0.42 * k;
         float hit = clamp(0.5 - far, 0.0, 1.0) * smoothstep(1.0 - left, 1.0, k) * left;
-        f = mix(f, vec4(iCursorColor, 1.0), hit * 0.75);
+        f = mix(f, vec4(iCursorColor, 1.0), clamp(hit * 0.75, 0.0, 1.0));
     }
 #endif
     return f;
@@ -151,7 +157,7 @@ vec4 look(vec2 at);
 void main() {
     vec4 c = look(gl_FragCoord.xy - iOrigin);
     c.rgb = clamp(c.rgb, 0.0, 1.0);
-    if (iLinear != 0) c.rgb = pow(c.rgb, vec3(1.0 / 2.2));
+    if (iLinear != 0 && c.a > 0.0001) c.rgb = pow(clamp(c.rgb / c.a, 0.0, 1.0), vec3(1.0 / 2.2)) * c.a;
     // Light on a transparent window needs alpha too.
     result = vec4(c.rgb, clamp(max(c.a, max(c.r, max(c.g, c.b))), 0.0, 1.0));
 }
@@ -299,8 +305,9 @@ void main() {
 pub const PICTURE_PIXEL: str = "#version 330 core
 in vec2 uv;
 uniform sampler2D iPicture;
+uniform int iPremul;
 out vec4 result;
-void main() { vec4 c = texture(iPicture, uv); result = vec4(c.rgb * c.a, c.a); }
+void main() { vec4 c = texture(iPicture, uv); result = iPremul != 0 ? c : vec4(c.rgb * c.a, c.a); }
 "
 
 /// What a shader from Ghostty or Shadertoy expects. It gets the text and the background as one picture in `iChannel0`.
@@ -368,14 +375,14 @@ vec4 look(vec2 at) {
 
     color *= 1.10 - 0.20 * iPower.z * (0.5 + 0.5 * cos(at.y * TAU / max(3.0, floor(2.0 * iUnit + 0.5))));
     float bar = fract(iTime * 0.10) * 3.2 - 1.6;
-    color *= 1.0 + 0.045 * iPower.w * exp(-pow((p.y + bar) / 0.25, 2.0));
+    color *= 1.0 + 0.045 * iPower.w * exp(-sq((p.y + bar) / 0.25));
     color += grain(at) * 0.018;
     color += vec3(0.018, 0.010, 0.010) * c.a + vec3(0.16, 0.02, 0.03) * hit;
     color *= 1.0 - 0.30 * pow(clamp(dot(p, p) * 0.5, 0.0, 1.0), 1.6);
 
     // A weak reflection at the top of the glass.
     float shine = 1.0 - p.x * p.x;
-    color += 0.030 * exp(-pow((p.y - 0.90 + 0.08 * p.x * p.x) / 0.09, 2.0)) * shine * shine;
+    color += 0.030 * exp(-sq((p.y - 0.90 + 0.08 * p.x * p.x) / 0.09)) * shine * shine;
 
     // The rim has the accent color on the window that has the focus.
     float rim = clamp(1.0 - abs(t.glass - 1.6) / 1.1, 0.0, 1.0) * 0.85;
@@ -414,7 +421,7 @@ vec4 look(vec2 at) {
     float line = 0.5 + 0.5 * cos(at.y * TAU / max(3.0, floor(1.5 * iUnit + 0.5)));
     value *= 1.12 - 0.34 * iPower.z * line * (1.0 - 0.45 * value);
     value += shine(iGlow, uv) * 0.62 + shine(iWide, uv) * 0.55;
-    value *= 1.0 + 0.05 * iPower.w * exp(-pow((p.y + fract(iTime * 0.13) * 3.2 - 1.6) / 0.35, 2.0));
+    value *= 1.0 + 0.05 * iPower.w * exp(-sq((p.y + fract(iTime * 0.13) * 3.2 - 1.6) / 0.35));
     value *= 1.0 + (random(vec2(floor(iTime * 30.0), 3.0)) - 0.5) * 0.025 * iPower.w;
 
     vec3 color = burn(clamp(value * warm, 0.0, 1.4));
@@ -423,9 +430,9 @@ vec4 look(vec2 at) {
 
     // The room is in the glass: a window at the upper left.
     vec2 w = (p - vec2(-0.62, 0.66)) * mat2(0.98, 0.17, -0.17, 0.98);
-    float pane = smoothstep(0.20, 0.10, abs(w.x)) * smoothstep(0.20, 0.10, abs(w.y));
+    float pane = rstep(0.20, 0.10, abs(w.x)) * rstep(0.20, 0.10, abs(w.y));
     color += vec3(0.010, 0.020, 0.015) * pane;
-    float rim = smoothstep(3.5, 0.0, t.glass);
+    float rim = rstep(3.5, 0.0, t.glass);
     color = mix(color, vec3(0.05, 0.09, 0.06), rim * 0.8);
     vec3 plastic = vec3(0.052, 0.050, 0.044) * (0.9 + 0.2 * p.y);
     return mix(vec4(plastic, 1.0), vec4(color, mix(iOpacity, 1.0, max(f.a, rim))), t.cover);
@@ -445,8 +452,8 @@ vec2 streams(vec2 px, float size, float speed, float seed) {
     float behind = floor(head) - (rows - id.y);
     if (behind < 0.0 || behind > len) return vec2(0.0);
     float turn = floor(iTime * (0.6 + 5.0 * step(0.85, random(id + seed))) + random(id * 1.3 + seed) * 9.0);
-    float sign = floor(random(id * 0.71 + turn * 0.37 + seed) * 63.99);
-    vec2 to = (vec2(mod(sign, 8.0), floor(sign / 8.0)) + clamp(in_cell, 0.03, 0.97)) / 8.0;
+    float glyph_id = floor(random(id * 0.71 + turn * 0.37 + seed) * 63.99);
+    vec2 to = (vec2(mod(glyph_id, 8.0), floor(glyph_id / 8.0)) + clamp(in_cell, 0.03, 0.97)) / 8.0;
     float ink = texture(iGlyphs, to).r;
     float left = 1.0 - behind / len;
     return ink * vec2(left * left * (0.6 + 0.4 * random(id + turn)), exp(-behind * 1.1));
@@ -496,7 +503,7 @@ vec4 look(vec2 at) {
     // A bright line is wider than a dark line.
     float period = max(3.0, floor(2.0 * iUnit + 0.5));
     float far = abs(fract(at.y / period) - 0.5) * 2.0;
-    vec3 beam = exp(-pow(vec3(far), vec3(2.0)) * mix(vec3(1.10), vec3(0.22), clamp(color, 0.0, 1.0)));
+    vec3 beam = exp(-sq3(vec3(far)) * mix(vec3(1.10), vec3(0.22), clamp(color, 0.0, 1.0)));
     color *= mix(vec3(1.0), beam * 1.18, 0.62 * min(iPower.z, 1.6));
 
     // The grille has red, green and blue stripes.
@@ -507,12 +514,12 @@ vec4 look(vec2 at) {
     color += glow(uv) * 0.46 + wide(uv) * 0.42;
     // Two thin wires hold the grille.
     float wire = min(abs(uv.y - 0.333), abs(uv.y - 0.667)) * iResolution.y;
-    color *= 1.0 - 0.16 * smoothstep(1.1, 0.2, wire);
+    color *= 1.0 - 0.16 * rstep(1.1, 0.2, wire);
     color += vec3(0.010, 0.011, 0.014) * mid.a;
     color *= 1.0 - 0.26 * pow(clamp(dot(p, p) * 0.5, 0.0, 1.0), 1.8);
-    float lamp = exp(-pow((p.x + 0.55 - 0.10 * p.y) / 0.16, 2.0)) * smoothstep(-0.2, 1.0, p.y);
+    float lamp = exp(-sq((p.x + 0.55 - 0.10 * p.y) / 0.16)) * smoothstep(-0.2, 1.0, p.y);
     color += vec3(0.013, 0.014, 0.017) * lamp;
-    float rim = smoothstep(2.4, 0.4, t.glass);
+    float rim = rstep(2.4, 0.4, t.glass);
     color = mix(color, vec3(0.035, 0.036, 0.040), rim);
     return mix(vec4(vec3(0.020, 0.020, 0.023) * iOpacity, iOpacity), vec4(color, max(mid.a, rim)), t.cover);
 }
@@ -533,7 +540,7 @@ vec4 look(vec2 at) {
     value = floor(pow(clamp(value * 1.10, 0.0, 1.0), 0.88) * 15.0 + 0.5) / 15.0;
 
     vec2 c = (fract(at / dot_size) - 0.5) * 2.0;
-    float edge = dot_size < 3.0 ? 1.0 - 0.34 * iPower.z * step(0.0, c.x) * 0.5 - 0.34 * iPower.z * step(c.y, 0.0) * 0.5 : mix(1.0, smoothstep(1.25, 0.55, length(c)), 0.75 * min(iPower.z, 1.3));
+    float edge = dot_size < 3.0 ? 1.0 - 0.34 * iPower.z * step(0.0, c.x) * 0.5 - 0.34 * iPower.z * step(c.y, 0.0) * 0.5 : mix(1.0, rstep(1.25, 0.55, length(c)), 0.75 * min(iPower.z, 1.3));
     vec3 gas = vec3(1.0, 0.36, 0.07);
     vec3 color = (gas * value + vec3(0.35, 0.42, 0.22) * pow(value, 4.0)) * edge * 1.12;
     vec2 real = at / iResolution;
@@ -563,10 +570,10 @@ vec4 look(vec2 at) {
     float shake = (noise(vec2(y * 0.045, iTime * 2.3)) - 0.5) * 1.1 + (random(vec2(y, frame)) - 0.5) * 0.35;
     // The tracking error is a band that goes up.
     float place = fract(iTime * 0.045) * 1.5 - 0.25;
-    float band = exp(-pow((uv.y - place) / 0.028, 2.0));
+    float band = exp(-sq((uv.y - place) / 0.028));
     shake += band * (noise(vec2(y * 0.9, frame)) - 0.35) * 26.0;
     // The heads change at the bottom of the picture.
-    float low = smoothstep(9.0, 0.0, uv.y * size.y);
+    float low = rstep(9.0, 0.0, uv.y * size.y);
     shake += low * (14.0 + 10.0 * noise(vec2(y, frame * 0.7)));
     vec2 to = uv + vec2(shake * px * wild, 0.0);
 
@@ -596,7 +603,7 @@ vec4 look(vec2 at) {
     // Dust on the tape gives short white lines.
     float hit = step(0.9986, random(vec2(y * 0.31, frame)));
     float start = random(vec2(y, frame * 1.7));
-    color += hit * smoothstep(0.0, 0.004, uv.x - start) * smoothstep(0.10, 0.0, uv.x - start) * 0.75 * wild;
+    color += hit * smoothstep(0.0, 0.004, uv.x - start) * rstep(0.10, 0.0, uv.x - start) * 0.75 * wild;
 
     color += wide(uv) * vec3(0.62, 0.42, 0.72) + glow(uv) * 0.22;
     color = color * 0.95 + vec3(0.016, 0.011, 0.028) * c.a;
@@ -636,9 +643,9 @@ vec4 look(vec2 at) {
 
     // The empty space has a grid and light from below.
     vec2 g = abs(fract(vec2(at.x / iUnit, y) / 32.0 + 0.5) - 0.5) * 32.0;
-    float grid = smoothstep(0.75, 0.25, min(g.x, g.y));
+    float grid = rstep(0.75, 0.25, min(g.x, g.y));
     float wave = 0.5 + 0.5 * sin(uv.y * 9.0 - iTime * 1.3 + sin(uv.x * 3.0 + iTime * 0.4));
-    float sweep = exp(-pow((uv.y - fract(iTime * 0.11) * 1.4 + 0.2) / 0.05, 2.0));
+    float sweep = exp(-sq((uv.y - fract(iTime * 0.11) * 1.4 + 0.2) / 0.05));
     vec3 space = beam * (0.014 + 0.020 * wave + 0.040 * grid * (0.35 + 0.65 * wave) + 0.045 * sweep + 0.085 * pow(1.0 - uv.y, 3.0));
     color += (b.rgb * 0.72 + space) * (1.0 - mid.a);
     color *= 1.0 + (random(vec2(floor(iTime * 26.0), 1.0)) - 0.5) * 0.030 * iPower.w + 0.25 * error;
@@ -664,28 +671,29 @@ vec4 look(vec2 at) {
     text = max(mix(vec3(value), text, 1.45), 0.0) * 1.06;
 
     // An endless floor in perspective, and a sun on the horizon.
+    // Compute fwidth in uniform control flow to satisfy GLSL 330 derivative rules.
+    float horizon = 0.36;
+    float wide_by = iResolution.x / iResolution.y;
+    float down = horizon - uv.y;
+    float z = 0.16 / (max(down, 0.0) + 0.004);
+    vec2 g = vec2(p.x * wide_by * z * 1.5, z * 2.4 + iTime * 0.55);
+    vec2 w = max(fwidth(g) * 1.1, vec2(1e-4));
     vec3 far = vec3(0.0);
     if (f.a < 0.998) {
-        float horizon = 0.36;
-        float wide_by = iResolution.x / iResolution.y;
-        float down = horizon - uv.y;
         if (down > 0.0) {
-            float z = 0.16 / (down + 0.004);
-            vec2 g = vec2(p.x * wide_by * z * 1.5, z * 2.4 + iTime * 0.55);
-            vec2 w = fwidth(g) * 1.1;
             vec2 d = abs(fract(g + 0.5) - 0.5);
-            vec2 l = smoothstep(w * 1.6, w * 0.2, d) + exp(-d * 13.0) * 0.30;
+            vec2 l = rstep2(w * 1.6, w * 0.2, d) + exp(-d * 13.0) * 0.30;
             float mist = smoothstep(0.0, 0.14, down);
             far += mix(pink, blue, clamp(down * 1.6 + 0.25 * p.x, 0.0, 1.0)) * max(l.x, l.y) * mist * 0.32;
         } else {
             vec2 s = vec2(p.x * wide_by * 0.5, uv.y - horizon - 0.10);
             float r = length(s);
             float cut = smoothstep(0.35, 0.65, abs(fract(s.y * 26.0) - 0.5) * 2.0 + (s.y + 0.03) * 7.0);
-            float disk = smoothstep(0.225, 0.222, r) * cut;
+            float disk = rstep(0.225, 0.222, r) * cut;
             far += mix(pink, vec3(1.0, 0.62, 0.22), clamp(s.y * 2.6 + 0.4, 0.0, 1.0)) * (disk * 0.20 + exp(-max(r - 0.22, 0.0) * 7.0) * 0.055);
             vec2 star = floor(at / iUnit / 5.0);
             float on = step(0.9945, random(star));
-            far += on * 0.20 * (0.6 + 0.4 * sin(iTime * 2.0 + random(star + 3.0) * 40.0)) * smoothstep(1.2, 0.3, length(fract(at / iUnit / 5.0) * 5.0 - 2.5));
+            far += on * 0.20 * (0.6 + 0.4 * sin(iTime * 2.0 + random(star + 3.0) * 40.0)) * rstep(1.2, 0.3, length(fract(at / iUnit / 5.0) * 5.0 - 2.5));
         }
         far += mix(pink, blue, uv.x) * exp(-abs(uv.y - horizon) * 26.0) * 0.12;
         // The scene is weak behind the text.
@@ -736,7 +744,7 @@ vec4 look(vec2 at) {
         vec2 star = floor(at / iUnit / 6.0);
         float on = step(0.991, random(star));
         if (on > 0.0) {
-            float shape = smoothstep(1.1, 0.2, length(fract(at / iUnit / 6.0) * 6.0 - 1.5 - 3.0 * vec2(random(star + 1.0), random(star + 2.0))));
+            float shape = rstep(1.1, 0.2, length(fract(at / iUnit / 6.0) * 6.0 - 1.5 - 3.0 * vec2(random(star + 1.0), random(star + 2.0))));
             sky += shape * 0.32 * (0.55 + 0.45 * sin(iTime * (0.7 + random(star + 5.0) * 2.0) + random(star) * 60.0)) * smoothstep(0.05, 0.6, uv.y);
         }
         sky *= mix(0.70, 1.0, iFocus) * exp(-light(texture(iGlow, uv).rgb) * 3.0) * (1.0 + iPlugin[0].x * 0.50 + iPlugin[0].z * 0.30 + iPlugin[0].w * 0.65);
@@ -755,9 +763,9 @@ float still(vec2 p, float seed) {
     float a = random(id + seed), b = random(id * 1.31 + seed + 2.0);
     vec2 c = (vec2(a, b) - 0.5) * 0.62;
     float life = fract(iTime * 0.045 + a * 7.0 + b * 3.0);
-    float size = (0.09 + 0.15 * b) * smoothstep(0.0, 0.04, life) * smoothstep(1.0, 0.55, life) * step(0.42, a);
+    float size = (0.09 + 0.15 * b) * smoothstep(0.0, 0.04, life) * rstep(1.0, 0.55, life) * step(0.42, a);
     float d = length((f - c) * vec2(1.0, 0.88));
-    return size > 0.0 ? smoothstep(size, size * 0.15, d) * size * 4.0 : 0.0;
+    return size > 0.0 ? rstep(size, size * 0.15, d) * size * 4.0 : 0.0;
 }
 // Drops that run down and leave small drops behind them.
 float running(vec2 p, float seed) {
@@ -770,11 +778,11 @@ float running(vec2 p, float seed) {
     if (b < 0.52) return 0.0;
     float x = fract(p.x) - 0.5 - (b - 0.76) * 0.9 - 0.07 * sin(p.y * 1.9 + b * 30.0) - 0.03 * sin(p.y * 5.3);
     float dy = (into - 0.22) * 5.0;
-    float drop = smoothstep(0.20, 0.03, length(vec2(x, dy * (dy > 0.0 ? 0.62 : 0.95)))) * 0.95;
+    float drop = rstep(0.20, 0.03, length(vec2(x, dy * (dy > 0.0 ? 0.62 : 0.95)))) * 0.95;
     float above = clamp((into - 0.24) / 0.76, 0.0, 1.0);
     float path = step(0.24, into) * (1.0 - above);
     float bead = fract(p.y * 2.7 + b * 9.0) - 0.5;
-    float beads = smoothstep(0.075, 0.015, length(vec2(x, bead * 0.37))) * path * 0.42;
+    float beads = rstep(0.075, 0.015, length(vec2(x, bead * 0.37))) * path * 0.42;
     return max(drop, beads);
 }
 // `dry` is 1 far from the text. Small drops do not stay on the text, so that it is easy to read.
@@ -860,8 +868,8 @@ vec3 ember_layer(vec2 p, float scale, float speed, float seed) {
     float d = length(delta * vec2(1.05, 0.72));
     float r = 0.040 + 0.055 * b;
     float pulse = 0.55 + 0.45 * sin(iTime * (2.5 + 4.0 * b) + a * 70.0);
-    float core = smoothstep(r, r * 0.12, d);
-    float env = smoothstep(0.24, 0.02, length(delta));
+    float core = rstep(r, r * 0.12, d);
+    float env = rstep(0.24, 0.02, length(delta));
     float halo = exp(-d * d / max(r * r * 4.2, 0.0008)) * env * 0.55;
     vec3 col = mix(vec3(1.0, 0.24, 0.03), vec3(1.0, 0.80, 0.34), core * 0.78 + 0.22 * b);
     return col * (core + halo) * pulse * (0.45 + 0.55 * b);
@@ -874,7 +882,7 @@ vec4 look(vec2 at) {
     vec3 sparks = vec3(0.0);
     if (f.a < 0.998) {
         float clear = exp(-light(texture(iGlow, uv).rgb) * 4.5);
-        float rise = smoothstep(1.08, 0.04, uv.y);
+        float rise = rstep(1.08, 0.04, uv.y);
         sparks += ember_layer(px, 28.0, 0.82, 1.0) * 0.82;
         sparks += ember_layer(px + vec2(37.0, 11.0), 18.0, 1.20, 2.0) * 0.56;
         sparks += ember_layer(px + vec2(83.0, 29.0), 12.0, 1.55, 3.0) * 0.34;
@@ -906,7 +914,7 @@ float snow_layer(vec2 p, float scale, float speed, float wind, float seed) {
     c.x += sin(iTime * (0.8 + b) + a * 31.0) * 0.06;
     float r = 0.048 + 0.088 * b;
     float d = length(f - c);
-    return smoothstep(r, r * 0.15, d) * (0.42 + 0.58 * b);
+    return rstep(r, r * 0.15, d) * (0.42 + 0.58 * b);
 }
 vec4 look(vec2 at) {
     vec2 uv = at / iResolution;
@@ -944,7 +952,7 @@ vec3 star_layer(vec2 p, float scale, vec2 drift, float threshold, float seed) {
     float r = length(d);
     float tw = 0.58 + 0.42 * sin(iTime * (0.9 + 2.6 * b) + a * 90.0);
     float sz = 0.038 + 0.048 * pow(b, 2.0);
-    float core = smoothstep(sz, sz * 0.08, r);
+    float core = rstep(sz, sz * 0.08, r);
     // Faint four-point diffraction cross on the brightest stars.
     float cross_glint = step(0.982, a) * exp(-abs(d.x) * 30.0) * exp(-abs(d.y) * 8.0)
                       + step(0.982, a) * exp(-abs(d.y) * 30.0) * exp(-abs(d.x) * 8.0);
@@ -1043,7 +1051,7 @@ vec4 look(vec2 at) {
     float line = 0.5 + 0.5 * cos(at.y * TAU / max(3.0, floor(1.5 * iUnit + 0.5)));
     value *= 1.11 - 0.32 * iPower.z * line * (1.0 - 0.45 * value);
     value += shine(iGlow, uv) * 0.60 + shine(iWide, uv) * 0.50;
-    value *= 1.0 + 0.04 * iPower.w * exp(-pow((p.y + fract(iTime * 0.12) * 3.2 - 1.6) / 0.35, 2.0));
+    value *= 1.0 + 0.04 * iPower.w * exp(-sq((p.y + fract(iTime * 0.12) * 3.2 - 1.6) / 0.35));
     value *= 1.0 + (random(vec2(floor(iTime * 30.0), 5.0)) - 0.5) * 0.020 * iPower.w;
 
     vec3 color = amber_burn(clamp(value * warm, 0.0, 1.38));
@@ -1051,9 +1059,9 @@ vec4 look(vec2 at) {
     color *= 1.0 - 0.48 * pow(clamp(dot(p, p) * 0.5, 0.0, 1.0), 1.5);
 
     vec2 w = (p - vec2(-0.60, 0.66)) * mat2(0.98, 0.17, -0.17, 0.98);
-    float pane = smoothstep(0.20, 0.10, abs(w.x)) * smoothstep(0.20, 0.10, abs(w.y));
+    float pane = rstep(0.20, 0.10, abs(w.x)) * rstep(0.20, 0.10, abs(w.y));
     color += vec3(0.020, 0.014, 0.006) * pane;
-    float rim = smoothstep(3.5, 0.0, t.glass);
+    float rim = rstep(3.5, 0.0, t.glass);
     color = mix(color, vec3(0.11, 0.075, 0.04), rim * 0.8);
     vec3 bezel = vec3(0.060, 0.052, 0.042) * (0.9 + 0.2 * p.y);
     return mix(vec4(bezel, 1.0), vec4(color, mix(iOpacity, 1.0, max(f.a, rim))), t.cover);
@@ -1102,8 +1110,8 @@ vec4 look(vec2 at) {
     col *= 1.0 - shadow;
 
     // Fine dot-matrix pixel grid lines over the reflective olive LCD substrate.
-    float grid = smoothstep(0.0, 0.16, sub.x) * smoothstep(1.0, 0.84, sub.x)
-               * smoothstep(0.0, 0.16, sub.y) * smoothstep(1.0, 0.84, sub.y);
+    float grid = smoothstep(0.0, 0.16, sub.x) * rstep(1.0, 0.84, sub.x)
+               * smoothstep(0.0, 0.16, sub.y) * rstep(1.0, 0.84, sub.y);
     col = mix(light_bg * 0.90, col, mix(1.0, grid, 0.28 * min(iPower.z, 1.5)));
 
     vec2 q = uv * 2.0 - 1.0;
@@ -1139,13 +1147,13 @@ vec4 look(vec2 at) {
     float step_major = step_minor * 5.0;
     vec2 gm = abs(fract(at / step_minor + 0.5) - 0.5) * step_minor;
     vec2 gM = abs(fract(at / step_major + 0.5) - 0.5) * step_major;
-    float minor_line = max(smoothstep(0.95, 0.15, gm.x), smoothstep(0.95, 0.15, gm.y));
-    float major_line = max(smoothstep(1.25, 0.20, gM.x), smoothstep(1.25, 0.20, gM.y));
+    float minor_line = max(rstep(0.95, 0.15, gm.x), rstep(0.95, 0.15, gm.y));
+    float major_line = max(rstep(1.25, 0.20, gM.x), rstep(1.25, 0.20, gM.y));
 
     vec2 edge = min(at, iResolution - at);
     float margin = 10.0 * iUnit;
-    float border = smoothstep(1.2, 0.2, abs(min(edge.x, edge.y) - margin))
-                 + smoothstep(1.0, 0.2, abs(min(edge.x, edge.y) - (margin + 3.0 * iUnit))) * 0.55;
+    float border = rstep(1.2, 0.2, abs(min(edge.x, edge.y) - margin))
+                 + rstep(1.0, 0.2, abs(min(edge.x, edge.y) - (margin + 3.0 * iUnit))) * 0.55;
 
     float clear = 1.0 - f.a;
     vec3 line_col = vec3(0.45, 0.72, 0.96);
@@ -1187,17 +1195,18 @@ vec4 look(vec2 at) {
     if (f.a < 0.998) {
         vec2 hp = (at / iUnit) / 28.0;
         float he = hex_edge(hp);
-        float hex_line = smoothstep(0.048, 0.008, he);
+        float hex_line = rstep(0.048, 0.008, he);
 
         // Reactive pulse ring radiating outward from the cursor on every cursor jump.
         vec2 cur_c = iCursor.xy + iCursor.zw * 0.5;
         float dist = length((at - cur_c) / iUnit);
         float wave_r = iCursorAge * 85.0;
-        float ring = exp(-pow((dist - wave_r) / 6.5, 2.0)) * exp(-iCursorAge * 3.8) * step(0.001, iCursorAge);
+        float age = max(iCursorAge, 0.0);
+        float ring = exp(-sq((dist - wave_r) / 6.5)) * exp(-age * 3.8) * step(0.001, iCursorAge);
 
         // Slow diagonal HUD scan sweep.
         float sweep_pos = fract(iTime * 0.08) * 2.4 - 0.7;
-        float sweep = exp(-pow((uv.x * 0.35 + (1.0 - uv.y) * 0.65 - sweep_pos) / 0.075, 2.0)) * 0.52;
+        float sweep = exp(-sq((uv.x * 0.35 + (1.0 - uv.y) * 0.65 - sweep_pos) / 0.075)) * 0.52;
 
         float clear = exp(-light(texture(iGlow, uv).rgb) * 5.0);
         vec3 cyan = mix(vec3(0.08, 0.88, 0.98), iPalette[6], 0.35);
@@ -1231,7 +1240,8 @@ bool body(ivec2 p) { return p.x >= 0 && p.y >= 0 && p.x < 16 && p.y < 16 && ((BO
 // The ink of the word. `p` counts the dots from the top left corner of the monster.
 float word(vec2 p) {
     ivec2 d = ivec2(floor(mod(p, vec2(36.0, 12.0)))) - ivec2(1, 0);
-    return d.x < 0 || d.x % 7 == 6 ? 0.0 : float((WORD[d.y] >> (d.x / 7 * 6 + d.x % 7)) & 1);
+    int row = clamp(d.y, 0, 11);
+    return d.x < 0 || d.x % 7 == 6 ? 0.0 : float((WORD[row] >> (d.x / 7 * 6 + d.x % 7)) & 1);
 }
 
 // The red of the icon. It does not come from the theme, because the red of a theme can be green or gray.

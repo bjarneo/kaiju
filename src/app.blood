@@ -870,6 +870,7 @@ priv fn App.use_pane(mut a: App) needs { Host } {
     a.last_use += 1
     a.panes[a.at].used = a.last_use
     a.panes[a.at].bell = false
+    a.r.cursor = [0.0; 4]
     a.show_title()
     a.dirty = true
 }
@@ -1663,6 +1664,8 @@ pub fn App.use_shader(mut a: App, name: str) -> bool needs { Host } {
         }
         a.began = Sys.now()
         a.last_change = a.began
+        a.r.cursor_moved = -100.0
+        for pi in 0..a.panes.len() { a.panes[pi].cursor_moved = -100.0 }
         if !a.panes.is_empty() { a.emit_event("shader-changed", a.panes[a.at].id, a.tab + 1, name, 0, 0) }
         return true
     }
@@ -3563,12 +3566,22 @@ priv fn App.scene(a: App, i: u64, now: f64) -> Scene {
 }
 
 priv fn App.draw_text(mut a: App, now: f64, colors: Colors, multi: bool) needs { Host } {
-    a.draw_ui()
     for k in 0..a.views.len() { a.views[k].scene = a.scene(a.views[k].at, now) }
+    let before_epoch = a.r.cache_epoch
+    a.draw_ui()
     if multi {
         a.r.content_panes(mut a.panes, a.views, colors, a.l, a.cfg, a.opacity(), a.scale)
     } else {
         a.r.content(mut a.panes, a.views, colors, a.l, a.cfg, a.opacity(), a.scale)
+    }
+    // If building pane rows cleared and repacked the glyph atlas, rebuild UI quads with fresh atlas coords.
+    if a.r.cache_epoch != before_epoch {
+        a.draw_ui()
+        if multi {
+            a.r.content_panes(mut a.panes, a.views, colors, a.l, a.cfg, a.opacity(), a.scale)
+        } else {
+            a.r.content(mut a.panes, a.views, colors, a.l, a.cfg, a.opacity(), a.scale)
+        }
     }
 }
 

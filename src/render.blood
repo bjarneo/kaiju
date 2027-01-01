@@ -10,16 +10,19 @@ priv const FRAME: u32 = 0x8d40
 priv const STRIP: u32 = 5
 
 /// A texture that the GPU can draw into.
-pub struct Target { pub frame: u32 = 0, pub texture: u32 = 0, pub w: u64 = 0, pub h: u64 = 0 }
+pub struct Target { pub frame: u32 = 0, pub texture: u32 = 0, pub w: u64 = 0, pub h: u64 = 0, pub format: i32 = 0, pub smooth: bool = false }
 
 /// Make the texture of a target, or change its size. Return true when it is new.
 pub fn Target.fit(mut t: Target, w: u64, h: u64, format: i32, smooth: bool) -> bool needs { Host } {
-    let w = std.num.max(w, 1)
-    let h = std.num.max(h, 1)
-    if t.w == w && t.h == h && t.texture != 0 { return false }
+    let limit = std.num.max(Sys.max_texture_size(), 1024).to_u64()
+    let w = std.num.clamp(w, 1, limit)
+    let h = std.num.clamp(h, 1, limit)
+    if t.w == w && t.h == h && t.format == format && t.smooth == smooth && t.texture != 0 { return false }
     if t.texture == 0 { Gl.new_textures(1, mut t.texture); Gl.new_frames(1, mut t.frame) }
     t.w = w
     t.h = h
+    t.format = format
+    t.smooth = smooth
     Gl.bind_texture(TEXTURE_2D, t.texture)
     let filter = if smooth { 0x2601 } else { 0x2600 }
     Gl.texture_set(TEXTURE_2D, 0x2801, filter)
@@ -29,6 +32,12 @@ pub fn Target.fit(mut t: Target, w: u64, h: u64, format: i32, smooth: bool) -> b
     Gl.texture(TEXTURE_2D, 0, format, w.to_i32(), h.to_i32(), 0, 0x1908, 0x1401, .None)
     Gl.bind_frame(FRAME, t.frame)
     Gl.frame_texture(FRAME, 0x8ce0, TEXTURE_2D, t.texture, 0)
+    // Fall back to GL_RGBA8 if the driver cannot render to float/single-channel FBOs.
+    if format != 0x8058 && !Sys.frame_complete() {
+        Gl.bind_texture(TEXTURE_2D, t.texture)
+        Gl.texture(TEXTURE_2D, 0, 0x8058, w.to_i32(), h.to_i32(), 0, 0x1908, 0x1401, .None)
+        Gl.frame_texture(FRAME, 0x8ce0, TEXTURE_2D, t.texture, 0)
+    }
     Gl.clear_color(0.0, 0.0, 0.0, 0.0)
     Gl.clear(0x4000)
     true
@@ -189,11 +198,13 @@ pub struct Renderer {
     quad_offset: i32 = -1
     quad_linear: i32 = -1
     compiled: Vec<CompiledLook>
+    failed_looks: Vec<(u64, bool)>
     pane_targets: Vec<PaneTargets>
     picture_program: u32 = 0
     picture_size: i32 = -1
     picture_box: i32 = -1
     picture_part: i32 = -1
+    picture_premul: i32 = -1
     plain_array: u32
     quad_array: u32
     quad_buffer: u32
@@ -251,7 +262,7 @@ pub fn Renderer.new_deferred(move fonts: Fonts, move looks: Vec<Look>) -> Render
     Renderer {
         fonts: move fonts, looks: move looks
         quad_program: 0, quad_size: -1
-        compiled: [], pane_targets: []
+        compiled: [], failed_looks: [], pane_targets: []
         plain_array: 0, quad_array: 0, quad_buffer: 0
         batch: [], palette_buf: Vec.filled(768, 0.0f32), now: new_rows(), rows: [], ui: []
     }
@@ -305,6 +316,7 @@ priv fn Renderer.ensure_picture(mut r: Renderer) needs { Host } {
     r.picture_size = Sys.uniform(p, "iResolution")
     r.picture_box = Sys.uniform(p, "iBox")
     r.picture_part = Sys.uniform(p, "iPart")
+    r.picture_premul = Sys.uniform(p, "iPremul")
 }
 
 priv fn Renderer.ensure_back(mut r: Renderer) needs { Host } {
@@ -337,6 +349,7 @@ pub fn clean_shader_code(code: str) -> str {
 /// Clear cached compiled shader programs (called when shader definitions reload).
 pub fn Renderer.clear_compiled(mut r: Renderer) {
     r.compiled.clear()
+    r.failed_looks.clear()
     for i in 0..r.pane_targets.len() { r.pane_targets[i].look = std.u64.MAX }
 }
 
@@ -386,10 +399,13 @@ pub fn Renderer.ensure_look(mut r: Renderer, i: u64, trail: bool) -> Result<u64,
     for idx in 0..r.compiled.len() {
         if r.compiled[idx].look == i && r.compiled[idx].trail == trail { return .Ok(idx) }
     }
+    for (fi, ft) in r.failed_looks {
+        if fi == i && ft == trail { return .Err("Shader failed to compile") }
+    }
     let code = clean_shader_code(r.looks[i].code)
     if code.contains("mainImage") {
         let (id, log) = compile(VERTEX, "$GHOSTTY$code$GHOSTTY_MAIN")
-        if id == 0 { return .Err(log) }
+        if id == 0 { r.failed_looks.push((i, trail)); return .Err(log) }
         let custom = Custom {
             id
             size: Sys.uniform(id, "iSize"), origin: Sys.uniform(id, "iOrigin"), time: Sys.uniform(id, "iTime"), delta: Sys.uniform(id, "iTimeDelta")
@@ -403,7 +419,7 @@ pub fn Renderer.ensure_look(mut r: Renderer, i: u64, trail: bool) -> Result<u64,
         return .Ok(r.compiled.len() - 1)
     }
     let (program, log) = new_program(code, trail)
-    if program.id == 0 { return .Err(log) }
+    if program.id == 0 { r.failed_looks.push((i, trail)); return .Err(log) }
     r.compiled.push(CompiledLook { look: i, trail, program })
     .Ok(r.compiled.len() - 1)
 }
@@ -641,13 +657,17 @@ priv fn Renderer.build(mut r: Renderer, k: u64, mut pane: Pane, v: View, cfg: Co
             }
             if some_hover { if s.hover is .Some(range) { if range.has(abs, x) { r.now.over[row].push(box_quad(px, y + c.under.to_i64(), c.w * wide, c.thick, p.fg)) } } }
             if x < skip { continue }
-            let cp = cell_cp(cell)
-            if cp == 0 || cp == 32 { continue }
             let style = ((p.attr & BOLD) | ((p.attr & ITALIC) >> 1)).to_u64()
+            // Check CLUSTER before cp == 0 || cp == 32 so cluster ID 32 is not treated as ASCII space.
             if cell & CLUSTER != 0 {
-                for g in r.fonts.shape(style, t.clusters.list[cell & CP_MASK], wide) { r.now.over[row].push(glyph_quad(r.fonts.list[g.glyph], px + g.x.to_i64(), y, p.fg)) }
+                let cid = cell & CP_MASK
+                if cid < t.clusters.list.len() {
+                    for g in r.fonts.shape(style, t.clusters.list[cid], wide) { r.now.over[row].push(glyph_quad(r.fonts.list[g.glyph], px + g.x.to_i64(), y, p.fg)) }
+                }
                 continue
             }
+            let cp = cell_cp(cell)
+            if cp == 0 || cp == 32 { continue }
             if ligatures && joins(cp) && x + 1 < cols && joins(cell_cp(cells[x + 1])) && cells[x + 1] & CLUSTER == 0 && cell_style(cells[x + 1]) == id && !some_selected {
                 r.run_buf.clear()
                 let end = x
@@ -691,9 +711,10 @@ priv fn Renderer.lines_into(mut r: Renderer, row: u64, p: Paint, x: i64, y: i64,
     let kind = (p.attr & UNDERLINE_MASK) >> UNDERLINE_SHIFT
     if kind == 1 { r.now.over[row].push(box_quad(x, y + c.under.to_i64(), w, c.thick, p.line)) }
     else if kind == 2 {
-        let low = std.num.min(c.under.to_i64() + c.thick.to_i64(), (c.h - c.thick).to_i64())
+        let low = std.num.min(c.under.to_i64() + c.thick.to_i64(), c.h.saturating_sub(c.thick).to_i64())
+        let high = std.num.max(low - 2 * c.thick.to_i64(), 0)
         r.now.over[row].push(box_quad(x, y + low, w, c.thick, p.line))
-        r.now.over[row].push(box_quad(x, y + low - 2 * c.thick.to_i64(), w, c.thick, p.line))
+        r.now.over[row].push(box_quad(x, y + high, w, c.thick, p.line))
     } else if kind >= 3 {
         let g = r.fonts.list[r.fonts.underline(std.num.min(kind, 5))]
         let at: u64 = 0
@@ -820,10 +841,11 @@ priv fn Renderer.add_cursor(mut r: Renderer, mut pane: Pane, s: Scene, l: Layout
         if cfg.cursor_unfocused == 1 { draw_hollow = true }
     }
     if draw_hollow || t.shape == .Hollow {
+        let inner_h = c.h.saturating_sub(2 * line)
         out.push(box_quad(x, y, w, line, color))
-        out.push(box_quad(x, y + (c.h - line).to_i64(), w, line, color))
-        out.push(box_quad(x, y + line.to_i64(), line, c.h - 2 * line, color))
-        out.push(box_quad(x + (w - line).to_i64(), y + line.to_i64(), line, c.h - 2 * line, color))
+        out.push(box_quad(x, y + c.h.saturating_sub(line).to_i64(), w, line, color))
+        out.push(box_quad(x, y + line.to_i64(), line, inner_h, color))
+        out.push(box_quad(x + w.saturating_sub(line).to_i64(), y + line.to_i64(), line, inner_h, color))
         return out
     }
     match t.shape {
@@ -841,15 +863,23 @@ priv fn Renderer.add_cursor(mut r: Renderer, mut pane: Pane, s: Scene, l: Layout
         }
         .Block | .Hollow => {
             out.push(box_quad(x, y, w, c.h, color))
+            let attr = t.styles.list[cell_style(cell)].attr
+            if attr & HIDDEN != 0 { return out }
             let cp = cell_cp(cell)
-            if cp != 0 && cp != 32 {
-                let attr = t.styles.list[cell_style(cell)].attr
+            if (cell & CLUSTER != 0) || (cp != 0 && cp != 32) {
                 let style = ((attr & BOLD) | ((attr & ITALIC) >> 1)).to_u64()
                 let ink = pack(t.colors.cursor_text, 255)
                 if cell & CLUSTER != 0 {
-                    for g in r.fonts.shape(style, t.clusters.list[cell & CP_MASK], wide) { out.push(glyph_quad(r.fonts.list[g.glyph], x + g.x.to_i64(), y, ink)) }
+                    let cid = cell & CP_MASK
+                    if cid < t.clusters.list.len() {
+                        for g in r.fonts.shape(style, t.clusters.list[cid], wide) { out.push(glyph_quad(r.fonts.list[g.glyph], x + g.x.to_i64(), y, ink)) }
+                    }
                 } else {
-                    out.push(glyph_quad(r.fonts.list[r.fonts.get(style, cp, wide, false)], x, y, ink))
+                    let room = if cp >= 0xe000 && col + 1 < t.cols {
+                        let nxt = t.grid.cell(slot, col + 1)
+                        (nxt & CP_MASK == 0 || nxt & CP_MASK == 32) && nxt & (TAIL | CLUSTER) == 0
+                    } else { false }
+                    out.push(glyph_quad(r.fonts.list[r.fonts.get(style, cp, wide, room)], x, y, ink))
                 }
             }
         }
@@ -922,7 +952,7 @@ priv fn run_wide_pass(plain_array: u32, blur_prog: Program, glow_tex: u32, mut w
     cover_array(plain_array)
 }
 
-priv fn run_flatten_pass(plain_array: u32, pic_prog: u32, pic_size: i32, pic_box: i32, pic_part: i32, back_frame: u32, back_w: u64, back_h: u64, front_tex: u32, mut flat_t: Target, sw: u64, sh: u64) needs { Host } {
+priv fn run_flatten_pass(plain_array: u32, pic_prog: u32, pic_size: i32, pic_box: i32, pic_part: i32, pic_premul: i32, back_frame: u32, back_w: u64, back_h: u64, front_tex: u32, mut flat_t: Target, sw: u64, sh: u64) needs { Host } {
     let _ = flat_t.fit(sw, sh, 0x8058, true)
     Gl.bind_frame(0x8ca8, back_frame)
     Gl.bind_frame(0x8ca9, flat_t.frame)
@@ -934,6 +964,7 @@ priv fn run_flatten_pass(plain_array: u32, pic_prog: u32, pic_size: i32, pic_box
     Gl.set2(pic_size, 1.0, 1.0)
     Gl.set4(pic_box, 0.0, 0.0, 1.0, 1.0)
     Gl.set4(pic_part, 0.0, 1.0, 1.0, -1.0)
+    if pic_premul >= 0 { Gl.set_int(pic_premul, 1) }
     bind(0, front_tex)
     cover_box_array(plain_array)
     Gl.disable(0x0be2)
@@ -1043,11 +1074,12 @@ pub fn Renderer.content(mut r: Renderer, mut panes: Vec<Pane>, views: Vec<View>,
         let ps = r.picture_size
         let pb = r.picture_box
         let pt = r.picture_part
+        let pm = r.picture_premul
         let bf = r.back.frame
         let bw = r.back.w
         let bh = r.back.h
         let ftex = r.front.texture
-        run_flatten_pass(pa, pp, ps, pb, pt, bf, bw, bh, ftex, mut r.flat, l.sw, l.sh)
+        run_flatten_pass(pa, pp, ps, pb, pt, pm, bf, bw, bh, ftex, mut r.flat, l.sw, l.sh)
     }
 }
 
@@ -1149,7 +1181,8 @@ pub fn Renderer.content_panes(mut r: Renderer, mut panes: Vec<Pane>, views: Vec<
             let ps = r.picture_size
             let pb = r.picture_box
             let pt = r.picture_part
-            run_flatten_pass(pa, pp, ps, pb, pt, back_frame, back_w, back_h, ftex, mut r.pane_targets[ti].flat, aw, ah)
+            let pm = r.picture_premul
+            run_flatten_pass(pa, pp, ps, pb, pt, pm, back_frame, back_w, back_h, ftex, mut r.pane_targets[ti].flat, aw, ah)
         }
     }
 }
@@ -1310,6 +1343,7 @@ pub fn Renderer.present_panes(mut r: Renderer, panes: Vec<Pane>, views: Vec<View
         Gl.set2(r.picture_size, 1.0, 1.0)
         Gl.set4(r.picture_box, 0.0, 0.0, 1.0, 1.0)
         Gl.set4(r.picture_part, 0.0, 1.0, 1.0, -1.0)
+        if r.picture_premul >= 0 { Gl.set_int(r.picture_premul, 1) }
         bind(0, r.back.texture)
         r.cover_box()
     }
@@ -1406,9 +1440,11 @@ priv fn Renderer.pictures_in(mut r: Renderer, mut t: Term, l: Layout, behind: bo
             r.ensure_picture()
             Gl.use_program(r.picture_program)
             Gl.set2(r.picture_size, tw.to_f32(), th.to_f32())
+            if r.picture_premul >= 0 { Gl.set_int(r.picture_premul, 0) }
             Gl.enable(0x0c11)
             Gl.scissor(rx.to_i32(), th.to_i32() - (ry + l.rows * c.h).to_i32(), (l.cols * c.w).to_i32(), (l.rows * c.h).to_i32())
         }
+        if t.images.list[k].w == 0 || t.images.list[k].h == 0 { continue }
         let w = t.images.list[k].w.to_f32()
         let h = t.images.list[k].h.to_f32()
         bind(0, t.images.list[k].texture)

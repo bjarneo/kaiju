@@ -284,7 +284,7 @@ pub fn Term.text_of(t: Term, r: Range) -> str {
             }
         } else if (rinfo.flags & HAS_COMPLEX) == 0 {
             let cells = t.grid.wide_row(rinfo.wide.to_u64())
-            if !wraps { while end > from && (cells[end - 1] & CP_MASK == 0 || cells[end - 1] & CP_MASK == 32) && cells[end - 1] & TAIL == 0 { end -= 1 } }
+            if !wraps { while end > from && (cells[end - 1] & CP_MASK == 0 || cells[end - 1] & CP_MASK == 32) && cells[end - 1] & (TAIL | CLUSTER) == 0 { end -= 1 } }
             let len = end - from
             if len == 0 { return "" }
             if len <= 256 {
@@ -320,7 +320,7 @@ pub fn Term.text_of(t: Term, r: Range) -> str {
             }
         } else {
             let cells = t.grid.wide_row(rinfo.wide.to_u64())
-            if !wraps { while end > from && (cells[end - 1] & CP_MASK == 0 || cells[end - 1] & CP_MASK == 32) && cells[end - 1] & TAIL == 0 { end -= 1 } }
+            if !wraps { while end > from && (cells[end - 1] & CP_MASK == 0 || cells[end - 1] & CP_MASK == 32) && cells[end - 1] & (TAIL | CLUSTER) == 0 { end -= 1 } }
             let x = from
             while x < end {
                 let c = cells[x]
@@ -705,7 +705,7 @@ pub fn Term.visible_hints(t: Term, pattern: str, include_osc8: bool, alphabet: s
             } else {
                 let cells = t.grid.wide_row(w.to_u64())
                 let limit = t.cols
-                if !wraps { while limit > 0 && (cells[limit - 1] & CP_MASK == 0 || cells[limit - 1] & CP_MASK == 32) && cells[limit - 1] & TAIL == 0 { limit -= 1 } }
+                if !wraps { while limit > 0 && (cells[limit - 1] & CP_MASK == 0 || cells[limit - 1] & CP_MASK == 32) && cells[limit - 1] & (TAIL | CLUSTER) == 0 { limit -= 1 } }
                 for x in 0..limit {
                     let c = cells[x]
                     if c & (TAIL | FILLER) != 0 { continue }
@@ -772,7 +772,7 @@ pub fn Term.link_at_regex(t: Term, p: Point, pattern: str) -> Option<Hit> needs 
         } else {
             let cells = t.grid.wide_row(w.to_u64())
             let limit = t.cols
-            if !wraps { while limit > 0 && (cells[limit - 1] & CP_MASK == 0 || cells[limit - 1] & CP_MASK == 32) && cells[limit - 1] & TAIL == 0 { limit -= 1 } }
+            if !wraps { while limit > 0 && (cells[limit - 1] & CP_MASK == 0 || cells[limit - 1] & CP_MASK == 32) && cells[limit - 1] & (TAIL | CLUSTER) == 0 { limit -= 1 } }
             for x in 0..limit {
                 let cell = cells[x]
                 if cell & (TAIL | FILLER) != 0 { continue }
