@@ -25,9 +25,15 @@ const shaders = LOOKS.map(({ name }) => name).filter((name) => name !== 'none')
       <p class="mt-2.5 text-2xl leading-[1.4] text-bone">Written in <a href="https://blood-lang.org">Blood</a>.</p>
       <p class="mt-2.5">For Linux only.</p>
       <nav class="mt-8 flex flex-wrap items-center gap-x-7 gap-y-2" aria-label="Start">
-        <a class="button py-[9px]" href="#install">Install</a>
-        <a class="py-[9px]" href={repo}>GitHub</a>
-        <a class="py-[9px]" href={`${base}film/`}>Film</a>
+        {/* On a phone, the 2 buttons are on the first line and the 2 links are on the second. */}
+        <span class="flex gap-3">
+          <a class="button py-[9px]" href="#install">Install</a>
+          <a class="button bg-rust py-[9px] text-bone" href={`${base}try/`} aria-label="Try it in your browser">Try it</a>
+        </span>
+        <span class="flex gap-7">
+          <a class="py-[9px]" href={repo}>GitHub</a>
+          <a class="py-[9px]" href={`${base}film/`}>Film</a>
+        </span>
       </nav>
     </div>
     <div class="max-w-[680px] flex-[1_1_420px]"><Monster /></div>

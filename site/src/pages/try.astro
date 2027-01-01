@@ -1,6 +1,7 @@
 ---
 import { LOOKS } from 'virtual:kaiju'
 import jetbrains from '../assets/fonts/OFL-JetBrainsMono.txt?url'
+import noto from '../assets/fonts/OFL-NotoCJK.txt?url'
 import mono from '../assets/fonts/mono-400.woff2?url'
 import plex from '../assets/fonts/OFL-IBMPlexMono.txt?url'
 import End from '../components/End.astro'
@@ -15,7 +16,7 @@ import { LAYOUTS } from '../live/panes.js'
   <Top name="kaiju-try(1)" />
   <main class="pt-6">
     <Stage />
-    <p class="mx-auto w-column pt-16"><span class="block max-w-[78ch]">This page runs the shader code of Kaiju in WebGL 2. The panes show small animations of this page, and the next tab plays a recording of <a href="https://github.com/bjarneo/cliamp">cliamp</a>. The type is <a href={plex}>IBM Plex Mono</a>, <a href={jetbrains}>JetBrains Mono</a> and Noto Sans CJK, under the SIL Open Font License.</span></p>
+    <p class="mx-auto w-column pt-16"><span class="block max-w-[78ch]">This page runs the shader code of Kaiju in WebGL 2. The panes show small animations of this page, and the next tab plays a recording of <a href="https://github.com/bjarneo/cliamp">cliamp</a>. The type is <a href={plex}>IBM Plex Mono</a>, <a href={jetbrains}>JetBrains Mono</a> and <a href={noto}>Noto Sans CJK</a>, under the SIL Open Font License.</span></p>
   </main>
   <End name="kaiju-try(1)" />
 </Page>
