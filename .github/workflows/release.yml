@@ -57,7 +57,7 @@ jobs:
       - name: Install the packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends make clang ncurses-bin libwayland-dev libxkbcommon-dev libegl-dev libgl-dev \
+          sudo apt-get install -y --no-install-recommends make clang ncurses-bin libwayland-dev libxkbcommon-dev libegl-dev libgl-dev libopengl-dev \
             libfreetype-dev libharfbuzz-dev libfontconfig-dev libpng-dev libturbojpeg0-dev libwebp-dev \
             libegl-mesa0 libgl1-mesa-dri fonts-jetbrains-mono
 

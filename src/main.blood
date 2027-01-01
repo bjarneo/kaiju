@@ -100,6 +100,19 @@ priv fn read_line(args: [str]) -> Result<Line, str> {
         if arg == "-S" || arg == "--log-no-syslog" { line.no_syslog = true; continue }
         if arg == "-s" || arg == "--server" {
             line.server_mode = true
+            if i < args.len() && !args[i].starts_with("-") {
+                let nxt = args[i].clone()
+                let fd = std.num.parse_i32(nxt) ?? -1
+                if fd >= 0 { line.server_fd = fd; i += 1 }
+                else if nxt.contains("/") || nxt.ends_with(".sock") { line.server_sock = nxt; i += 1 }
+            }
+            continue
+        }
+        if arg.starts_with("-s=") {
+            line.server_mode = true
+            let v = arg[3..].clone()
+            let fd = std.num.parse_i32(v) ?? -1
+            if fd >= 0 { line.server_fd = fd } else { line.server_sock = v }
             continue
         }
         if arg.starts_with("--server=") {
@@ -477,6 +490,8 @@ priv fn command(line: Line) -> Option<Result<str, str>> needs { Sys, std.sys.Fs,
         what = try {
             let resolved = std.sys.Fs.resolve(what)?
             let _ = std.sys.Fs.stat(resolved)?
+            let is_dir = try { let _ = std.sys.Fs.list(resolved)?; true } catch { std.sys.IoError { .. } => false }
+            if is_dir { return .Some(.Err("`$what` is a directory, not an image file")) }
             resolved
         } catch { std.sys.IoError { .. } => return .Some(.Err("There is no file `$what`")) }
     }

@@ -554,3 +554,63 @@ test "qa: search finds clusters after reflow, wraps small grid, folds Unicode, a
     check_invariants(tp)
     check_invariants(td)
 }
+
+test "qa: URL balanced parens, punctuation trim, boundary filter, quotes, config include, and CSD bounds" {
+    provide { Host } {
+        let t = Term.new(80, 6, 10)
+        t.feed_str("See https://en.wikipedia.org/wiki/Rust_(programming_language).\r\n")
+        t.feed_str("Makefile:42: error intel:x86_64 hotel:5 goodnews:yes\r\n")
+        t.feed_str("Check www.example.com/a_(b), and \"https://x.test/a\\b\"\r\n")
+        let hints = t.visible_hints(DEFAULT_URL_REGEX, true, "aAbBcC")
+        assert hints.len() == 3
+        assert hints[0].text == "https://en.wikipedia.org/wiki/Rust_(programming_language)"
+        assert hints[1].text == "www.example.com/a_(b)"
+        assert hints[2].text == "https://x.test/a"
+        // Labels deduplicated & case-folded
+        assert hints[0].label == "a" && hints[1].label == "b" && hints[2].label == "c"
+    }
+    // Quote selection handles apostrophes and escaped quotes
+    let tq = Term.new(40, 3, 0)
+    tq.feed_str("\"don't panic\" and \"a \\\"b\\\" c\"")
+    let r1 = tq.range_of(Selection { on: true, kind: .Quote, from: Point { row: 0, col: 3 }, to: Point { row: 0, col: 3 } })
+    assert r1 is .Some(_)
+    if r1 is .Some(r) { assert tq.text_of(r) == "don't panic" }
+    let r2 = tq.range_of(Selection { on: true, kind: .Quote, from: Point { row: 0, col: 21 }, to: Point { row: 0, col: 21 } })
+    assert r2 is .Some(_)
+    if r2 is .Some(r) { assert tq.text_of(r) == "a \\\"b\\\" c" }
+
+    // Dot-syntax with_setting writes valid [section] and Config.read strips BOM and rejects NaN
+    let cfg_txt = with_setting("font-size = 10\n", "bell.visual", "yes")
+    let c = Config.new()
+    c.read("\u{feff}$cfg_txt")
+    assert c.problems.is_empty() && c.bell_visual
+    assert parse_length("NaN") is .None && parse_length("inf") is .None
+    let cn = Config.new()
+    cn.read("[layout:bad]\nsizes = NaN 50\n")
+    assert !cn.problems.is_empty()
+    let ck = Config.new()
+    ck.read("[key-bindings]\nclipboard-copy = none\n")
+    let has_copy = false
+    for b in ck.keys { if b.action is .Copy { has_copy = true } }
+    assert !has_copy
+
+    // Inline include precedence & relative path resolution & missing explicit --config error
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/mem/cfg")?
+        let inc: [u8] = "scrollback = 5000\nfont-size = 12\n"
+        let main_c: [u8] = "include = child.conf\nscrollback = 9000\n"
+        std.sys.Fs.write("/mem/cfg/child.conf", inc.to_vec())?
+        std.sys.Fs.write("/mem/cfg/config", main_c.to_vec())?
+        let p = Paths { config: "/mem/cfg/config", config_dir: "/mem/cfg", omarchy: "/mem/no", home: "/mem", system_configs: [] }
+        let lc = load_config(p, Start { args: std.bytes.Bytes.new(), settings: [], config: "/mem/cfg/config" })
+        assert lc.problems.is_empty() && lc.scrollback == 9000 && lc.size == 12.0
+        let missing_p = Paths { config: "/mem/nope.conf", config_dir: "/mem/cfg", omarchy: "/mem/no", home: "/mem", system_configs: [] }
+        let mc = load_config(missing_p, Start { args: std.bytes.Bytes.new(), settings: [], config: "/mem/nope.conf" })
+        assert !mc.problems.is_empty()
+    }
+
+    // CSD bounds reject out-of-window clicks and allow edge resize when border == 0
+    assert csd_hit(-2.0, 10.0, 800, 600, 26, 0, 26) == CSD_NONE
+    assert csd_hit(805.0, 10.0, 800, 600, 26, 0, 26) == CSD_NONE
+    assert csd_hit(2.0, 300.0, 800, 600, 26, 0, 26) == CSD_EDGE_BASE + 4
+}

@@ -49,6 +49,7 @@ priv fn Term.wraps(t: Term, row: u64) -> bool {
 priv const BREAKS: str = " \t'\"`|:;,()[]{}<>$│┃║"
 
 priv fn Term.in_word_with(t: Term, c: u64, delims: str, whitespace_only: bool) -> u8 {
+    if c & FILLER != 0 { return 1 }
     if c & TAIL != 0 { return 1 }
     let cp = cell_cp(c)
     if cp == 0 || cp == 32 || cp == 9 { return 2 }
@@ -66,7 +67,7 @@ priv fn Term.prev(t: Term, p: Point) -> Option<Point> {
 
 priv fn Term.next(t: Term, p: Point) -> Option<Point> {
     if p.col + 1 < t.cols { return .Some(Point { row: p.row, col: p.col + 1 }) }
-    if t.wraps(p.row) { return .Some(Point { row: p.row + 1, col: 0 }) }
+    if p.row + 1 < t.grid.dropped + t.grid.count && t.wraps(p.row) { return .Some(Point { row: p.row + 1, col: 0 }) }
     .None
 }
 
@@ -121,12 +122,24 @@ priv fn Term.quote_at(t: Term, p: Point) -> Option<Range> {
         }
     }
     // Scan left-to-right maintaining a stack of open quotes to find the innermost enclosing pair.
+    // Skip backslash-escaped quotes (`\"`, `\'`) and English apostrophes inside words (`don't`).
     let best: Option<(u64, u64)> = .None
     let stack_ch: Vec<u32> = []
     let stack_at: Vec<u64> = []
     for i in 0..cps.len() {
         let ch = cps[i]
         if ch != '"' && ch != '\'' { continue }
+        // Check odd count of preceding backslashes (escaped quote).
+        let bs: u64 = 0
+        let bi = i
+        while bi > 0 && cps[bi - 1] == '\\' { bs += 1; bi -= 1 }
+        if (bs & 1) == 1 { continue }
+        // Ignore apostrophes between letters when inside double quotes (e.g. `"don't panic"`).
+        if ch == '\'' && stack_ch.len() > 0 && stack_ch[stack_ch.len() - 1] == '"' {
+            let prev_alpha = i > 0 && ((cps[i - 1] >= 'a' && cps[i - 1] <= 'z') || (cps[i - 1] >= 'A' && cps[i - 1] <= 'Z'))
+            let next_alpha = i + 1 < cps.len() && ((cps[i + 1] >= 'a' && cps[i + 1] <= 'z') || (cps[i + 1] >= 'A' && cps[i + 1] <= 'Z'))
+            if prev_alpha && next_alpha { continue }
+        }
         let top = stack_ch.len()
         if top > 0 && stack_ch[top - 1] == ch {
             let open_at = stack_at[top - 1]
@@ -458,8 +471,21 @@ pub struct Hint {
 /// Generate `count` prefix-free jump labels from `alphabet` in O(count) time (shortest labels first).
 pub fn generate_labels(count: u64, alphabet: str) -> Vec<str> {
     if count == 0 || alphabet.is_empty() { return [] }
-    // Fast ASCII path: zero intermediate `chars` or `queue` allocations when `count <= base * base`.
-    let ab: [u8] = alphabet
+    // Deduplicate and case-fold the label alphabet (skipping whitespace).
+    let dedup = ""
+    let seen: Vec<str> = []
+    for c in alphabet.chars() {
+        let u: u32 = c + 0
+        if u <= 32 || u == 127 { continue }
+        let s = ""
+        s.push_scalar(c)
+        let lo = s.lower()
+        let exists = false
+        for prev in seen { if prev == lo { exists = true; break } }
+        if !exists { seen.push(lo.clone()); dedup.push(lo) }
+    }
+    if dedup.is_empty() { return [] }
+    let ab: [u8] = dedup
     let all_ascii = true
     for b in ab { if b >= 128 { all_ascii = false; break } }
     if all_ascii {
@@ -494,12 +520,7 @@ pub fn generate_labels(count: u64, alphabet: str) -> Vec<str> {
             return out
         }
     }
-    let chars: Vec<str> = []
-    for c in alphabet.chars() {
-        let s = ""
-        s.push_scalar(c)
-        chars.push(move s)
-    }
+    let chars = move seen
     let out: Vec<str> = []
     if chars.is_empty() { return out }
     let base = chars.len()
@@ -530,6 +551,37 @@ priv fn is_url_char(c: u32) -> bool {
     }
 }
 
+/// True if a URL match starting at byte `s` does not begin inside an identifier (prevents `Makefile:42:` -> `file:42:`).
+priv fn is_url_start_boundary(tb: [u8], s: u64) -> bool {
+    if s == 0 { return true }
+    let b = tb[s - 1]
+    !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_')
+}
+
+/// Strip trailing sentence punctuation and unbalanced closing `)`/`]` from a matched URL slice.
+priv fn trim_url_end(tb: [u8], start: u64, end: u64) -> u64 {
+    let e = end
+    while e > start {
+        let last = tb[e - 1]
+        if last == '.' || last == ',' || last == ';' || last == ':' || last == '!' || last == '?' || last == '\'' || last == '*' {
+            e -= 1
+            continue
+        }
+        if last == ')' || last == ']' {
+            let open_ch: u8 = if last == ')' { '(' } else { '[' }
+            let oc: u64 = 0
+            let cc: u64 = 0
+            for k in start..e {
+                if tb[k] == open_ch { oc += 1 }
+                else if tb[k] == last { cc += 1 }
+            }
+            if cc > oc { e -= 1; continue }
+        }
+        break
+    }
+    e
+}
+
 /// The link at a cell: an OSC 8 link, or text that looks like a URL (pure, no regex FFI).
 pub fn Term.link_at(t: Term, p: Point) -> Option<Hit> {
     let .Some(slot) = t.slot_of(p.row) else { return .None }
@@ -539,9 +591,16 @@ pub fn Term.link_at(t: Term, p: Point) -> Option<Hit> {
     if cell_link(c) != 0 {
         let id = cell_link(c)
         let r = Range { from: p, to: p }
-        let cells = t.grid.wide_row(rinfo.wide.to_u64())
-        while r.from.col > 0 && cell_link(cells[r.from.col - 1]) == id { r.from.col -= 1 }
-        while r.to.col + 1 < t.cols && cell_link(cells[r.to.col + 1]) == id { r.to.col += 1 }
+        for _ in 0..4096u64 {
+            let .Some(q) = t.prev(r.from) else { break }
+            if cell_link(t.cell_at(q)) != id { break }
+            r.from = q
+        }
+        for _ in 0..4096u64 {
+            let .Some(q) = t.next(r.to) else { break }
+            if cell_link(t.cell_at(q)) != id { break }
+            r.to = q
+        }
         return .Some(Hit { uri: t.links.list[id].uri.clone(), range: r })
     }
     if !is_url_char(cell_cp(c)) { return .None }
@@ -654,15 +713,19 @@ pub fn Term.link_at(t: Term, p: Point) -> Option<Hit> {
 /// Scan the visible viewport for OSC 8 hyperlinks and/or POSIX ERE regex matches, and assign jump labels.
 pub fn Term.visible_hints(t: Term, pattern: str, include_osc8: bool, alphabet: str) -> Vec<Hint> needs { Sys } {
     let raw: Vec<Hint> = []
+    if t.grid.count == 0 { return raw }
+    let first = t.grid.dropped
+    let last = first + t.grid.count - 1
     let top = t.shown_top()
-    let end_row = top + t.rows
+    let end_row = std.num.min(top + t.rows, last + 1)
     let row = top
     let offsets: Vec<u32> = Vec.filled(512, 0u32)
     while row < end_row {
-        // Group consecutive wrapped visible rows into one logical line.
+        // Group consecutive wrapped rows into one full logical line (extending past viewport edges so wrapped URLs are intact).
         let r0 = row
+        while r0 > first && t.wraps(r0 - 1) { r0 -= 1 }
         let r1 = row
-        while r1 + 1 < end_row && t.wraps(r1) { r1 += 1 }
+        while r1 < last && t.wraps(r1) { r1 += 1 }
         row = r1 + 1
 
         // 1. Collect OSC 8 links across this logical line.
@@ -745,13 +808,21 @@ pub fn Term.visible_hints(t: Term, pattern: str, include_osc8: bool, alphabet: s
         if line_text.is_empty() { continue }
         let n = Sys.regex_find(pattern, line_text, mut offsets)
         if n <= 0 { continue }
+        let lb: [u8] = line_text
         for m in 0..n.to_u64() {
             let s = offsets[m * 2].to_u64()
             let e = offsets[m * 2 + 1].to_u64()
             if s >= e || e > line_text.len() || e > byte_pts.len() { continue }
+            if include_osc8 {
+                if !is_url_start_boundary(lb, s) { continue }
+                e = trim_url_end(lb, s, e)
+                if s >= e { continue }
+            }
             let p0 = byte_pts[s]
             let p1 = byte_pts[e - 1]
             if t.cell_at(p1) & WIDE != 0 && p1.col + 1 < t.cols { p1.col += 1 }
+            // Only keep matches intersecting the visible viewport `[top, end_row)`.
+            if p1.row < top || p0.row >= end_row { continue }
             // Skip regex matches overlapping an already-captured OSC 8 link.
             let dup = false
             for h in raw {
@@ -813,10 +884,14 @@ pub fn Term.link_at_regex(t: Term, p: Point, pattern: str) -> Option<Hit> needs 
     let offsets: Vec<u32> = Vec.filled(256, 0u32)
     let n = Sys.regex_find(pattern, line_text, mut offsets)
     if n < 0 { return t.link_at(p) }
+    let lb: [u8] = line_text
     for m in 0..n.to_u64() {
         let s = offsets[m * 2].to_u64()
         let e = offsets[m * 2 + 1].to_u64()
         if s >= e || e > byte_pts.len() { continue }
+        if !is_url_start_boundary(lb, s) { continue }
+        e = trim_url_end(lb, s, e)
+        if s >= e { continue }
         let p0 = byte_pts[s]
         let p1 = byte_pts[e - 1]
         if t.cell_at(p1) & WIDE != 0 && p1.col + 1 < t.cols { p1.col += 1 }

@@ -214,17 +214,16 @@ pub const CSD_EDGE_BASE: u32 = 100
 
 pub fn csd_hit(x: f32, y: f32, w: u64, h: u64, title_h: u64, border: u64, btn_w: u64) -> u32 {
     if title_h == 0 && border == 0 { return CSD_NONE }
-    let edge_hit = std.num.max(border, 5).to_f32()
     let fw = w.to_f32()
     let fh = h.to_f32()
+    if x < 0.0 || y < 0.0 || x >= fw || y >= fh { return CSD_NONE }
+    let edge_hit = std.num.max(border, 5).to_f32()
     let edge: u32 = 0
-    if border > 0 {
-        if y < edge_hit { edge |= 1 }
-        else if y >= fh - edge_hit { edge |= 2 }
-        if x < edge_hit { edge |= 4 }
-        else if x >= fw - edge_hit { edge |= 8 }
-        if edge != 0 { return CSD_EDGE_BASE + edge }
-    }
+    if y < edge_hit { edge |= 1 }
+    else if y >= fh - edge_hit { edge |= 2 }
+    if x < edge_hit { edge |= 4 }
+    else if x >= fw - edge_hit { edge |= 8 }
+    if edge != 0 { return CSD_EDGE_BASE + edge }
     if title_h > 0 && y >= border.to_f32() && y < (border + title_h).to_f32() {
         let right = (w.saturating_sub(border)).to_f32()
         let bw = btn_w.to_f32()

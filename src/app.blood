@@ -198,6 +198,7 @@ pub struct App {
     swallow: Vec<u32>
     asked: bool = false
     asked_primary: bool = false
+    asked_pane_id: u64 = 0
     // Touch state
     touch_on: bool = false
     touch_id: u32 = 0
@@ -285,22 +286,70 @@ pub fn read_file(path: str) -> Option<str> needs { std.sys.Fs } {
     try { .Some(std.text.from_utf8_lossy(std.sys.Fs.read(path)?)) } catch { std.sys.IoError { .. } => .None }
 }
 
+priv fn parent_dir_of(path: str) -> str {
+    let slash = path.rfind("/") ?? return ""
+    if slash == 0 { "/" } else { path[..slash].clone() }
+}
+
+priv fn resolve_include_path(p: Paths, base_file: str, raw_path: str) -> str {
+    let exp = expand(p, raw_path)
+    if exp.starts_with("/") { return exp }
+    let dir = parent_dir_of(base_file)
+    if dir.is_empty() { exp } else if dir == "/" { "/$exp" } else { "$dir/$exp" }
+}
+
 priv fn read_config_recursive(p: Paths, path: str, mut c: Config, depth: u32) needs { std.sys.Fs } {
     if depth > 8 { c.problems.push("include depth limit exceeded at `$path`"); return }
     let .Some(text) = read_file(path) else { return }
-    let prev_inc = c.includes.len()
-    c.read(text)
-    let end_inc = c.includes.len()
-    for i in prev_inc..end_inc {
-        let spec = c.includes[i].clone()
-        let optional = spec.starts_with("-")
-        let raw_path = if optional { spec[1..].trim() } else { spec.trim() }
-        let full = expand(p, raw_path)
-        if read_file(full) is .Some(_) {
-            read_config_recursive(p, full, mut c, depth + 1)
-        } else if !optional {
-            c.problems.push("include file `$full` not found")
+    // Process `include = ...` lines inline in exact file order so later parent settings override included files.
+    let chunk: Vec<str> = []
+    let cur_sec = ""
+    let chunk_sec = ""
+    let raw_lines = text.split("\n")
+    for li in 0..raw_lines.len() {
+        let line = raw_lines[li].clone()
+        let trimmed = line.trim()
+        if li == 0 && trimmed.starts_with("\u{feff}") { trimmed = trimmed["\u{feff}".len()..].trim() }
+        if trimmed.starts_with("[") && trimmed.ends_with("]") && trimmed.len() >= 2 {
+            if chunk.is_empty() { chunk_sec = cur_sec.clone() }
+            cur_sec = trimmed[1..trimmed.len() - 1].trim()
+            chunk.push(line)
+            continue
         }
+        let is_inc = false
+        if (cur_sec.is_empty() || cur_sec == "main") && !trimmed.starts_with("#") {
+            let eq = trimmed.find("=") ?? trimmed.len()
+            if eq < trimmed.len() && trimmed[..eq].trim() == "include" {
+                is_inc = true
+                if !chunk.is_empty() {
+                    if !chunk_sec.is_empty() && chunk_sec != "main" { chunk.insert(0, "[$chunk_sec]") ?? () }
+                    c.read(std.text.join(chunk, "\n"))
+                    chunk.clear()
+                }
+                chunk_sec = cur_sec.clone()
+                let spec = unquote(trimmed[eq + 1..].trim())
+                if spec.is_empty() {
+                    c.problems.push("line ${li + 1}: `include` path is empty")
+                } else {
+                    let optional = spec.starts_with("-")
+                    let raw_path = if optional { spec[1..].trim() } else { spec.trim() }
+                    let full = resolve_include_path(p, path, raw_path)
+                    if read_file(full) is .Some(_) {
+                        read_config_recursive(p, full, mut c, depth + 1)
+                    } else if !optional {
+                        c.problems.push("include file `$full` not found")
+                    }
+                }
+            }
+        }
+        if !is_inc {
+            if chunk.is_empty() { chunk_sec = cur_sec.clone() }
+            chunk.push(line)
+        }
+    }
+    if !chunk.is_empty() {
+        if !chunk_sec.is_empty() && chunk_sec != "main" { chunk.insert(0, "[$chunk_sec]") ?? () }
+        c.read(std.text.join(chunk, "\n"))
     }
 }
 
@@ -316,6 +365,8 @@ pub fn load_config(p: Paths, s: Start) -> Config needs { std.sys.Fs } {
                 break
             }
         }
+    } else if s.config != "/dev/null" {
+        c.problems.push("config file `${p.config}` not found")
     }
     for (key, value) in s.settings { if !c.set(key, value) { c.problems.push("`--$key=$value` is not valid") } }
     // Discover built-in + community plugin packs and integrate enabled pack assets (user overrides take priority).
@@ -861,6 +912,7 @@ priv fn App.tab_changed(mut a: App) needs { Host } {
     let t = a.tab
     if a.index(a.tabs[t].focus) is .Some(i) { a.at = i } else { a.at = a.last_used(t); a.tabs[t].focus = a.panes[a.at].id }
     a.hover = .None
+    a.link = ""
     a.held = 3
     a.drag = false
     a.drag_scroll = 0
@@ -940,7 +992,11 @@ priv fn App.add_pane(mut a: App, across: bool, own: bool) needs { Host } {
 }
 
 pub fn App.drop_pane(mut a: App, i: u64) needs { Host, std.sys.Fs } {
-    if a.menu == .Layouts { a.close_menu(false) }
+    if a.menu == .Layouts || a.menu == .Search || a.menu == .Hints || a.menu == .Unicode || a.menu == .Shaders {
+        a.close_menu(false)
+        a.hints.clear()
+        a.unicode_hex = ""
+    }
     let id = a.panes[i].id
     let had_keys = i == a.at
     a.drop_waiters(id)
@@ -958,6 +1014,7 @@ pub fn App.drop_pane(mut a: App, i: u64) needs { Host, std.sys.Fs } {
     } else if a.tabs[t].focus == id { a.tabs[t].focus = a.panes[a.last_used(t)].id }
     if had_keys { a.tab_changed(); a.tell_focus(a.focus) } else if a.at > i { a.at -= 1 }
     a.hover = .None
+    a.link = ""
     a.grip = .None
     a.plugins.badges.retain { b => b.pane_id != id }
     a.plugins.agent_reports.retain { r => r.pane != id }
@@ -1088,7 +1145,9 @@ priv fn App.end_remote(mut a: App, i: u64) {
     if a.panes[i].remote_until > 0.0 { a.panes[i].remote_until = 0.0; a.dirty = true }
 }
 
-priv fn App.tell_focus(mut a: App, on: bool) needs { Host } { if a.panes[a.at].term.modes.focus { a.send(if on { "\x1b[I" } else { "\x1b[O" }) } }
+priv fn App.tell_focus(mut a: App, on: bool) needs { Host } {
+    if a.at < a.panes.len() && a.panes[a.at].term.modes.focus { a.send_to(a.at, if on { "\x1b[I" } else { "\x1b[O" }) }
+}
 
 // ---- Clipboard & Piping ----
 
@@ -1181,30 +1240,35 @@ priv fn App.pipe_text(mut a: App, cmd: str, text: str) needs { Host } {
     if !Sys.pipe_cmd(argv.view_of(), a.folder(), text) { a.say("Failed to run pipe command") }
 }
 
-priv fn dropped_path(uri: str) -> str {
+priv fn dropped_path_host(uri: str, local_host: str) -> str {
     let colon = uri.find(":") ?? return uri.clone()
     if uri[0..colon].lower() != "file" { return uri.clone() }
     let rest = uri[colon + 1..]
-    if rest.starts_with("//") {
-        let slash = rest.find_from("/", 2) ?? return uri.clone()
-        if slash > 2 && rest[2..slash].lower() != "localhost" { return uri.clone() }
-        return percent_decode(rest[slash..])
+    let cut = rest.find("?") ?? rest.find("#") ?? rest.len()
+    let clean_rest = rest[..cut]
+    if clean_rest.starts_with("//") {
+        let slash = clean_rest.find_from("/", 2) ?? return uri.clone()
+        let host = clean_rest[2..slash]
+        if slash > 2 && host.lower() != "localhost" && (local_host.is_empty() || host.lower() != local_host.lower()) { return uri.clone() }
+        return percent_decode(clean_rest[slash..])
     }
-    if rest.starts_with("/") { return percent_decode(rest) }
+    if clean_rest.starts_with("/") { return percent_decode(clean_rest) }
     uri.clone()
 }
 
-priv fn shell_words(list: str) -> str {
+priv fn shell_words_host(list: str, local_host: str) -> str {
     let out: Vec<str> = []
     for line in list.split("\n") {
         let line = line.trim()
         if line.is_empty() || line.starts_with("#") { continue }
-        let path = dropped_path(line)
+        let path = dropped_path_host(line, local_host)
         let safe = path.replace("'", "'\\''")
         out.push("'$safe'")
     }
     std.text.join(out, " ")
 }
+
+priv fn shell_words(list: str) -> str { shell_words_host(list, "") }
 
 // ---- Actions ----
 
@@ -1331,7 +1395,7 @@ pub fn App.act(mut a: App, action: Action) needs { Host, std.sys.Fs } {
         .ScrollTop => { a.panes[i].term.scroll_view(1_000_000_000); a.dirty = true }
         .ScrollBottom => { a.panes[i].term.view = 0; a.dirty = true }
         .Prompt(back) => { a.panes[i].term.jump_prompt(back); a.dirty = true }
-        .Clear => { a.panes[i].term.grid.clear_history(); a.panes[i].term.view = 0; a.panes[i].select.on = false; a.send("\x0c"); a.dirty = true }
+        .Clear => { a.panes[i].term.grid.clear_history(); a.panes[i].term.view = 0; a.panes[i].select.on = false; a.send_to(i, "\x0c"); a.dirty = true }
         .ShowUrlsLaunch => a.open_hints(0, "")
         .ShowUrlsPersistent => a.open_hints(1, "")
         .ShowUrlsCopy => a.open_hints(2, "")
@@ -1366,13 +1430,19 @@ pub fn save_setting(p: Paths, key: str, value: str) -> bool needs { std.sys.Fs }
     write_config(p, with_setting(read_file(p.config) ?? "", key, value))
 }
 
-priv fn config_folder(p: Paths) -> str { p.config[..p.config.rfind("/") ?? 0].clone() }
+priv fn config_folder(p: Paths) -> str {
+    let slash = p.config.rfind("/") ?? return "."
+    if slash == 0 { "/" } else { p.config[..slash].clone() }
+}
 
 pub fn write_config(p: Paths, text: str) -> bool needs { std.sys.Fs } {
     try {
-        std.sys.Fs.make_dir_all(config_folder(p))?
+        let dir = config_folder(p)
+        if !dir.is_empty() && dir != "." { std.sys.Fs.make_dir_all(dir)? }
         let bytes: [u8] = text
-        std.sys.Fs.write(p.config, bytes.to_vec())?
+        let tmp = "${p.config}.tmp"
+        std.sys.Fs.write(tmp, bytes.to_vec())?
+        std.sys.Fs.rename(tmp, p.config)?
         true
     } catch { std.sys.IoError { .. } => false }
 }
@@ -2183,6 +2253,7 @@ priv fn App.menu_key(mut a: App, k: Key) needs { Host, std.sys.Fs } {
     let c = latin(k)
     if k.sym == 0xff1b || (ctrl && (c == 'c' || c == 'g')) { a.close_menu(false); return }
     if k.sym == 0xff0d || k.sym == 0xff8d {
+        if a.menu != .Help && a.matches().is_empty() { a.close_menu(false); return }
         let target_scope: ShaderScope = if a.menu == .Shaders {
             if ctrl { ShaderScope.All }
             else if k.mods & ALT != 0 { ShaderScope.Pane }
@@ -2837,7 +2908,12 @@ priv fn App.button(mut a: App, e: Event) needs { Host, std.sys.Fs } {
     a.my = e.y
     let press = e.b == 1
     if a.grip is .Some(_) { if e.a == 0 && !press { a.grip = .None; a.set_pointer() }; return }
-    if press && a.menu != .None && a.menu != .Search { a.close_menu(true); return }
+    if press && a.menu != .None && a.menu != .Search {
+        if a.menu == .Hints { a.hints.clear() }
+        if a.menu == .Unicode { a.unicode_hex = "" }
+        a.close_menu(false)
+        return
+    }
 
     // CSD titlebar & border interactions.
     let (title_h, border, btn_w) = a.csd_dims()
@@ -2904,7 +2980,8 @@ priv fn App.button(mut a: App, e: Event) needs { Host, std.sys.Fs } {
             .None => {}
             .SelectBegin => {
                 a.drag = true
-                if e.mods & SHIFT != 0 && a.panes[i].select.on && clicks == 1 { a.panes[i].select.to = point }
+                let overriding_mouse = a.panes[i].term.modes.mouse != 0 && a.override_active(e.mods)
+                if !overriding_mouse && e.mods & SHIFT != 0 && a.panes[i].select.on && clicks == 1 { a.panes[i].select.to = point }
                 else { a.panes[i].select = Selection { on: false, kind: .Cells, from: point, to: point } }
                 a.dirty = true
             }
@@ -2980,6 +3057,23 @@ priv fn App.open_link(mut a: App) needs { Host } {
 }
 
 priv fn App.scroll(mut a: App, e: Event) needs { Host, std.sys.Fs } {
+    a.hover = .None
+    a.link = ""
+    if a.menu != .None && a.menu != .Search {
+        if e.y != 0.0 && a.menu != .Hints && a.menu != .Unicode {
+            let list = a.matches()
+            if !list.is_empty() {
+                let now: u64 = 0
+                for idx in 0..list.len() { if list[idx] == a.picked { now = idx } }
+                let n = list.len().to_i64()
+                let step: i64 = if e.y > 0.0 { 1 } else { -1 }
+                a.picked = list[((now.to_i64() + step + n) % n).to_u64()]
+                a.preview()
+                a.dirty = true
+            }
+        }
+        return
+    }
     // Check mouse wheel bindings with modifiers (e.g. Ctrl+Wheel for font zoom).
     if e.y != 0.0 && (e.mods & (CTRL | ALT | SUPER)) != 0 {
         let btn: u32 = if e.y < 0.0 { 64 } else { 65 }
@@ -3158,16 +3252,17 @@ pub fn App.event(mut a: App, e: Event) needs { Host, std.sys.Fs } {
                 let pad_y = std.f32.round((a.cfg.padding[0] + a.cfg.padding[2] + a.cfg.margin[0] + a.cfg.margin[2]) * a.scale).to_u64() + title_h + border * 2 + a.l.bar_h
                 let snap_w = a.l.cols * c.w + pad_x
                 let snap_h = a.l.rows * c.h + pad_y
-                if snap_w != a.w || snap_h != a.h { Sys.win_resize_request(snap_w.to_i32(), snap_h.to_i32()) }
+                let dw = if snap_w > a.w { snap_w - a.w } else { a.w - snap_w }
+                let dh = if snap_h > a.h { snap_h - a.h } else { a.h - snap_h }
+                // Require >1px delta to prevent 1px rounding oscillation at fractional Wayland scales.
+                if dw > 1 || dh > 1 { Sys.win_resize_request(snap_w.to_i32(), snap_h.to_i32()) }
             }
         }
         EV_STATE => {
-            let was_resizing = (a.state_bits & WIN_RESIZING) != 0
             a.state_bits = e.a
             a.fullscreen = (e.a & WIN_FULLSCREEN) != 0
             a.maximized = (e.a & WIN_MAXIMIZED) != 0
-            let now_resizing = (e.a & WIN_RESIZING) != 0
-            if (was_resizing && !now_resizing) || true { a.arrange() }
+            a.arrange()
         }
         EV_VISIBILITY => {
             let vis = e.a != 0
@@ -3182,7 +3277,14 @@ pub fn App.event(mut a: App, e: Event) needs { Host, std.sys.Fs } {
         EV_FOCUS => {
             a.focus = e.a == 1
             if a.focus && a.urgent_margin { a.urgent_margin = false }
-            if !a.focus { a.swallow.clear() }
+            if !a.focus {
+                a.swallow.clear()
+                a.drag = false
+                a.drag_scroll = 0
+                a.held = 3
+                a.hover = .None
+                a.link = ""
+            }
             a.tell_focus(a.focus)
             if !a.panes.is_empty() { a.emit_event("focus-changed", a.panes[a.at].id, a.tab + 1, if a.focus { "focused" } else { "unfocused" }, 0, 0) }
             a.dirty = true
@@ -3192,19 +3294,28 @@ pub fn App.event(mut a: App, e: Event) needs { Host, std.sys.Fs } {
         EV_BUTTON => a.button(e)
         EV_SCROLL => a.scroll(e)
         EV_TOUCH => a.touch(e)
-        EV_LEAVE => { a.look_at_link(0) }
+        EV_LEAVE => {
+            a.look_at_link(0)
+            a.drag = false
+            a.drag_scroll = 0
+            a.held = 3
+        }
         EV_PASTE => {
             if a.asked {
                 a.asked = false
                 let target = if a.asked_primary { "p" } else { "c" }
-                a.send("\x1b]52;$target;${base64_encode(text)}\x1b\\")
+                let dest: Option<u64> = if a.asked_pane_id != 0 { a.index(a.asked_pane_id) } else if a.at < a.panes.len() { .Some(a.at) } else { .None }
+                a.asked_pane_id = 0
+                if dest is .Some(pi) { a.send_to(pi, "\x1b]52;$target;${base64_encode(text)}\x1b\\") }
             } else if a.menu == .Search {
-                let s = std.text.from_utf8_lossy(text).replace("\n", " ")
+                let s = std.text.from_utf8_lossy(text).replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
                 let (nq, nc) = search_insert(a.query, a.search_cursor, s)
                 a.query = nq; a.search_cursor = nc
                 a.query_changed()
-            } else if a.menu != .None && a.menu != .Hints && a.menu != .Unicode {
-                a.query.push(std.text.from_utf8_lossy(text).replace("\n", " "))
+            } else if a.menu == .Hints || a.menu == .Unicode {
+                // Ignore clipboard paste while hint or Unicode hex overlay is active.
+            } else if a.menu != .None {
+                a.query.push(std.text.from_utf8_lossy(text).replace("\r\n", " ").replace("\r", " ").replace("\n", " "))
                 a.query_changed()
             } else {
                 a.paste(text)
@@ -3217,13 +3328,20 @@ pub fn App.event(mut a: App, e: Event) needs { Host, std.sys.Fs } {
                 let (nq, nc) = search_insert(a.query, a.search_cursor, s)
                 a.query = nq; a.search_cursor = nc
                 a.query_changed()
-            } else if a.menu != .None && a.menu != .Hints && a.menu != .Unicode {
+            } else if a.menu == .Hints || a.menu == .Unicode {
+                // Ignore IME commit while hint or Unicode hex overlay is active.
+            } else if a.menu != .None {
                 a.query.push(s); a.query_changed()
             } else {
                 a.typed(); a.send(text)
             }
         }
-        EV_DROP => { let words = shell_words(std.text.from_utf8_lossy(text)); a.paste(words) }
+        EV_DROP => {
+            if a.menu == .None {
+                let words = shell_words_host(std.text.from_utf8_lossy(text), a.hostname)
+                if !words.is_empty() { a.paste(words) }
+            }
+        }
         EV_CHANGED | EV_RELOAD => {
             a.reload_at = Sys.now() + 0.08
             if e.kind == EV_CHANGED && e.a != 0 { a.reload_fonts = true }
@@ -3463,7 +3581,9 @@ priv fn App.answer(mut a: App, i: u64) needs { Host } {
             .AskPaste { primary, .. } => {
                 if (a.cfg.osc52 & 2 != 0 || a.cfg.clipboard_read) && i == a.at {
                     a.asked_primary = primary
+                    a.asked_pane_id = pid
                     a.asked = Sys.paste(primary)
+                    if !a.asked { a.asked_pane_id = 0 }
                 }
             }
             .Notify { title, body } => {

@@ -23,13 +23,16 @@ pub fn parse_length(s: view str) -> Option<Length> {
     if v.is_empty() { return .None }
     if v.ends_with("px") {
         let n = (std.num.parse_f64(v[..v.len() - 2].trim()) ?? return .None).to_f32()
+        if !(n >= -10000.0 && n <= 10000.0) { return .None }
         return .Some(Length { value: n, is_px: true, set: true })
     }
     if v.ends_with("%") {
         let n = (std.num.parse_f64(v[..v.len() - 1].trim()) ?? return .None).to_f32()
+        if !(n >= -10000.0 && n <= 10000.0) { return .None }
         return .Some(Length { value: n, is_pct: true, set: true })
     }
     let n = (std.num.parse_f64(v) ?? return .None).to_f32()
+    if !(n >= -10000.0 && n <= 10000.0) { return .None }
     .Some(Length { value: n, set: true })
 }
 
@@ -173,7 +176,7 @@ pub struct MouseBinding { pub mods: u32, pub button: u32, pub clicks: u32, pub a
 
 pub struct RegexRule { pub name: str, pub pattern: str, pub launch: str }
 
-pub const DEFAULT_URL_REGEX: str = "(((https?://|mailto:|ftp://|file:|ssh:|ssh://|git://|tel:|magnet:|ipfs://|ipns://|gemini://|gopher://|news:)|www\\.)([0-9a-zA-Z:/?#@!$$&*+,;=.~_%^'\\-]+|\\([0-9a-zA-Z:/?#@!$$&'*+,;=.~_%^\\[\\]\\-]+\\)|\\[[0-9a-zA-Z:/?#@!$$&'*+,;=.~_%^()\\-]+\\])+)"
+pub const DEFAULT_URL_REGEX: str = "(((https?://|mailto:|ftp://|file:|ssh:|ssh://|git://|tel:|magnet:|ipfs://|ipns://|gemini://|gopher://|news:)|www\\.)([0-9a-zA-Z:/?#@!$$&*+,;=.~_%^'-]+|\\([]0-9a-zA-Z:/?#@!$$&'*+,;=.~_%^[-]+\\)|\\[[0-9a-zA-Z:/?#@!$$&'*+,;=.~_%^()-]+\\])+)"
 
 pub const DEFAULT_NOTIFY_CMD: str = "notify-send --wait --app-name $${app-id} --icon $${app-id} --category $${category} --urgency $${urgency} --expire-time $${expire-time} --hint STRING:image-path:$${icon} --hint BOOLEAN:suppress-sound:$${muted} --hint STRING:sound-name:$${sound-name} --replace-id $${replace-id} $${action-argument} --print-id -- $${title} $${body}"
 
@@ -1187,7 +1190,7 @@ priv fn parse_float_list(v: str) -> Option<Vec<f32>> {
     let cleaned = v.replace(",", " ")
     for part in cleaned.split_whitespace() {
         let n = (std.num.parse_f64(part) ?? return .None).to_f32()
-        if n <= 0.0 || n > 10000.0 { return .None }
+        if !(n > 0.0 && n <= 10000.0) { return .None }
         out.push(n)
     }
     if out.is_empty() { return .None }
@@ -1498,6 +1501,26 @@ pub fn Config.set_in(mut c: Config, section: view str, key: view str, v: view st
     c.set_main(key, v)
 }
 
+priv fn canonical_action_name(name: str) -> str {
+    match name {
+        "clipboard-copy" => "copy"
+        "clipboard-paste" => "paste"
+        "primary-paste" => "paste-primary"
+        "font-increase" => "font-larger"
+        "font-decrease" => "font-smaller"
+        "scrollback-up-page" => "scroll-page-up"
+        "scrollback-down-page" => "scroll-page-down"
+        "scrollback-up-half-page" => "scroll-half-page-up"
+        "scrollback-down-half-page" => "scroll-half-page-down"
+        "scrollback-up-line" => "scroll-line-up"
+        "scrollback-down-line" => "scroll-line-down"
+        "spawn-terminal" => "new-window"
+        "search-start" => "search"
+        "unicode-input" => "unicode"
+        _ => name.clone()
+    }
+}
+
 priv fn Config.set_foot_key_binding(mut c: Config, action_key: view str, val: view str) -> bool {
     let act_name = action_key.to_owned()
     let combos_str = val.trim()
@@ -1508,8 +1531,9 @@ priv fn Config.set_foot_key_binding(mut c: Config, action_key: view str, val: vi
         combos_str = combos_str[close + 1..].trim()
     }
     let .Some(action) = parse_action(act_name) else { return false }
+    let canon = canonical_action_name(act_name)
     if combos_str == "none" {
-        c.keys.retain { old => old.name != act_name }
+        c.keys.retain { old => old.name != act_name && canonical_action_name(old.name) != canon }
         return true
     }
     let any = false
@@ -1747,8 +1771,8 @@ priv fn Config.set_main(mut c: Config, key: view str, v: view str) -> bool {
         "csd-button-close-color" => if parse_argb(v) is .Some(rgb) { c.csd_close_color = rgb; c.has_csd_close_color = true; true } else { false }
         "csd-hide-when-maximized" => if yes_no(v) is .Some(b) { c.csd_hide_maximized = b; true } else { false }
         "csd-double-click-to-maximize" => if yes_no(v) is .Some(b) { c.csd_dblclick_max = b; true } else { false }
-        "initial-window-size-pixels" => if parse_pair_u64(v) is .Some((w, h)) { if w >= 64 && h >= 64 { c.initial_window_w = w.to_i32(); c.initial_window_h = h.to_i32(); c.initial_cols = 0; c.initial_rows = 0; true } else { false } } else { false }
-        "initial-window-size-chars" => if parse_pair_u64(v) is .Some((cols, rows)) { if cols >= 2 && rows >= 1 { c.initial_cols = cols; c.initial_rows = rows; c.initial_window_w = 0; c.initial_window_h = 0; true } else { false } } else { false }
+        "initial-window-size-pixels" => if parse_pair_u64(v) is .Some((w, h)) { if w >= 64 && h >= 64 && w <= 16384 && h <= 16384 { c.initial_window_w = w.to_i32(); c.initial_window_h = h.to_i32(); c.initial_cols = 0; c.initial_rows = 0; true } else { false } } else { false }
+        "initial-window-size-chars" => if parse_pair_u64(v) is .Some((cols, rows)) { if cols >= 2 && rows >= 1 && cols <= 2000 && rows <= 1000 { c.initial_cols = cols; c.initial_rows = rows; c.initial_window_w = 0; c.initial_window_h = 0; true } else { false } } else { false }
         "initial-window-mode" => match v.lower() { "windowed" => { c.initial_window_mode = 0; true }, "maximized" => { c.initial_window_mode = 1; true }, "fullscreen" => { c.initial_window_mode = 2; true }, _ => false }
         "locked-title" => if yes_no(v) is .Some(b) { c.locked_title = b; true } else { false }
         "toplevel-tag" => { c.toplevel_tag = v.to_owned(); true }
@@ -1841,7 +1865,8 @@ priv fn Config.set_main(mut c: Config, key: view str, v: view str) -> bool {
 pub fn Config.read(mut c: Config, text: str) {
     let bytes: [u8] = text
     let total = bytes.len()
-    let pos: u64 = 0
+    // Strip UTF-8 BOM if present at the start of the file.
+    let pos: u64 = if total >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf { 3 } else { 0 }
     let n: u64 = 0
     let section: view str = ""
     while pos <= total {
@@ -1883,33 +1908,54 @@ pub fn Config.read(mut c: Config, text: str) {
 
 pub fn unquote(s: str) -> str { if s.len() >= 2 && s.starts_with("\"") && s.ends_with("\"") { s[1..s.len() - 1].clone() } else { s.clone() } }
 
-/// The text of a settings file after `key` gets a new value (in `[main]` / top-level). All other lines stay the same.
+/// The text of a settings file after `key` gets a new value.
+/// Dot-separated keys such as `bell.visual` update or create `[bell]` so the file stays valid.
 pub fn with_setting(text: str, key: str, value: str) -> str {
+    let clean_val = value.replace("\n", " ").replace("\r", "")
+    let target_sec = ""
+    let target_key = key.clone()
+    let dot = key.find(".") ?? key.len()
+    if dot > 0 && dot + 1 < key.len() {
+        target_sec = key[..dot].clone()
+        target_key = key[dot + 1..].clone()
+    }
     let out: Vec<str> = []
     let found = false
-    let in_main = true
+    let cur_sec = ""
     let first_sec: u64 = std.u64.MAX
+    let sec_end: u64 = std.u64.MAX
     let lines = text.split("\n")
     while lines.len() > 0 && lines[lines.len() - 1].is_empty() { lines.truncate(lines.len() - 1) }
     for line in lines {
         let trimmed = line.trim()
         if trimmed.starts_with("[") && trimmed.ends_with("]") && trimmed.len() >= 2 {
             let s = trimmed[1..trimmed.len() - 1].trim()
-            in_main = s == "main"
-            if !in_main && first_sec == std.u64.MAX { first_sec = out.len() }
+            if cur_sec == target_sec && !target_sec.is_empty() && !found && sec_end == std.u64.MAX { sec_end = out.len() }
+            cur_sec = if s == "main" { "" } else { s.clone() }
+            if !cur_sec.is_empty() && first_sec == std.u64.MAX { first_sec = out.len() }
             out.push(line.clone())
             continue
         }
         let is_key = false
-        if in_main && !trimmed.starts_with("#") {
+        if cur_sec == target_sec && !trimmed.starts_with("#") {
             let at = line.find("=") ?? 0
-            is_key = at > 0 && line[..at].trim() == key
+            is_key = at > 0 && line[..at].trim() == target_key
         }
-        if !is_key { out.push(line.clone()) } else if !found { out.push("$key = $value"); found = true }
+        if !is_key { out.push(line.clone()) } else if !found { out.push("$target_key = $clean_val"); found = true }
     }
     if !found {
-        if first_sec < out.len() { out.insert(first_sec, "$key = $value") ?? () }
-        else { out.push("$key = $value") }
+        if target_sec.is_empty() {
+            if first_sec < out.len() { out.insert(first_sec, "$target_key = $clean_val") ?? () }
+            else { out.push("$target_key = $clean_val") }
+        } else if sec_end < out.len() {
+            out.insert(sec_end, "$target_key = $clean_val") ?? ()
+        } else if cur_sec == target_sec {
+            out.push("$target_key = $clean_val")
+        } else {
+            if !out.is_empty() && !out[out.len() - 1].is_empty() { out.push("") }
+            out.push("[$target_sec]")
+            out.push("$target_key = $clean_val")
+        }
     }
     out.push("")
     std.text.join(out, "\n")

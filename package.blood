@@ -16,7 +16,7 @@ Package {
             ]
             include_dirs: ["native", "native/protocol"]
             c_flags: ["-O3", "-std=gnu11", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Wno-missing-field-initializers", "-D_GNU_SOURCE", "-I/usr/include/freetype2", "-I/usr/include/harfbuzz"]
-            libs: ["wayland-client", "wayland-egl", "EGL", "GL", "xkbcommon", "freetype", "harfbuzz", "fontconfig", "png", "turbojpeg", "webp", "m"]
+            libs: ["wayland-client", "wayland-egl", "EGL", "OpenGL", "xkbcommon", "freetype", "harfbuzz", "fontconfig", "png", "turbojpeg", "webp", "m"]
         }
     }
 }
