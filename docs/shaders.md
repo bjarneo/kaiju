@@ -66,7 +66,7 @@ kaiju --shader=matrix              # a new window
 | `gameboy` | Handheld screen with 4 shades of olive |
 | `blueprint` | White ink on a blue grid |
 | `cyber` | Color edges, a hexagon grid, and a pulse from the cursor |
-| `monster` | A red monster made of the word omarchy, behind the text |
+| `monster` | A red monster made of the word kaiju, behind the text |
 | `none` | No effect. This is the default |
 
 ## Change the strength

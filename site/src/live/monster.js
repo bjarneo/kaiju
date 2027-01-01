@@ -1,4 +1,4 @@
-// The monster of the icon, drawn with letters. Each pixel of the icon is 4 letters wide and 3 letters high, and light falls through the letters.
+// The monster of the icon, drawn with the word kaiju. Each pixel of the icon is the word in 3 lines, and light falls through the letters.
 // The shader `monster` in src/shaders.blood draws the same picture in the terminal.
 const ROWS = [
   '................',
@@ -18,7 +18,7 @@ const ROWS = [
   '.##...#..#...##.',
   '................',
 ]
-const WORD = 'omarchy', COLS = 64, LINES = 48
+const WORD = 'kaiju', COLS = 80, LINES = 48
 const FONT = '"IBM Plex Mono", ui-monospace, monospace'
 const BODY = '#2a0709'
 // From the darkest letter to the head of the light.
@@ -29,7 +29,7 @@ const random = (a, b) => { const v = Math.sin(a * 127.1 + b * 311.7) * 43758.545
 /** Draw the monster in a canvas. A click on `button` stops it, and the next click starts it again. */
 export function monster(canvas, button) {
   const g = canvas.getContext('2d'), still = matchMedia('(prefers-reduced-motion: reduce)')
-  let side = 0, sheet = null, frame = 0, last = 0, time = 2, seen = true, paused = false
+  let side = 0, sheet = null, left = [], frame = 0, last = 0, time = 2, seen = true, paused = false
 
   /** Make one picture with each letter in each shade, because text is slow to draw. */
   function resize() {
@@ -40,10 +40,13 @@ export function monster(canvas, button) {
     sheet = Object.assign(document.createElement('canvas'), { width: w * WORD.length, height: h * SHADES.length })
     const s = sheet.getContext('2d')
     s.textAlign = 'center'
-    s.font = `700 ${side / LINES * 1.06}px ${FONT}`
+    s.font = `700 ${side / LINES}px ${FONT}`
+    // The place of each letter in a pixel of the icon. The word is a little smaller than the pixel, so there is a gap between 2 words.
+    const place = [...WORD].map((_, x) => (0.0375 + (x + 0.5) * 0.185) * side / 16 - w / 2)
+    left = place.map(Math.floor)
     SHADES.forEach((shade, y) => {
       s.fillStyle = shade;
-      [...WORD].forEach((letter, x) => s.fillText(letter, (x + 0.5) * w, y * h + h * 0.74))
+      [...WORD].forEach((letter, x) => s.fillText(letter, x * w + w / 2 + place[x] - left[x], Math.round(y * h + h * 0.74)))
     })
     draw()
   }
@@ -58,11 +61,11 @@ export function monster(canvas, button) {
     for (let x = 0; x < COLS; x++) {
       const a = random(x, 3), b = random(x * 1.7, 9), long = 16 + 22 * b, head = (time * (5 + 7 * b) + a * 90) % (LINES + long + 20 * a)
       for (let y = 0; y < LINES; y++) {
-        const px = x >> 2, py = Math.floor(y / 3), eyes = px > 2 && px < 13 && py > 5 && py < 11
+        const px = Math.floor(x / 5), py = Math.floor(y / 3), eyes = px > 2 && px < 13 && py > 5 && py < 11
         if (ROWS[py][px] !== '#' && !(blink && eyes && y !== 25)) continue
         const behind = head - y, lit = behind < 0 || behind > long ? 0 : 1 - behind / long
         const shade = behind >= 0 && behind < 1 ? 7 : behind >= 1 && behind < 2.2 ? 6 : Math.min(5, Math.round(2.2 + 2.9 * lit + 0.6 * random(x, y)))
-        g.drawImage(sheet, (x + y * 2) % 7 * w, shade * h, w, h, x * side / COLS - 2, y * side / LINES - 2, w, h)
+        g.drawImage(sheet, x % 5 * w, shade * h, w, h, edge(px) + left[x % 5], Math.round(y * side / LINES) - 2, w, h)
       }
     }
   }
